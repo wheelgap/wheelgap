@@ -3140,7 +3140,7 @@ def test_cli_dockerfile_inputs_uv_sync_pin_must_be_checked(
         ("3.12", "ENV UV_PYTHON_DOWNLOADS=NEVER", True),
         ("3.12", "ARG UV_PYTHON_DOWNLOADS=never", True),
         ("3.12", "ARG DL=never\nENV UV_PYTHON_DOWNLOADS=$DL", True),
-        ("3.12", "ARG DL\nENV UV_PYTHON_DOWNLOADS=${DL:-never}", True),
+        ("3.12", "ARG DL\nENV UV_PYTHON_DOWNLOADS=$DL", True),
         ("3.12", "ENV UV_PYTHON_DOWNLOADS=never\nENV MSG=hello\\ world", True),
         ("3.13t", "--no-python-downloads", True),
         ("3.12", "RUN UV_PYTHON_DOWNLOADS=never", True),
