@@ -3148,6 +3148,11 @@ def test_cli_dockerfile_inputs_uv_sync_pin_must_be_checked(
         ("3.12", "RUN env UV_PYTHON_DOWNLOADS=0", True),
         ("3.13", "--no-python-downloads", False),
         ("3.13.2", "--no-python-downloads", True),
+        ("3.13", "ENV UV_PYTHON_DOWNLOADS=never", False),
+        ("3.13", "RUN UV_PYTHON_DOWNLOADS=never", False),
+        ("3.12", "ENV UV_PYTHON_DOWNLOADS=never\nENV UV_PYTHON_DOWNLOADS=auto", False),
+        ("3.12", "RUN UV_PYTHON_DOWNLOADS=auto", False),
+        ("3.12", "ARG DL=auto\nENV UV_PYTHON_DOWNLOADS=$DL", False),
     ],
 )
 def test_cli_dockerfile_inputs_uv_sync_pin_needs_downloads_unless_image(
