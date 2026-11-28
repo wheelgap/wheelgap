@@ -513,6 +513,34 @@ def test_requirements_path_like_lines_are_paths_and_editables(tmp_path):
     ]
 
 
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        # A "/" in a marker doesn't make the name a path: pip splits the marker off first.
+        ('six; platform_version != "a/b"', ("six", None)),
+        # Dotted names and named URLs stay packages.
+        ("zope.interface==7.0", ("zope-interface", None)),
+        ("backports.zoneinfo", ("backports-zoneinfo", None)),
+        # Every archive suffix pip knows is a local file.
+        ("foo-1.0.tgz", ("foo-1.0.tgz", "path")),
+        ("foo-1.0.tar.bz2", ("foo-1.0.tar.bz2", "path")),
+        (
+            'six-1.16.0-py2.py3-none-any.whl; sys_platform == "darwin"',
+            ('six-1.16.0-py2.py3-none-any.whl; sys_platform == "darwin"', "path"),
+        ),
+        # --editable followed by a tab, and a quoted attached value.
+        ("--editable\t./pkg", ("./pkg", "editable")),
+        ('-e"./pkg"', ("./pkg", "editable")),
+    ],
+)
+def test_requirements_path_detection_follows_pip(tmp_path, line, expected):
+    path = tmp_path / "requirements.txt"
+    path.write_text(line + "\n", encoding="utf-8")
+    src = parse_requirements(path)
+    got = [(p.key if p.skip is None else p.name, p.skip) for p in src.packages]
+    assert got == [expected]
+
+
 def test_requirements_include_cycle_through_a_constraints_file_is_an_error(tmp_path):
     # a.txt -c cons.txt -r a.txt: the chain is one chain for -r and -c together, so pip refuses the loop (#603).
     path = tmp_path / "a.txt"

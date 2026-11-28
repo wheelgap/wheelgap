@@ -2502,7 +2502,21 @@ _COMMENT_RE = re.compile(r"\s#")
 _FULL_LINE_COMMENT_RE = re.compile(r"^\s*#")
 _VIA_COMMENT_RE = re.compile(r"^#\s*via\b")
 
-_ARCHIVE_SUFFIXES = (".whl", ".tar.gz", ".zip")
+# pip's ARCHIVE_EXTENSIONS (pip/_internal/utils/filetypes.py): a line ending in one is a local file to pip.
+_ARCHIVE_SUFFIXES = (
+    ".whl",
+    ".zip",
+    ".tar.gz",
+    ".tgz",
+    ".tar",
+    ".tar.bz2",
+    ".tbz",
+    ".tar.xz",
+    ".txz",
+    ".tlz",
+    ".tar.lz",
+    ".tar.lzma",
+)
 
 
 def _looks_like_path(line: str) -> bool:
@@ -3687,7 +3701,7 @@ def _read_requirements(
                 pkgs.extend(included)
                 continue
             # pip's optparse takes -e's value attached too (-e./pkg, -e.) and --editable's after '='.
-            if line.startswith("-e ") or line.startswith("--editable "):
+            if line.startswith("-e ") or (line.startswith("--editable") and line[10:11].isspace()):
                 editable = line.split(None, 1)[-1].strip()
             elif line.startswith("-e") and len(line) > 2:
                 editable = line[2:].strip()
@@ -3696,6 +3710,7 @@ def _read_requirements(
             else:
                 editable = None
             if editable is not None:
+                editable = editable.strip("\"'")
                 if format_control is not None:
                     # pip's parser callbacks apply `-e ./pkg --all-releases demo` and `-e ./pkg --no-binary demo` as
                     # it reads the line, though the line is a requirement to pip (pip 26.3 ran both).
@@ -3741,7 +3756,9 @@ def _read_requirements(
             if hashed and compiler_signs is not None and not constraint:
                 compiler_signs.append("hash")
             line = " ".join(words[:first_option]).strip()
-            if "://" not in line and _looks_like_path(line):
+            # pip splits off a marker before deciding (parse_req_from_line: at ";" for a non-URL), so a "/" in a marker
+            # (platform_version != "a/b") doesn't make the name a path.
+            if "://" not in line and _looks_like_path(line.split(";", 1)[0].strip()):
                 append(Package(line, None, skip="path", origin=_shown(path, stack), hashes=req_hashes))
                 continue
             if "://" in line and not _NAMED_URL_RE.match(line):
