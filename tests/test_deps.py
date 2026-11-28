@@ -526,6 +526,19 @@ def test_requirements_skips_stay_skipped_under_deps(index, capsys, tmp_path):
     assert code == 1  # crypt still reports its missing win-arm64 wheel
 
 
+def test_requirements_path_lines_are_listed_by_their_path(index, capsys, tmp_path):
+    # #820: the skipped list names the paths as written, not a PyPI name read from a local wheel or -e line.
+    (tmp_path / "requirements.txt").write_text(
+        "libs/mypkg\nsix-1.16.0-py2.py3-none-any.whl\n-e./pkg\n-e.\n--editable=./other\nsix==1.16.0\n",
+        encoding="utf-8",
+    )
+    main([str(tmp_path / "requirements.txt"), "--deps", "-p", "3.14", "-t", "win-arm64", "--no-cache"])
+    out = capsys.readouterr().out
+    assert "skipped 5 non-index packages" in out
+    for name in ("libs/mypkg", "six-1.16.0-py2.py3-none-any.whl", "./pkg", "./other"):
+        assert name in out
+
+
 def test_requirements_constraints_apply_to_the_resolved_tree(index, capsys, tmp_path):
     (tmp_path / "constraints.txt").write_text("c==1.0\n", encoding="utf-8")
     (tmp_path / "requirements.txt").write_text("-c constraints.txt\na\n", encoding="utf-8")

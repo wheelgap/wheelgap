@@ -495,6 +495,24 @@ def test_requirements_nested_includes_keep_their_kind(tmp_path):
     assert src.constraint_specs == {"fromc1": {"<2"}, "fromc2": {"<3"}, "fromc3": {"<4"}}
 
 
+def test_requirements_path_like_lines_are_paths_and_editables(tmp_path):
+    # #820: pip reads a separator, a local wheel name and -e's attached value as paths, not index packages.
+    path = tmp_path / "requirements.txt"
+    path.write_text(
+        "libs/mypkg\nsix-1.16.0-py2.py3-none-any.whl\n-e./pkg\n-e.\n--editable=./other\nsix==1.16.0\n",
+        encoding="utf-8",
+    )
+    src = parse_requirements(path)
+    assert [(p.name, p.skip) for p in src.packages] == [
+        ("libs/mypkg", "path"),
+        ("six-1.16.0-py2.py3-none-any.whl", "path"),
+        ("./pkg", "editable"),
+        (".", "editable"),
+        ("./other", "editable"),
+        ("six", None),
+    ]
+
+
 def test_requirements_include_cycle_through_a_constraints_file_is_an_error(tmp_path):
     # a.txt -c cons.txt -r a.txt: the chain is one chain for -r and -c together, so pip refuses the loop (#603).
     path = tmp_path / "a.txt"
