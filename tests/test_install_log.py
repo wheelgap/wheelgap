@@ -927,3 +927,30 @@ def test_uv_failed_names_are_only_the_packages_uv_failed_to_build(prefix):
     )
     assert uv_failed_names(text) == {"range-sdist"}
     assert uv_failed_names(prefix + BUILD_FAILED) == set()
+
+
+def test_a_mixed_uv_and_pip_log_gives_uv_rule_only_to_uv_failures(tmp_path, capsys, fake_pypi, monkeypatch):
+    # A job that runs uv and then pip, under a BuildKit prefix: what uv failed to build is source (uv ignores the
+    # sdist's upper Requires-Python bound), what pip failed to build stays missing, with no pip_refuses.
+    from conftest import FAKE_INDEX
+
+    for name in ("rangesdist", "pipsdist"):
+        monkeypatch.setitem(FAKE_INDEX, name, {"1.0": [{"filename": f"{name}-1.0.tar.gz", "requires_python": "<3.14"}]})
+    lines = (
+        "  × Failed to build `rangesdist==1.0`",
+        "Collecting pipsdist==1.0",
+        "  Downloading pipsdist-1.0.tar.gz (12 kB)",
+        "Building wheels for collected packages: pipsdist",
+        "  Building wheel for pipsdist (pyproject.toml) ... error",
+        "  ERROR: Failed building wheel for pipsdist",
+        "Failed to build pipsdist",
+    )
+    log = tmp_path / "mixed.log"
+    log.write_text("".join(f"#12 28.56 {line}\n" for line in lines), encoding="utf-8")
+    code, out, _ = run(capsys, "--from-log", str(log), "-p", "3.14", "-t", "win-amd64", "--json", "--no-cache")
+    assert code == 1
+    packages = {pkg["name"]: pkg for pkg in json.loads(out)["packages"]}
+    assert packages["rangesdist"]["results"] == {"win-amd64": "source"}
+    assert packages["rangesdist"]["pip_refuses"] == {"rangesdist-1.0.tar.gz": "requires Python <3.14"}
+    assert packages["pipsdist"]["results"] == {"win-amd64": "missing"}
+    assert "pip_refuses" not in packages["pipsdist"]
