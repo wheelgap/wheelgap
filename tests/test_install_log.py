@@ -900,10 +900,14 @@ def test_uv_log_applies_uv_requires_python_rule(tmp_path, capsys, fake_pypi, mon
         encoding="utf-8",
     )
     code, out, _ = run(capsys, "--from-log", str(uv_log), "-p", "3.14", "-t", "win-amd64", "--json", "--no-cache")
-    assert code == 0
+    assert code == 1  # a source build is a gap under the default --fail-on source
     (pkg,) = json.loads(out)["packages"]
     assert pkg["results"] == {"win-amd64": "source"}
     assert pkg["pip_refuses"] == {"rangesdist-1.0.tar.gz": "requires Python <3.14"}
+    code, _, _ = run(
+        capsys, "--from-log", str(uv_log), "-p", "3.14", "-t", "win-amd64", "--fail-on", "missing", "--no-cache"
+    )
+    assert code == 0
     code, out, _ = run(capsys, "--from-log", str(pip_log), "-p", "3.14", "-t", "win-amd64", "--json", "--no-cache")
     assert code == 1
     (pkg,) = json.loads(out)["packages"]
