@@ -62,7 +62,7 @@ from .dockerfile import (
     read_dockerfile,
 )
 from .github import github_annotations, relative_path, workflow_command
-from .install_log import LATEST_NOTE, failed_builds, log_source, ran_on_pypy, read_log
+from .install_log import LATEST_NOTE, failed_builds, log_source, ran_on_pypy, read_log, uv_log
 from .junit import write_junit
 from .logsafe import guarded_output, write_command
 from .offline import require_offline, undo_offline
@@ -2660,6 +2660,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
             log_text = read_log(args.from_log)
             failures = failed_builds(log_text, other_index=origin.other_index(index_url) is not None)
             on_pypy = ran_on_pypy(log_text)
+            from_uv = uv_log(log_text)  # uv's failed builds follow uv's Requires-Python rule (restored below)
             if on_pypy:
                 print(
                     "wheelgap: note: the install log's build ran on PyPy, and wheelgap checks CPython wheels "
@@ -3124,6 +3125,8 @@ def _main(argv: list[str], project: Path | None = None) -> int:
         for source, needed in zip(sources, needed_by_source, strict=True):
             if source.uv_packages is not None:
                 restore_uv_python_files(needed, pythons)
+    if args.from_log is not None and from_uv:  # a uv log's packages are checked as uv installs them, not pip
+        restore_uv_python_files(packages, pythons)
     # --dockerfile-inputs: a requirements file that `RUN uv pip install` installs follows uv's rules, not pip's, as
     # a uv.lock checked with --online does just above: uv checks only the lower bound of a file's Requires-Python,
     # so it installs a pin pip refuses (uv 0.13.1 installs sktime==0.20.0, Requires-Python <3.12,>=3.8, on Python

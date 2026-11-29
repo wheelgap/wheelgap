@@ -192,6 +192,12 @@ def ran_on_pypy(text: str) -> bool:
     return bool(_PYPY.search(text))
 
 
+def uv_log(text: str) -> bool:
+    """Whether the log is uv's: it has a failed-build line in uv's own format (see _UV). uv applies its Requires-Python
+    rule, not pip's, to the packages it builds, so the caller checks them as uv does."""
+    return any(_UV.match(line) for line in _ANSI.sub("", text).splitlines())
+
+
 def failed_builds(text: str, other_index: bool = False) -> list[tuple[str, str | None]]:
     """The (name, version) of each package the log says failed to build, in the order the log names them. The version
     is the one uv names; for pip, the one the `Collecting`, `Downloading` and `Using cached` lines since the package's

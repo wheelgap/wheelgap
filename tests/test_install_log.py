@@ -872,3 +872,34 @@ def test_a_failure_before_building_is_refused_when_buildkit_steps_interleave():
     )
     with pytest.raises(SourceError, match="more than one Docker build step"):
         failed_builds(text)
+
+
+def test_uv_log_applies_uv_requires_python_rule(tmp_path, capsys, fake_pypi, monkeypatch):
+    # uv builds an sdist whose Requires-Python excludes Python 3.14 (it checks only the lower bound), so the gap is
+    # source, with pip's refusal noted; the same failure in a pip log is read by pip's rule, as missing.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(
+        FAKE_INDEX, "rangesdist", {"1.0": [{"filename": "rangesdist-1.0.tar.gz", "requires_python": "<3.14"}]}
+    )
+    uv_log = tmp_path / "uv.log"
+    uv_log.write_text("Resolved 1 package in 5ms\n  × Failed to build `rangesdist==1.0`\n", encoding="utf-8")
+    pip_log = tmp_path / "pip.log"
+    pip_log.write_text(
+        "Collecting rangesdist==1.0\n"
+        "  Downloading rangesdist-1.0.tar.gz (12 kB)\n"
+        "Building wheels for collected packages: rangesdist\n"
+        "  Building wheel for rangesdist (pyproject.toml) ... error\n"
+        "  ERROR: Failed building wheel for rangesdist\n"
+        "Failed to build rangesdist\n"
+        "ERROR: Could not build wheels for rangesdist, which is required to install pyproject.toml-based projects\n",
+        encoding="utf-8",
+    )
+    code, out, _ = run(capsys, "--from-log", str(uv_log), "-p", "3.14", "-t", "win-amd64", "--json", "--no-cache")
+    (pkg,) = json.loads(out)["packages"]
+    assert pkg["results"] == {"win-amd64": "source"}
+    assert pkg["pip_refuses"] == {"rangesdist-1.0.tar.gz": "requires Python <3.14"}
+    code, out, _ = run(capsys, "--from-log", str(pip_log), "-p", "3.14", "-t", "win-amd64", "--json", "--no-cache")
+    (pkg,) = json.loads(out)["packages"]
+    assert pkg["results"] == {"win-amd64": "missing"}
+    assert "pip_refuses" not in pkg
