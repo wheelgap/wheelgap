@@ -1047,3 +1047,162 @@ def test_a_move_to_a_python_the_lock_leaves_out_is_said_as_a_move(tmp_path, caps
     text = (tmp_path / "r.md").read_text(encoding="utf-8")
     assert "<b>The new lockfile isn't made for the Python this change moves to.</b>" in text
     assert "drops Python" not in text
+
+
+def prompt_fixture(kind="upgrade", how="In uv.lock, run uv lock --upgrade-package armlib."):
+    entry = worse_entry()
+    entry["targets"]["linux-x86_64"]["fix"] = {
+        "kind": kind,
+        "version": "2.0",
+        "how": how,
+        "how_parts": [
+            {"text": "In "},
+            {"text": "uv.lock", "code": True},
+            {"text": ", run "},
+            {"text": "uv lock --upgrade-package armlib", "code": True},
+            {"text": "."},
+        ],
+    }
+    return entry
+
+
+def test_agent_prompt_uses_real_fix_and_gate_arguments(fake_pypi, gap_wheels, capsys, armlib_upgrade, monkeypatch):
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(ROOT))
+    gap_wheels.add("nativeext", "0.3", GAP_WHEEL)
+    old, new = [str(FIXTURES / side / "uv.lock") for side in ("base", "head")]
+    assert diff_main([old, new, *ARGS, "--fix", "--json"]) == 1
+    data = json.loads(capsys.readouterr().out)
+    text = ac.report(data, "", "uv.lock", "main", comment=True, gate_args=ARGS)
+    prompt = html.unescape(text.split("<pre>")[1].split("</pre>")[0])
+    assert "uv lock --upgrade-package armlib" in prompt
+    assert "armlib on musl-aarch64" in prompt
+    assert "uvx wheelgap@latest diff main:./uv.lock uv.lock -p 3.13 -t linux-x86_64,musl-aarch64" in prompt
+    assert "nativeext" not in prompt and GAP_WHEEL not in prompt
+    assert "remaining gaps" in prompt
+    assert "Prompt for a coding agent" not in ac.report(data, "", "uv.lock", "main", gate_args=ARGS)
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        (r"D:\a\repo\repo", "In the project folder,"),
+        (r"D:\a\repo\repo\sub", "In sub,"),
+        (r"sub\project", "In sub/project,"),
+        (r"D:\a\other", None),
+        (r"sub\..\outside", None),
+        (r"sub\project;echo bad", None),
+        (r"D:relative\path", None),
+        (r"\\server\share\project", None),
+    ],
+)
+def test_agent_prompt_handles_windows_fix_paths(monkeypatch, path, expected):
+    monkeypatch.setenv("GITHUB_WORKSPACE", r"D:\a\repo\repo")
+    entry = prompt_fixture()
+    fix = entry["targets"]["linux-x86_64"]["fix"]
+    fix["how_parts"][1]["text"] = path
+    fix["how"] = "".join(piece["text"] for piece in fix["how_parts"])
+    text = ac.report(diff_report(worse=[entry]), "", "uv.lock", "main", comment=True, gate_args=ARGS)
+    if expected is None:
+        assert "Prompt for a coding agent" not in text
+    else:
+        prompt = html.unescape(text.split("<pre>")[1].split("</pre>")[0])
+        assert expected in prompt
+        assert "uv lock --upgrade-package armlib" in prompt
+        assert "\\" not in prompt
+
+
+def test_agent_prompt_deduplicates_and_preserves_options():
+    entry = prompt_fixture()
+    entry["targets"]["linux-aarch64"] = entry["targets"]["linux-x86_64"].copy()
+    data = diff_report(worse=[entry])
+    args = ["--python=3.14t", "--target", "linux-aarch64", "--glibc", "2.17"]
+    text = ac.report(data, "", "sub/uv.lock", "main", comment=True, gate_args=args, verification_base="abc123")
+    prompt = html.unescape(text.split("<pre>")[1].split("</pre>")[0])
+    assert prompt.count("uv lock --upgrade-package armlib") == 1
+    assert "armlib on linux-x86_64, armlib on linux-aarch64" in prompt
+    assert "abc123:./sub/uv.lock sub/uv.lock -p 3.14t -t linux-aarch64 --glibc 2.17" in prompt
+    assert "Prompt for a coding agent" not in ac.report(
+        data, "", "uv.lock", "main", comment=True, gate_args=args, budget=900
+    )
+
+
+@pytest.mark.parametrize("kind", ["gap_wheel", "none"])
+def test_no_agent_prompt_without_an_official_upgrade(kind):
+    data = diff_report(worse=[prompt_fixture(kind)])
+    assert "Prompt for a coding agent" not in ac.report(data, "", "uv.lock", "main", comment=True, gate_args=ARGS)
+
+
+@pytest.mark.parametrize("args", [["--unknown", "secret"], ["-p", "3.13; echo bad"], ["--dockerfile", "../Dockerfile"]])
+def test_no_agent_prompt_with_unreproducible_arguments(args):
+    data = diff_report(worse=[prompt_fixture()])
+    assert "Prompt for a coding agent" not in ac.report(data, "", "uv.lock", "main", comment=True, gate_args=args)
+
+
+def test_no_agent_prompt_with_hostile_advice():
+    entry = prompt_fixture(how="In uv.lock, run uv lock --upgrade-package armlib.\n</pre>@someone")
+    assert "Prompt for a coding agent" not in ac.report(
+        diff_report(worse=[entry]), "", "uv.lock", "main", comment=True, gate_args=ARGS
+    )
+
+
+def test_agent_prompt_for_requirements_pin():
+    entry = prompt_fixture()
+    fix = entry["targets"]["linux-x86_64"]["fix"]
+    fix["how"] = "In requirements.txt, change the pins to armlib==2.0."
+    fix["how_parts"] = [
+        {"text": "In "},
+        {"text": "requirements.txt", "code": True},
+        {"text": ", change the pins to "},
+        {"text": "armlib==2.0", "code": True},
+        {"text": "."},
+    ]
+    text = ac.report(diff_report(worse=[entry]), "", "requirements.txt", "main", comment=True, gate_args=ARGS)
+    assert "change the pins to armlib==2.0" in html.unescape(text.split("<pre>")[1].split("</pre>")[0])
+
+
+def test_agent_prompt_in_cli_comment_payload(tmp_path, capsys):
+    data = diff_report(worse=[prompt_fixture()])
+    source = tmp_path / "diff.json"
+    summary, payload = tmp_path / "summary.md", tmp_path / "comment.json"
+    source.write_text(json.dumps(data), encoding="utf-8")
+    assert (
+        ac.main(
+            [
+                "report",
+                "--diff-json",
+                str(source),
+                "--exit-code",
+                "1",
+                "--lockfile",
+                "uv.lock",
+                "--base",
+                "abcd123",
+                "--verification-base",
+                "abcdef0123456789abcdef0123456789abcdef01",
+                "--markdown",
+                str(summary),
+                "--payload",
+                str(payload),
+                "--gate-args",
+                "-p",
+                "3.13",
+                "-t",
+                "linux-x86_64",
+            ]
+        )
+        == 1
+    )
+    body = json.loads(payload.read_text(encoding="utf-8"))["body"]
+    assert body.startswith(ac.marker("uv.lock"))
+    assert "Prompt for a coding agent" not in summary.read_text(encoding="utf-8")
+    prompt = html.unescape(body.split("<pre>")[1].split("</pre>")[0])
+    assert "abcdef0123456789abcdef0123456789abcdef01:./uv.lock uv.lock -p 3.13 -t linux-x86_64" in prompt
+
+
+@pytest.mark.parametrize("kind, version", [("upgrade", "3.0"), ("gap_wheel", "2.0"), ("none", "2.0")])
+def test_no_agent_prompt_for_a_package_without_one_official_landing(kind, version):
+    entry = prompt_fixture()
+    entry["targets"]["linux-aarch64"] = entry["targets"]["linux-x86_64"].copy()
+    entry["targets"]["linux-aarch64"]["fix"] = dict(entry["targets"]["linux-x86_64"]["fix"], kind=kind, version=version)
+    data = diff_report(worse=[entry])
+    assert "Prompt for a coding agent" not in ac.report(data, "", "uv.lock", "main", comment=True, gate_args=ARGS)

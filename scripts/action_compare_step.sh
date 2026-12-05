@@ -180,7 +180,7 @@ _WHEELGAP_ACTION_SUGGEST=$suggestions pipx run --spec "$GITHUB_ACTION_PATH" whee
 code=$?
 "$py" "$helper" log "$dir/diff.err" || echo "::error::wheelgap: couldn't show wheelgap's messages"
 # The helper's exit code is the result: 0 or 1 only when diff's exit code and report agree, else 2.
-write_report --diff-json "$dir/diff.json" --exit-code "$code"
+write_report --diff-json "$dir/diff.json" --exit-code "$code" --verification-base "$ref" --gate-args "$@"
 result=$?
 case "$result" in
   0 | 1) publish "$result" ;;

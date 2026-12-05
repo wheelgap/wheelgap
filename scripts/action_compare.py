@@ -47,7 +47,7 @@ import os
 import re
 import sys
 import unicodedata
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import quote
 
 # As wheelgap's own text output shows each status (check.CELL; a test keeps the two in step).
@@ -202,6 +202,175 @@ def how_lines(data: dict) -> list[str]:
     if gap_wheels:
         items.append(f"<li>{GAP_WHEEL_NOTE}</li>")
     return ["", "<p>How to fix:</p>", "<ul>", *items, "</ul>"] if items else []
+
+
+# Only reproduce recognised diff options, never arbitrary command text or secrets in Action arguments.
+VERIFY_VALUES = {
+    "-p": r"(?:[0-9]+\.[0-9]+t?|next(?:-t)?)(?:,(?:[0-9]+\.[0-9]+t?|next(?:-t)?))*",
+    "-t": r"[A-Za-z0-9_-]+(?:,[A-Za-z0-9_-]+)*",
+    "--glibc": r"[0-9]+\.[0-9]+",
+    "--musl": r"[0-9]+\.[0-9]+",
+    "--distro": r"[A-Za-z0-9_.-]+",
+    "--macos": r"[0-9]+\.[0-9]+",
+    "--ios": r"[0-9]+\.[0-9]+",
+    "--android-api": r"[0-9]+",
+    "--dockerfile": r"[A-Za-z0-9_./-]+",
+    "--old-dockerfile": r"[A-Za-z0-9_./-]+",
+}
+VERIFY_ALIASES = {"--python": "-p", "--target": "-t"}
+SAFE_PATH = re.compile(r"[A-Za-z0-9_./-]+")
+SAFE_REF = re.compile(r"[A-Za-z0-9_./-]+")
+
+
+def verification(lockfile: str, base: str, args: list[str]) -> str | None:
+    """The actual gate's arguments, not guessed targets (a Dockerfile or config may supply them)."""
+    if (
+        not SAFE_PATH.fullmatch(lockfile)
+        or lockfile.startswith(("/", "-"))
+        or ".." in Path(lockfile).parts
+        or not SAFE_REF.fullmatch(base)
+        or base.startswith("-")
+    ):
+        return None
+    options = []
+    it = iter(args)
+    for arg in it:
+        if arg in ("--fix", "--json"):
+            continue
+        flag, equal, value = arg.partition("=")
+        flag = VERIFY_ALIASES.get(flag, flag)
+        pattern = VERIFY_VALUES.get(flag)
+        if not pattern:
+            return None
+        if not equal:
+            value = next(it, "")
+        if not re.fullmatch(pattern, value) or value.startswith("-"):
+            return None
+        if flag.endswith("dockerfile") and (value.startswith("/") or ".." in Path(value).parts):
+            return None
+        options.extend((flag, value))
+    return " ".join(["uvx", "wheelgap@latest", "diff", f"{base}:./{lockfile}", lockfile, *options])
+
+
+def prompt_how(fix: object) -> str | None:
+    """Only official upgrades with usable how advice; do not invite a prerelease or cutoff change."""
+    if not isinstance(fix, dict) or fix.get("kind") != "upgrade" or fix.get("prerelease") or fix.get("exclude_newer"):
+        return None
+    how, parts = fix.get("how"), fix.get("how_parts")
+    if (
+        not isinstance(how, str)
+        or not how
+        or len(how) > MAX_MESSAGE
+        or not isinstance(parts, list)
+        or not all(isinstance(p, dict) and isinstance(p.get("text"), str) for p in parts)
+        or "".join(p["text"] for p in parts) != how
+        or any(unicodedata.category(ch).startswith("C") for ch in how)
+    ):
+        return None
+    # These are the exact edits and commands for uv, Poetry, PDM and plain requirements. Exported hashes,
+    # unknown installers, missing constraints and arbitrary advice are left in the Fix column instead.
+    if not how.startswith(("In ", "Run ")) or any(
+        phrase in how for phrase in ("where the project requires", "where the script requires", "pins hashes")
+    ):
+        return None
+    if not any(
+        piece.get("code") is True
+        and (
+            piece["text"].startswith(("uv lock", "poetry update ", "pdm update "))
+            or (how.startswith("In ") and "change the " in how and "==" in piece["text"])
+        )
+        for piece in parts
+    ):
+        return None
+    # Paths/specifiers are untrusted. Keep the copyable prompt conservative rather than repeat arbitrary
+    # shell syntax, links or multiline instructions, even though the HTML itself is escaped.
+    workspace = os.environ.get("GITHUB_WORKSPACE") or os.getcwd()
+    normalised = []
+    for piece in parts:
+        text = piece["text"]
+        if piece.get("code") is True:
+            # Native Windows paths in fix advice need to be portable to the agent's checkout.
+            # Only normalise standalone paths, never shell commands containing backslashes.
+            if "\\" in text:
+                if not re.fullmatch(r"[A-Za-z0-9_.:\\/-]+", text):
+                    return None
+                path = PureWindowsPath(text)
+                if ".." in path.parts or (path.anchor and not path.is_absolute()):
+                    return None
+                if path.is_absolute():
+                    try:
+                        path = path.relative_to(PureWindowsPath(workspace))
+                    except ValueError:
+                        return None
+                text = path.as_posix()
+            if not re.fullmatch(r"[A-Za-z0-9_./ ,=<>!~+:-]+", text):
+                return None
+        normalised.append(text)
+    how = "".join(normalised)
+    if "://" in how or "vendor " in how:
+        return None
+    if how.startswith("In .,"):
+        how = "In the project folder," + how[len("In .,") :]
+    workspace = workspace.rstrip("/")
+    if workspace:
+        how = how.replace(workspace + "/", "")
+        how = how.replace(f"In {workspace},", "In the project folder,")
+    return how
+
+
+def prompt_lines(data: dict, lockfile: str, base: str, args: list[str]) -> list[str]:
+    """A collapsed copyable prompt, from the same per-cell fixes as the table."""
+    check = verification(lockfile, base, args)
+    if check is None:
+        return []
+    hows: dict[str, list[str]] = {}
+    remaining = False
+    for pkg in data["worse"] + data["new"]:
+        name = plain(pkg.get("name"), re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"))
+        upgrades = []
+        for target, side in pkg["targets"].items():
+            fix = side.get("fix")
+            how = prompt_how(fix)
+            version = plain(fix.get("version")) if isinstance(fix, dict) else None
+            if not name or how is None or version is None or not plain(target, PLAIN_TARGET):
+                break
+            upgrades.append((how, f"{name} on {target}", version))
+        # A partial upgrade or several conflicting versions for one package are not a single safe landing.
+        if len(upgrades) != len(pkg["targets"]) or len({version for _, _, version in upgrades}) != 1:
+            remaining = True
+            continue
+        for how, label, _ in upgrades:
+            if label not in hows.setdefault(how, []):
+                hows[how].append(label)
+    if not hows:
+        return []
+    lines = [
+        f"Fix the new wheel gaps in {lockfile} without changing the Python version "
+        "or the platforms this project ships to.",
+        "",
+        "1. Upgrade these packages to releases that have wheels for every target:",
+    ]
+    for how, labels in hows.items():
+        lines += [f"   {', '.join(labels)}: {how}"]
+    lines += [
+        "2. Check the result. This should report no new gaps:",
+        f"   {check}",
+        "",
+        "Don't pin a package back to an older release, change requires-python, add a package index, "
+        "or vendor wheels to make a gap go away. If an upgrade won't lock, stop and report the conflict instead.",
+    ]
+    if remaining:
+        lines.append(
+            "Report any remaining gaps without an actionable official upgrade rather than working around them."
+        )
+    # As for the table, all text is inert. Only our fixed line breaks and tags remain HTML.
+    return [
+        "",
+        "<details><summary>Prompt for a coding agent</summary>",
+        "<pre>",
+        *(esc(line, MAX_COMMENT) for line in lines),
+        "</pre></details>",
+    ]
 
 
 def rows(data: dict, *, suggestions: bool = False, fixes: bool = False) -> list[str]:
@@ -454,6 +623,8 @@ def report(
     *,
     suggestions: bool = False,
     comment: bool = False,
+    gate_args: list[str] | None = None,
+    verification_base: str | None = None,
 ) -> str:
     """The Markdown report, at most `budget` characters. `comment`: the pull request comment's wording, which only
     replaces an earlier comment when nothing got worse, so it says the gaps are resolved."""
@@ -513,6 +684,11 @@ def report(
             extra = sum(len(row) + 1 for row in with_hints) - sum(len(row) + 1 for row in table)
             if size + extra <= budget:
                 shown = with_hints
+                size += extra
+        if comment and gate_args is not None and after:
+            prompt = prompt_lines(data, lockfile, verification_base or base, gate_args)
+            if size + sum(len(line) + 1 for line in prompt) <= budget:
+                footer += prompt
     return "\n".join(header + head_rows + shown + ["</table>"] + after + footer)
 
 
@@ -674,6 +850,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--markdown", required=True, help="write the report here")
     r.add_argument("--payload", help="also write the comment API's JSON body here")
     r.add_argument("--comment-markdown", help="also write the comment's body here, as Markdown")
+    r.add_argument("--verification-base", help="the full ref the gate compared against")
+    r.add_argument("--gate-args", nargs=argparse.REMAINDER, help="the gate's diff arguments, last on the command line")
     k = sub.add_parser("pick", help="print the id of this lockfile's comment, if there is one")
     k.add_argument("--comments", required=True, help="what `gh api --paginate` printed")
     k.add_argument("--login", required=True, help="the token's identity: only its comments are edited")
@@ -715,7 +893,17 @@ def run(args: argparse.Namespace) -> int:
         f.write(text)
     if args.payload or args.comment_markdown:
         body = report(
-            data, problem, args.lockfile, args.base, args.base_branch, head[:7], budget, suggestions=True, comment=True
+            data,
+            problem,
+            args.lockfile,
+            args.base,
+            args.base_branch,
+            head[:7],
+            budget,
+            suggestions=True,
+            comment=True,
+            gate_args=args.gate_args,
+            verification_base=args.verification_base,
         )
         body = f"{marker(args.lockfile)}\n{body}"
         if args.payload:
