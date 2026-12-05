@@ -6973,6 +6973,58 @@ def test_cli_dockerfile_inputs_uv_pytorch_index_flag_overrides_env_and_refuses_d
     assert fake_pypi == []
 
 
+@pytest.mark.parametrize("index_option", ["--index-url ", "--extra-index-url="])
+@pytest.mark.parametrize("req_option", ["-r ", "--requirement="])
+def test_cli_dockerfile_inputs_pip_r_pytorch_index_has_unknown_rows_without_lookups(
+    tmp_path, capsys, fake_pypi, index_option, req_option
+):
+    index = "https://download.pytorch.org/whl/cpu"
+    path = _context(
+        tmp_path,
+        "FROM python:3.12-slim\nWORKDIR /app\nCOPY requirements-torch.txt requirements.txt .\n"
+        f"RUN pip install {req_option}requirements-torch.txt {index_option}{index}\n"
+        "RUN pip install -r requirements.txt\n",
+    )
+    (tmp_path / "requirements-torch.txt").write_text("torch==2.9.1+cpu\ntorchvision==0.24.1+cpu\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("Torch==2.9.1\npurewheel==3.1\n", encoding="utf-8")
+    argv = ["--dockerfile", str(path), "--dockerfile-inputs", "--no-cache"]
+    assert main([*argv, "--json", "--online", "--explain"]) == 1
+    out, err = capsys.readouterr()
+    report = json.loads(out)
+    rows = report["packages"]
+    assert len(rows) == 4
+    for row in rows:
+        if row["name"] == "purewheel":
+            assert set(row["results"].values()) == {"wheel"}
+            assert row["error"] is None
+        else:
+            assert set(row["results"].values()) == {"unknown"}
+            assert f"{path}:4" in row["error"]
+            assert "doesn't read" in row["error"]
+    assert report["summary"]["complete"] is False
+    assert [(w["line"], w["kind"]) for w in report["dockerfile_warnings"]] == [(4, "may-install")]
+    assert index not in out + err
+    assert fake_pypi == ["https://pypi.org/pypi/purewheel/3.1/json"]
+
+
+@pytest.mark.parametrize(
+    "install_line",
+    [
+        "RUN pip install -r requirements-torch.txt --index-url https://user:secret@download.pytorch.org/whl/cpu\n",
+        "RUN pip install -r requirements-torch.txt --index-url https://evil.example.com/simple\n",
+        "RUN pip install -r missing.txt --index-url https://download.pytorch.org/whl/cpu\n",
+    ],
+)
+def test_cli_dockerfile_inputs_pip_r_pytorch_index_refuses_bad_forms(tmp_path, capsys, fake_pypi, install_line):
+    path = _context(tmp_path, f"FROM python:3.12\nCOPY requirements-torch.txt .\n{install_line}")
+    (tmp_path / "requirements-torch.txt").write_text("torch==2.9.1+cpu\n", encoding="utf-8")
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json"]) == 2
+    out, err = capsys.readouterr()
+    assert json.loads(out)["error"]["type"] == "DockerfileError"
+    assert "secret" not in out + err
+    assert fake_pypi == []
+
+
 def test_cli_dockerfile_inputs_reads_a_dockerfile_that_only_names_packages(tmp_path, capsys, fake_pypi):
     # With no requirements file among the inputs, nothing else in the folder is read: not the lockfile beside it.
     path = _context(tmp_path, "FROM python:3.13-alpine\nRUN pip install purewheel==3.1\n", files=())

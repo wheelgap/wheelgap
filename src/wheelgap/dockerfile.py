@@ -3696,7 +3696,7 @@ class _RunReader:
             # `3< FILE` opens another file descriptor (its operator is "3<"), not the input.
             stdin = command.before == "|" or any(op in ("<", "<<<", "<>", "<&") for op, _ in command.redirects)
             if pytorch is not None:
-                is_uv, pytorch_names, uv_flags, no_deps = pytorch
+                is_uv, pytorch_files, pytorch_names, uv_flags, no_deps = pytorch
                 if is_uv:
                     if self.path is not None:
                         self._python("python", "python", cwd, "uv pip install", stop)
@@ -3721,7 +3721,7 @@ class _RunReader:
                 else:
                     self._python("pip", "pip", cwd, "pip install", stop)
                     kind, detail = self._into(
-                        ("install", _Install(False, [], [], False, pytorch_names, None, None, pytorch=True)),
+                        ("install", _Install(False, pytorch_files, [], False, pytorch_names, None, None, pytorch=True)),
                         self._environment("pip", cwd),
                     )
             else:
@@ -4608,9 +4608,9 @@ def _install_index_option(words: list[str], uv: bool) -> str | None:
 
 def _pytorch_requirements(
     args: str, *, uv_system: bool = False
-) -> tuple[bool, list[str], tuple[str, ...], bool] | None:
-    """The narrow exception is one literal, shell-form RUN pip install or uv pip install NAME... with a single
-    PyTorch index option."""
+) -> tuple[bool, list[str], list[str], tuple[str, ...], bool] | None:
+    """The narrow exception is one literal, shell-form RUN pip install (NAME... or -r FILE) or uv pip install
+    NAME... with a single PyTorch index option."""
     words = re.split(r"[ \t]+", args.strip(" \t"))
     is_uv = False
     i = 2
@@ -4656,8 +4656,24 @@ def _pytorch_requirements(
         if not (uv_system or "--system" in uv_flags):
             return None
         no_deps = "--no-deps" in uv_flags
-    for word in other:
-        if (
+    files: list[str] = []
+    j = 0
+    while j < len(other):
+        word = other[j]
+        j += 1
+        if not is_uv and word in ("-r", "--requirement"):
+            if j >= len(other) or other[j].startswith("-"):
+                return None
+            files.append(other[j])
+            j += 1
+        elif not is_uv and (word.startswith("-r") and len(word) > 2):
+            files.append(word[2:])
+        elif not is_uv and word.startswith("--requirement="):
+            req_file = word.removeprefix("--requirement=")
+            if not req_file or req_file.startswith("-"):
+                return None
+            files.append(req_file)
+        elif (
             _LITERAL_REQUIREMENT.fullmatch(word)
             and _requirement_name(word) is not None
             and not word.lower().endswith(_ARCHIVE_SUFFIXES)
@@ -4665,7 +4681,7 @@ def _pytorch_requirements(
             names.append(word)
         else:
             return None
-    return (is_uv, names, uv_flags, no_deps) if names else None
+    return (is_uv, files, names, uv_flags, no_deps) if (names or files) else None
 
 
 def _command_line_requirement(number: int, tool: str, text: str) -> str:
@@ -5588,6 +5604,9 @@ def _dockerfile_requirements(
             current = pytorch_installs.setdefault(install.env, {})
             for name in install.names:
                 current[requirement_to_package(name, "").key] = number
+            for host in hosts:
+                for pkg in parse_requirements(host, constraint_paths, hosts).packages:
+                    current[pkg.key] = number
         if previous := pytorch_installs.get(install.env):
             for host in hosts:
                 report.pytorch_files.setdefault(host, {}).update(previous)
