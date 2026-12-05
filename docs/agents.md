@@ -81,6 +81,26 @@ On Claude Code 2.1.275 or later, `/plugin install wheelgap --marketplace wheelga
 [`integrations/claude-code/skills/check-wheels/`](https://github.com/wheelgap/wheelgap/tree/main/integrations/claude-code/skills/check-wheels)
 into your project's `.agents/skills/` folder.
 
+## Check before installing a dependency
+
+The Claude Code plugin also has a non-blocking `PreToolUse` hook for simple `uv add`, `uv pip install`,
+`pip install`, `poetry add` and `pdm add` commands. It needs Python 3.11 or later as `python3` on PATH
+and uv. Only literal package names and exact `NAME==VERSION` pins are checked; options, URLs, shell
+expansions and compound commands are skipped. It uses the project's `[tool.wheelgap]` Python and targets,
+or reads them with `--suggest-targets` when missing; it never guesses missing targets.
+
+The hook runs `uvx wheelgap@latest` with `--deps --explain --suggest --json`, keeping the normal cache.
+Package names and versions are looked up on PyPI; known alternate indexes and offline settings are skipped.
+For a package with a gap it adds advisory context such as:
+
+```text
+pydantic-core 2.41.5: no wheel for Python 3.15 on linux-aarch64; 2.48.0 has one
+```
+
+Clean checks are silent. Target discovery and the dependency check share a 20-second limit. On timeout the
+hook reports only that it did not finish, never that the dependencies are compatible. The install still
+runs through Claude Code's normal permission checks: the hook never changes the command or blocks it.
+
 ## A Cursor rule
 
 For a Cursor project rule instead, copy

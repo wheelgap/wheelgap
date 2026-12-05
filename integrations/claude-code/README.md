@@ -6,6 +6,10 @@ Pyodide, iOS and Android), and to suggest the release or gap wheel that fixes ea
 fails with "Failed building wheel for", when you move to ARM, Alpine or a new Python, or when you ask whether your
 dependencies will install somewhere.
 
+The plugin also warns before straightforward dependency installs when a package lacks wheels on the project's
+configured or discoverable targets. This advisory Bash hook needs Python 3.11 or later as `python3` and uv,
+shares a 20-second limit for target discovery and the wheel check, and never blocks the install.
+
 ## What it runs and fetches
 
 - It runs `uvx wheelgap@latest` (the [wheelgap](https://pypi.org/project/wheelgap/) package from PyPI, MIT licensed),
