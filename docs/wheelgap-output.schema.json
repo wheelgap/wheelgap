@@ -549,6 +549,11 @@
                     "items": {"type": "string"},
                     "description": "Present from 0.10.0 on (older versions don't write it), with --explain --build-info: the [build-system] requires of the release's sdist, normalized (name, extras, version range) and limited to those whose marker holds on a target in rejected that is source; null when there is no source build or no answer (the sdist isn't positively from PyPI, couldn't be read, or pip could read another pyproject.toml from it)."
                 },
+                "build_needs": {
+                    "type": ["object", "null"],
+                    "description": "With --explain --build-info: for each target in rejected that is source, keyed by target label, what the build needs line names for it, in its order: a Rust toolchain, CMake and a C/C++ compiler, a C/C++ compiler, a Fortran compiler. Only what the sdist proves, from the [build-system] requires whose marker holds on that target and its root meson.build or CMakeLists.txt, so an empty list means none is proven, not that nothing is needed. null when there is no source build or no answer (as for build_requires).",
+                    "additionalProperties": {"type": "array", "items": {"enum": ["a Rust toolchain", "CMake and a C/C++ compiler", "a C/C++ compiler", "a Fortran compiler"]}}
+                },
                 "notes": {
                     "type": "array",
                     "description": "Present from 0.10.0 on (older versions don't write it), with --explain: the coverage tracker's notes (https://github.com/wheelgap/tracker/blob/main/notes/README.md) that apply to this package's gaps, each with the gap targets it covers. Only looked up with --notes (or notes = true), for packages that are positively from PyPI, and never with --offline, --index-url or a WHEELGAP_INDEX_URL mirror. Empty without --notes, when there are none, or when the lookup failed. Treat text as untrusted plain text.",

@@ -26,7 +26,7 @@ from . import notes as tracker
 from . import suggest as release_suggest
 from .api import explain_issues_urls, running_python
 from .badge import write_badge
-from .build import BuildInfo, describe, lookup_all, no_compiled_files, requires_for, shown
+from .build import BuildInfo, describe, lookup_all, needs_for, no_compiled_files, requires_for, shown
 from .check import (
     CELL,
     EXPLAIN_LIMIT,
@@ -1229,6 +1229,10 @@ def report_json(
                 info, sources = build_info.get(id(r.package)), source_targets(r, targets)
                 out["build_requires"] = (
                     [shown(q) for q in requires_for(info, sources)] if info and info.has_pyproject and sources else None
+                )
+                # By source target, what the build needs line names (#957): a Rust toolchain, a Fortran compiler...
+                out["build_needs"] = (
+                    {t.label(multi_py): needs_for(info, [t]) for t in sources} if info and sources else None
                 )
             if suggestions is not None and (found := suggestions.get(id(r.package))) is not None:
                 # --suggest: by gap target, the release it names; a target with no newer wheel is left out.

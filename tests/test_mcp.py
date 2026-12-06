@@ -744,7 +744,7 @@ def test_check_lockfile_dependencies_resolves_transitive_gaps(tmp_path):
     assert crypt["via"] == {"3.14 win-arm64": ["app", "lib", "crypt"]}
     assert crypt["direct"] == {"3.14 win-arm64": ["app"]}  # labelled like results, as via is
     # Only the tool's own keys: --explain's others (rejected wheels, notes...) aren't part of the answer.
-    assert not set(crypt) & {"rejected", "issues_url", "notes", "build_lab", "build_requires", "suggest"}
+    assert not set(crypt) & {"rejected", "issues_url", "notes", "build_lab", "build_requires", "build_needs", "suggest"}
     assert data["ok"] is False
 
 

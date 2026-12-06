@@ -852,6 +852,7 @@ def test_build_info_is_opt_in(capsys, tmp_path, fake_files):
     assert "build needs" not in out and fake_files.calls == []  # a lockfile is still read offline
     _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--json")
     assert "build_requires" not in json.loads(out)["packages"][0]
+    assert "build_needs" not in json.loads(out)["packages"][0]
     _, out, _ = run(capsys, lock, *TARGETS, "--build-info")  # only with --explain
     assert "build needs" not in out and fake_files.calls == []
 
@@ -862,6 +863,8 @@ def test_build_info_is_opt_in(capsys, tmp_path, fake_files):
     (tmp_path / "pyproject.toml").write_text("[tool.wheelgap]\nbuild-info = true\n")
     _, out, _ = run(capsys, str(tmp_path), *TARGETS, "--explain", "--json")
     assert json.loads(out)["packages"][0]["build_requires"] == ["maturin<2,>=1"]
+    rust = ["a Rust toolchain"]
+    assert json.loads(out)["packages"][0]["build_needs"] == {"linux-x86_64": rust, "win-amd64": rust}
     _, out, _ = run(capsys, str(tmp_path), *TARGETS, "--explain", "--markdown")
     assert "build needs: at least a Rust toolchain (maturin<2,>=1)" in out
     fake_files.calls.clear()
@@ -949,11 +952,14 @@ def test_only_source_cells(capsys, tmp_path, fake_pypi, fake_files):
     args = ("fastlib==2.0.0", "-p", "3.13", "--explain", "--build-info", "--json")
     _, out, _ = run(capsys, *args, "-t", "linux-x86_64", "--all")
     assert json.loads(out)["packages"][0]["build_requires"] is None
+    assert json.loads(out)["packages"][0]["build_needs"] is None
     _, out, _ = run(capsys, *args, "-t", "linux-x86_64,win-amd64", "--ignore", "fastlib:win-amd64", "--all")
     assert json.loads(out)["packages"][0]["build_requires"] is None  # an ignored target isn't explained
+    assert json.loads(out)["packages"][0]["build_needs"] is None
     assert fake_files.calls == []
     _, out, _ = run(capsys, *args, "-t", "linux-x86_64,win-amd64")
     assert json.loads(out)["packages"][0]["build_requires"] == ["maturin<2,>=1"]
+    assert json.loads(out)["packages"][0]["build_needs"] == {"win-amd64": ["a Rust toolchain"]}  # the wheel cell isn't
     assert len(fake_files.calls) == 1
 
 
@@ -961,6 +967,7 @@ def test_no_lookup_for_missing_cells(capsys, tmp_path, fake_files):
     fake_files.files["nowheels-0.9.tar.gz"] = nowheels_sdist(tmp_path)
     _, out, _ = run(capsys, uv_lock(tmp_path), "-p", "3.13", "-t", "pyodide", "--explain", "--build-info", "--json")
     assert json.loads(out)["packages"][0]["build_requires"] is None
+    assert json.loads(out)["packages"][0]["build_needs"] is None
     assert fake_files.calls == []
 
 
@@ -980,8 +987,11 @@ def test_markers_skip_ignored_targets(capsys, tmp_path, fake_files):
     args = (uv_lock(tmp_path), *TARGETS, "--explain", "--build-info", "--json")
     _, out, _ = run(capsys, *args)
     assert json.loads(out)["packages"][0]["build_requires"] == ["maturin", "setuptools"]
+    # Each target gets its own needs: the marker holds on Windows only.
+    assert json.loads(out)["packages"][0]["build_needs"] == {"linux-x86_64": [], "win-amd64": ["a Rust toolchain"]}
     _, out, _ = run(capsys, *args, "--ignore", "nowheels:win-amd64")
     assert json.loads(out)["packages"][0]["build_requires"] == ["setuptools"]
+    assert json.loads(out)["packages"][0]["build_needs"] == {"linux-x86_64": []}
 
 
 PAYLOADS = ["\n::error file=x::boom", "`whoami`", "</details>evil", "\x1b[31mred"]
@@ -2095,6 +2105,38 @@ def test_describe_with_fortran():
     )
 
 
+@pytest.mark.parametrize(
+    ("requires", "backend", "fortran", "expected"),
+    [
+        (["maturin>=1,<2"], "maturin", False, [build.RUST]),
+        (["setuptools", "setuptools-rust"], None, False, [build.RUST]),
+        (["scikit-build-core>=0.10", "pybind11"], "scikit_build_core.build", False, [build.CMAKE]),
+        (["meson-python", "Cython>=3"], "mesonpy", False, [build.COMPILER]),
+        (["meson-python", "cython"], "mesonpy", True, [build.COMPILER, build.FORTRAN]),
+        # describe's order, whatever the requirements' order.
+        (["cython", "cmake", "maturin"], None, True, [build.RUST, build.CMAKE, build.COMPILER, build.FORTRAN]),
+        (["flit-core"], "flit_core.buildapi", True, [build.FORTRAN]),  # a pure backend still needs Fortran here
+        (["setuptools>=61", "wheel"], "setuptools.build_meta", False, []),  # nothing proven, not "nothing needed"
+        (["flit_core >=3.2,<4"], "flit_core.buildapi", False, []),  # describe's "no compiler"
+        ([], None, False, []),
+        (["maturin; sys_platform == 'win32'", "setuptools"], None, False, []),  # the marker doesn't hold on Linux
+    ],
+)
+def test_needs_for(requires, backend, fortran, expected):
+    bi = build.BuildInfo(info(requires, backend).requires, backend, False, False, fortran=fortran)
+    assert build.needs_for(bi, LINUX) == expected
+    for need in expected:  # each is named in the text line too
+        assert need in (describe(bi, LINUX) or "")
+
+
+def test_needs_for_reads_the_requirements_describe_shows():
+    # Past build.SHOWN requirements, describe says "and N more" and names no need from them: nor does needs_for.
+    reqs = [f"plain-{i}" for i in range(build.SHOWN)] + ["maturin"]
+    bi = info(reqs)
+    assert build.needs_for(bi, LINUX) == []
+    assert "Rust" not in (describe(bi, LINUX) or "") and "and 1 more" in (describe(bi, LINUX) or "")
+
+
 def test_cli_explain_and_fix_with_fortran_sdist(capsys, tmp_path, fake_pypi, fake_files):
     data = sdist(
         tmp_path,
@@ -2107,6 +2149,9 @@ def test_cli_explain_and_fix_with_fortran_sdist(capsys, tmp_path, fake_pypi, fak
 
     _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info")
     assert "  build needs: at least a C/C++ compiler (meson-python, cython), a Fortran compiler" in out
+    _, out_json, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--json")
+    needs = ["a C/C++ compiler", "a Fortran compiler"]  # the same as the text line, by source target (#957)
+    assert json.loads(out_json)["packages"][0]["build_needs"] == {"linux-x86_64": needs, "win-amd64": needs}
 
     # Cached answer round-trips with fortran=True and no further download.
     fake_files.calls.clear()

@@ -248,6 +248,15 @@ def describe(info: BuildInfo, targets: list[Target]) -> str | None:
     return f"at least {', '.join(items)}" if items else None
 
 
+def needs_for(info: BuildInfo, targets: list[Target]) -> list[str]:
+    """The needs describe names for `targets`, in its order (RUST, CMAKE, COMPILER, FORTRAN), from the same
+    requirements: only what's proven, so [] when the sdist proves none."""
+    found = {NEEDS.get(canonicalize_name(r.name)) for r in requires_for(info, targets)[:SHOWN]}
+    if info.fortran:
+        found.add(FORTRAN)
+    return [need for need in (RUST, CMAKE, COMPILER, FORTRAN) if need in found]
+
+
 @dataclass(frozen=True)
 class SystemPackages:
     """--fix, for a gap with no fix on a Linux target: the distro packages that provide what the sdist's build

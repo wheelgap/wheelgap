@@ -3163,6 +3163,7 @@ def _assert_matches_output_schema(data):
             "direct",
             "issues_url",
             "build_requires",
+            "build_needs",
             "notes",
             "build_lab",
             "bundled",
@@ -3202,6 +3203,10 @@ def _assert_matches_output_schema(data):
         if "build_requires" in pkg:
             reqs = pkg["build_requires"]
             assert reqs is None or (isinstance(reqs, list) and all(isinstance(r, str) for r in reqs))
+        if "build_needs" in pkg:  # source targets only, each a list of needs
+            needs = pkg["build_needs"]
+            assert needs is None or (isinstance(needs, dict) and set(needs) <= set(pkg["rejected"]))
+            assert all(isinstance(n, str) for ns in (needs or {}).values() for n in ns)
         if "conda_forge" in pkg:  # a hint for some of the targets in rejected, never an empty one
             assert pkg["conda_forge"]["builds"] and set(pkg["conda_forge"]["builds"]) <= set(pkg["rejected"])
             assert all(pkg["conda_forge"]["builds"].values())
@@ -3323,7 +3328,7 @@ def test_json_output_matches_schema(capsys, fixtures):
             assert all("rejected" in pkg and "via" in pkg and "notes" in pkg for pkg in data["packages"])
         else:
             assert all("notes" not in pkg for pkg in data["packages"])
-        assert not any("build_requires" in pkg for pkg in data["packages"])  # only with --build-info
+        assert not any("build_requires" in pkg or "build_needs" in pkg for pkg in data["packages"])  # --build-info
         if "winonly" in args:
             assert "winonly" in data["ignored"]
             assert all(pkg["name"] != "winonly" for pkg in data["packages"])
@@ -3344,6 +3349,8 @@ def test_json_build_info_matches_schema(capsys, tmp_path, fake_pypi, fake_files)
     data = json.loads(out)
     _assert_matches_output_schema(data)
     assert {p["name"]: p["build_requires"] for p in data["packages"]} == {"fastlib": None, "nowheels": ["maturin>=1"]}
+    needs = {p["name"]: p["build_needs"] for p in data["packages"]}
+    assert needs == {"fastlib": None, "nowheels": {"linux-x86_64": ["a Rust toolchain"]}}
 
 
 def test_json_build_lab_matches_schema(capsys, tmp_path, tracker):
