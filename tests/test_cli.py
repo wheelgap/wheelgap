@@ -3163,6 +3163,7 @@ def _assert_matches_output_schema(data):
             "direct",
             "issues_url",
             "build_requires",
+            "build_needs",
             "notes",
             "build_lab",
             "bundled",
@@ -3202,6 +3203,16 @@ def _assert_matches_output_schema(data):
         if "build_requires" in pkg:
             reqs = pkg["build_requires"]
             assert reqs is None or (isinstance(reqs, list) and all(isinstance(r, str) for r in reqs))
+        if "build_needs" in pkg:  # the toolchains the text's "build needs" line names, never repeated
+            needs = pkg["build_needs"]
+            assert "build_requires" in pkg  # the two come and go together, with --build-info
+            assert needs is None or (isinstance(needs, list) and len(needs) == len(set(needs)))
+            assert needs is None or set(needs) <= {
+                "a Rust toolchain",
+                "CMake and a C/C++ compiler",
+                "a C/C++ compiler",
+                "a Fortran compiler",
+            }
         if "conda_forge" in pkg:  # a hint for some of the targets in rejected, never an empty one
             assert pkg["conda_forge"]["builds"] and set(pkg["conda_forge"]["builds"]) <= set(pkg["rejected"])
             assert all(pkg["conda_forge"]["builds"].values())

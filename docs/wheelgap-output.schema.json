@@ -549,6 +549,11 @@
                     "items": {"type": "string"},
                     "description": "Present from 0.10.0 on (older versions don't write it), with --explain --build-info: the [build-system] requires of the release's sdist, normalized (name, extras, version range) and limited to those whose marker holds on a target in rejected that is source; null when there is no source build or no answer (the sdist isn't positively from PyPI, couldn't be read, or pip could read another pyproject.toml from it)."
                 },
+                "build_needs": {
+                    "type": ["array", "null"],
+                    "items": {"type": "string", "enum": ["a Rust toolchain", "CMake and a C/C++ compiler", "a C/C++ compiler", "a Fortran compiler"]},
+                    "description": "Present from 0.19.0 on (older versions don't write it), with --explain --build-info: the toolchains the text output's `build needs` line names for the release's sdist, in that line's order, e.g. [\"a C/C++ compiler\", \"a Fortran compiler\"]. Read from the [build-system] requires whose marker holds on a source target in rejected, and from the sdist's root meson.build or CMakeLists.txt (Fortran), so it can be set when build_requires is null. Empty array when the build needs none of them (a pure backend such as flit-core, or only setuptools); null when there is no source build or no answer."
+                },
                 "notes": {
                     "type": "array",
                     "description": "Present from 0.10.0 on (older versions don't write it), with --explain: the coverage tracker's notes (https://github.com/wheelgap/tracker/blob/main/notes/README.md) that apply to this package's gaps, each with the gap targets it covers. Only looked up with --notes (or notes = true), for packages that are positively from PyPI, and never with --offline, --index-url or a WHEELGAP_INDEX_URL mirror. Empty without --notes, when there are none, or when the lookup failed. Treat text as untrusted plain text.",

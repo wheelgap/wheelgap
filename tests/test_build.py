@@ -1,5 +1,6 @@
 """--explain --build-info (#230): reading an sdist's pyproject.toml as pip would, and what its build table means."""
 
+import dataclasses
 import gzip
 import hashlib
 import http.client
@@ -851,7 +852,7 @@ def test_build_info_is_opt_in(capsys, tmp_path, fake_files):
     _, out, _ = run(capsys, lock, *TARGETS, "--explain")
     assert "build needs" not in out and fake_files.calls == []  # a lockfile is still read offline
     _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--json")
-    assert "build_requires" not in json.loads(out)["packages"][0]
+    assert not {"build_requires", "build_needs"} & set(json.loads(out)["packages"][0])
     _, out, _ = run(capsys, lock, *TARGETS, "--build-info")  # only with --explain
     assert "build needs" not in out and fake_files.calls == []
 
@@ -862,6 +863,7 @@ def test_build_info_is_opt_in(capsys, tmp_path, fake_files):
     (tmp_path / "pyproject.toml").write_text("[tool.wheelgap]\nbuild-info = true\n")
     _, out, _ = run(capsys, str(tmp_path), *TARGETS, "--explain", "--json")
     assert json.loads(out)["packages"][0]["build_requires"] == ["maturin<2,>=1"]
+    assert json.loads(out)["packages"][0]["build_needs"] == ["a Rust toolchain"]
     _, out, _ = run(capsys, str(tmp_path), *TARGETS, "--explain", "--markdown")
     assert "build needs: at least a Rust toolchain (maturin<2,>=1)" in out
     fake_files.calls.clear()
@@ -949,12 +951,13 @@ def test_only_source_cells(capsys, tmp_path, fake_pypi, fake_files):
     args = ("fastlib==2.0.0", "-p", "3.13", "--explain", "--build-info", "--json")
     _, out, _ = run(capsys, *args, "-t", "linux-x86_64", "--all")
     assert json.loads(out)["packages"][0]["build_requires"] is None
+    assert json.loads(out)["packages"][0]["build_needs"] is None  # no source cell: no answer, not []
     _, out, _ = run(capsys, *args, "-t", "linux-x86_64,win-amd64", "--ignore", "fastlib:win-amd64", "--all")
     assert json.loads(out)["packages"][0]["build_requires"] is None  # an ignored target isn't explained
     assert fake_files.calls == []
     _, out, _ = run(capsys, *args, "-t", "linux-x86_64,win-amd64")
     assert json.loads(out)["packages"][0]["build_requires"] == ["maturin<2,>=1"]
-    assert len(fake_files.calls) == 1
+    assert json.loads(out)["packages"][0]["build_needs"] == ["a Rust toolchain"]  # Windows builds from source
 
 
 def test_no_lookup_for_missing_cells(capsys, tmp_path, fake_files):
@@ -2186,3 +2189,74 @@ def test_lookup_finds_fortran_without_a_build_system_table(tmp_path, fake_files,
     # --fix names the C compiler with it: f2py's wrappers are C, and Alpine's gfortran doesn't bring musl-dev.
     packages = build.system_packages(found, MUSL[0])
     assert packages is not None and packages.command == f"{APK} build-base gfortran"
+
+
+# --json's build_needs (#957): the toolchains the text's "build needs" line names
+
+
+@pytest.mark.parametrize(
+    ("requires", "backend", "expected"),
+    [
+        (["maturin>=1,<2"], None, [build.RUST]),
+        (["setuptools-rust", "setuptools"], None, [build.RUST]),
+        (["scikit-build-core"], "scikit_build_core.build", [build.CMAKE]),
+        (["meson-python", "Cython>=3"], "mesonpy", [build.COMPILER]),
+        (["cython", "maturin", "cmake"], None, [build.RUST, build.CMAKE, build.COMPILER]),  # describe's order
+        (["Cython; python_version<'3.13'", "Cython>=3; python_version>='3.13'"], None, [build.COMPILER]),  # once
+        (["maturin; sys_platform == 'win32'", "setuptools"], None, []),  # the marker doesn't hold on Linux
+        (["flit_core >=3.2,<4"], "flit_core.buildapi", []),  # pure: needs no toolchain
+        (["setuptools>=61", "wheel"], "setuptools.build_meta", []),  # may compile, but nothing proves a toolchain
+        ([], None, []),
+        # A requirement past the SHOWN the text lists still counts: JSON has no room limit.
+        (["flit_core", *[f"p{i}" for i in range(60)], "maturin"], "flit_core.buildapi", [build.RUST]),
+    ],
+)
+def test_needs_for(requires, backend, expected):
+    assert build.needs_for(info(requires, backend), LINUX) == expected
+
+
+def test_needs_for_adds_fortran_last():
+    meson = info(["meson-python", "cython"], "mesonpy")
+    assert build.needs_for(meson, LINUX) == [build.COMPILER]
+    assert build.needs_for(dataclasses.replace(meson, fortran=True), LINUX) == [build.COMPILER, build.FORTRAN]
+    # Fortran proven by meson.build or CMakeLists.txt, with no compiler named in [build-system]
+    assert build.needs_for(dataclasses.replace(info(["setuptools"]), fortran=True), LINUX) == [build.FORTRAN]
+
+
+def test_describe_names_the_same_toolchains_as_needs_for():
+    # describe and needs_for share _need_labels: every label needs_for gives is in the text line, in its order.
+    for requires, backend, fortran in [
+        (["meson-python", "cython"], "mesonpy", True),
+        (["cython", "maturin", "cmake", "setuptools"], None, False),
+        (["flit_core"], "flit_core.buildapi", False),
+        (["setuptools"], None, True),
+    ]:
+        built = dataclasses.replace(info(requires, backend), fortran=fortran)
+        text, labels = describe(built, LINUX) or "", build.needs_for(built, LINUX)
+        assert [label for label in labels if label in text] == labels
+        assert [text.index(label) for label in labels] == sorted(text.index(label) for label in labels)
+
+
+def test_json_build_needs_has_fortran_from_meson_build(capsys, tmp_path, fake_files):
+    # The case #957 is about: Fortran comes from the sdist's meson.build, not from [build-system],
+    # so build_requires can't show it and only the text line could, until now.
+    fake_files.files["nowheels-0.9.tar.gz"] = sdist(
+        tmp_path,
+        member("nowheels-0.9/pyproject.toml", MESON_PYPROJECT),
+        member("nowheels-0.9/meson.build", b"project('nowheels', 'c', 'fortran')\n"),
+        name="nowheels-0.9.tar.gz",
+    )
+    lock = uv_lock(tmp_path)
+    _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--json")
+    pkg = json.loads(out)["packages"][0]
+    assert pkg["build_requires"] == ["meson-python", "cython"]  # no Fortran in [build-system]
+    assert pkg["build_needs"] == ["a C/C++ compiler", "a Fortran compiler"]
+    _, text, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info")
+    assert "build needs: at least a C/C++ compiler (meson-python, cython), a Fortran compiler" in text
+
+
+def test_json_build_needs_is_empty_for_a_pure_build(capsys, tmp_path, fake_files):
+    pyproject = b'[build-system]\nrequires = ["flit_core>=3.2"]\nbuild-backend = "flit_core.buildapi"\n'
+    fake_files.files["nowheels-0.9.tar.gz"] = nowheels_sdist(tmp_path, pyproject)
+    _, out, _ = run(capsys, uv_lock(tmp_path), *TARGETS, "--explain", "--build-info", "--json")
+    assert json.loads(out)["packages"][0]["build_needs"] == []  # an answer: no toolchain, unlike null

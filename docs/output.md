@@ -267,8 +267,10 @@ rpds-py 0.27.0 on musl-armv7l: ● source
   since it installs for the distro's Python only. `--json --fix` gives the same as `build_packages` in the cell's
   [`fix`](#fix).
 - With `--json --explain --build-info`, each package gets `build_requires`: the same requirements, normalized
-  (`["maturin<2.0,>=1.9"]`), or `null` when there's no source build or no answer. When build info is off for the
-  whole run (see below), the key is left out.
+  (`["maturin<2.0,>=1.9"]`), or `null` when there's no source build or no answer, and `build_needs`: the toolchains
+  the `build needs` line names, in its order (`["a C/C++ compiler", "a Fortran compiler"]`), Fortran included when
+  it comes from the sdist's `meson.build` or `CMakeLists.txt`; `[]` when the build needs none, `null` as for
+  `build_requires`. When build info is off for the whole run (see below), both keys are left out.
 - **It's off by default because it downloads:** lockfiles are otherwise read without contacting the network. Only
   packages that pass [the PyPI-origin rule](how-it-works.md#pypi-origin) are read, `--online` included, so other names
   don't reach pypi.org. Nothing is read in a run with `--index-url`, `WHEELGAP_INDEX_URL` or a `PIP_*`/`UV_*` index

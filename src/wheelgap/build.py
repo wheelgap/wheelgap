@@ -223,6 +223,18 @@ def _pyproject_pure(pyproject: object, pure: bool | None) -> bool | None:
     return pure
 
 
+def _need_labels(requires: list[Requirement], fortran: bool) -> list[str]:
+    """The toolchains `requires` and the sdist's root build files prove, in describe's order."""
+    found = {NEEDS.get(canonicalize_name(r.name)) for r in requires}
+    return [label for label in (RUST, CMAKE, COMPILER) if label in found] + ([FORTRAN] if fortran else [])
+
+
+def needs_for(info: BuildInfo, targets: list[Target]) -> list[str]:
+    """--json's build_needs: the toolchains the "build needs" line names, e.g. ["a C/C++ compiler",
+    "a Fortran compiler"]; [] when the build needs none. Every requirement counts, not only the SHOWN ones."""
+    return _need_labels(requires_for(info, targets), info.fortran)
+
+
 def describe(info: BuildInfo, targets: list[Target]) -> str | None:
     """'at least a Rust toolchain (maturin>=1,<2), setuptools', 'no compiler (flit-core>=3.2)', or None."""
     requires = requires_for(info, targets)
@@ -231,13 +243,11 @@ def describe(info: BuildInfo, targets: list[Target]) -> str | None:
     for req in requires[:SHOWN]:
         label = NEEDS.get(canonicalize_name(req.name))
         (needs.setdefault(label, []) if label else others).append(shown(req))
+
     items = [
-        f"{label} ({', '.join(dict.fromkeys(names))})"
-        for label in (RUST, CMAKE, COMPILER)
-        if (names := needs.get(label))
+        f"{label} ({', '.join(dict.fromkeys(needs[label]))})" if label in needs else label
+        for label in _need_labels(requires[:SHOWN], info.fortran)
     ]
-    if info.fortran:
-        items.append(FORTRAN)
     items += dict.fromkeys(others)
     if len(requires) > SHOWN:
         items.append(f"and {len(requires) - SHOWN} more")

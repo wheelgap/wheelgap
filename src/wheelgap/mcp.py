@@ -1214,6 +1214,7 @@ _EXPLAIN_ONLY = frozenset(
         "notes",
         "build_lab",
         "build_requires",
+        "build_needs",
         "conda_forge",
         "piwheels",
         "suggest",
