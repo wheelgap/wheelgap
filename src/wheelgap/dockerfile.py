@@ -4631,6 +4631,9 @@ def _pytorch_requirements(
     has_index = False
     other: list[str] = []
     while i < len(words):
+        if not is_uv and (skip := _read_flag_words(words, i)):
+            i += skip
+            continue
         word = words[i]
         i += 1
         option, equals, url = word.partition("=")
@@ -4643,6 +4646,10 @@ def _pytorch_requirements(
             has_index = True
         else:
             other.append(word)
+            if not is_uv and word in ("-r", "--requirement") and i < len(words):
+                # Keep the original value adjacent so a later flag can't be removed from an invalid -r pair.
+                other.append(words[i])
+                i += 1
     if not has_index:
         return None
     uv_flags: tuple[str, ...] = ()

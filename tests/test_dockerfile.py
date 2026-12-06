@@ -6784,6 +6784,25 @@ def test_cli_dockerfile_inputs_pytorch_index_has_unknown_rows_without_lookups(
     assert index not in out + err
 
 
+@pytest.mark.parametrize("requirements", ["torch==2.9.1", "-r requirements.txt"])
+def test_cli_dockerfile_inputs_pytorch_index_reads_pip_flags(tmp_path, capsys, fake_pypi, requirements):
+    index = "https://download.pytorch.org/whl/cpu"
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nWORKDIR /app\nCOPY requirements.txt .\n"
+        f"RUN pip install --no-cache-dir --progress-bar off {requirements} --extra-index-url {index} "
+        "--root-user-action=ignore --upgrade -q --quiet --disable-pip-version-check\n",
+    )
+    (tmp_path / "requirements.txt").write_text("torch==2.9.1\n", encoding="utf-8")
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json"]) == 1
+    out, err = capsys.readouterr()
+    report = json.loads(out)
+    assert report["summary"]["complete"] is False
+    assert [(row["name"], set(row["results"].values())) for row in report["packages"]] == [("torch", {"unknown"})]
+    assert index not in out + err
+    assert fake_pypi == []
+
+
 @pytest.mark.parametrize(
     "tail",
     [
@@ -6798,6 +6817,14 @@ def test_cli_dockerfile_inputs_pytorch_index_has_unknown_rows_without_lookups(
         "--index-url https://download.pytorch.org/private --find-links /wheels",
         "-i https://download.pytorch.org/private",
         "--index-url https://download.pytorch.org/private && pip install purewheel",
+        "--index-url https://download.pytorch.org/private --no-deps",
+        "--index-url https://download.pytorch.org/private -c constraints.txt",
+        "--index-url https://download.pytorch.org/private --no-binary=:all:",
+        "--index-url https://download.pytorch.org/private --only-binary=:all:",
+        "--index-url https://download.pytorch.org/private --pre",
+        "--index-url https://download.pytorch.org/private --platform win_amd64",
+        "--index-url https://download.pytorch.org/private --progress-bar invalid",
+        "--progress-bar --index-url https://download.pytorch.org/private off",
     ],
 )
 def test_cli_dockerfile_inputs_pytorch_index_refuses_other_forms_without_echo_or_lookups(
@@ -7096,6 +7123,10 @@ def test_cli_dockerfile_inputs_pip_r_pytorch_index_refuses_a_lock(tmp_path, caps
         # Not a plain FILE: refused as any index option on the line is.
         ('RUN pip install -r "requirements-torch.txt" --index-url https://download.pytorch.org/whl/cpu\n', "--index"),
         ("RUN pip install -r $REQS --index-url https://download.pytorch.org/whl/cpu\n", "--index-url"),
+        (
+            "RUN pip install -r --quiet requirements-torch.txt --index-url https://download.pytorch.org/whl/cpu\n",
+            "--index-url",
+        ),
         (
             "RUN pip install -r requirements-torch.txt -c requirements-torch.txt "
             "--index-url https://download.pytorch.org/whl/cpu\n",

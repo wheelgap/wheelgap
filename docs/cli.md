@@ -169,11 +169,12 @@ When no install line is left to read, that is an error too, and it names the lin
 | `--prefer-binary` | Read only when every requirement the line installs is pinned with `==` (in `FILE`, in the files it includes, and in a `-r` inside a `-c` file; a requirement that a constraint pins with `==` counts) and `--deps` isn't used: otherwise pip may take an older release that has a wheel over a newer one that has none, while wheelgap checks the newest |
 
 **PyTorch's index.** A plain `RUN pip install NAME...` or `RUN pip install -r FILE` (`--requirement FILE`, with
-or without names; no other options), or `RUN uv pip install --system NAME...`
+or without names) accepts the ignored pip options above, including `--no-cache-dir`, `--upgrade`, `--quiet`,
+`--progress-bar off`, `--root-user-action ignore` and `--disable-pip-version-check`. A `RUN uv pip install --system NAME...`
 (or with `ENV UV_SYSTEM_PYTHON=1`) with only uv's own output, cache and link options (`--no-cache`, `--link-mode`,
-`-q`), on a `RUN` that may have a cache mount, with one `--index-url` or
-`--extra-index-url` on the exact HTTPS host `download.pytorch.org` no longer stops the rest of the check. For
-example, `RUN pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu` lists `torch` as
+`-q`) is also read. For either installer, the `RUN` may have a cache mount and must have one `--index-url` or
+`--extra-index-url` on the exact HTTPS host `download.pytorch.org`. For example,
+`RUN pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu` lists `torch` as
 `unknown`, with its Dockerfile line. On a `-r FILE` line, every package in `FILE` and in the files it includes is
 `unknown` the same way. Wheelgap sends none of the names on that line to either index: even with
 `--extra-index-url`, pip or uv might choose a file from that host. A later requirement for the same name in the same
@@ -183,7 +184,7 @@ the index line. Ordinary names on other lines are still checked. This is not a c
 warns, `--json` sets
 `summary.complete` to `false`, and `--deps` refuses because the uninspected packages can change the dependency
 set. Index URLs are not printed. Other index choices, mirrors, URLs with credentials, ports, queries or fragments,
-compound commands, a `-c FILE`, a quoted or variable `FILE`, a `pylock.toml` and any other pip option on the line
+compound commands, a `-c FILE`, a quoted or variable `FILE`, a `pylock.toml` and other pip options such as `--no-deps`
 are still refused, as is a `uv pip install` line with
 `-r`, `-c`, `-U`, `--reinstall` or `--reinstall-package` (which would also replace what earlier lines installed) or
 without `--system`.
