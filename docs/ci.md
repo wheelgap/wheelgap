@@ -85,6 +85,7 @@ The gap table also goes to the run's summary page.
 | --- | --- | --- |
 | `args` | `""` | the arguments passed to wheelgap, as on the [command line](cli.md) |
 | `summary` | `"true"` | also write the gap table to the job summary page (skipped when `args` include `--json`); `"false"` turns it off |
+| `share` | `"true"` | for a public github.com repository, end that summary with a link that reruns the same check on the [repo checker](https://wheelgap.github.io/tracker/check/); see [below](#share) |
 | `compare-to` | `""` | `base`, or a git ref such as `origin/main`, to fail only when the pull request makes the lockfile worse; see [below](#compare-to) |
 | `comment` | `"false"` | with `compare-to`: also post one pull request comment when something got worse, and edit it on later runs |
 | `fix` | `"true"` | with `compare-to`: say how to fix each gap that got worse, as [`--fix`](cli.md#fix) does; `"false"` looks nothing up; see [below](#pr-gate) |
@@ -98,6 +99,27 @@ or not `comment: true` posts it.
 
 The step's result is wheelgap's exit code: [`--fail-on missing`](cli.md#fail-on), [`--ignore`](cli.md#ignore) and
 [`--exit-zero`](cli.md#exit-zero) in `args` work as they do on the command line.
+
+### Sharing the result {#share}
+
+For a public repository on github.com, the job summary ends with "Share this result:" and a link to the
+[repo checker](https://wheelgap.github.io/tracker/check/) with the same file, Pythons and platforms, so anyone can
+see the result and share its card. The link is built from wheelgap's own `--json` report of the run, so `-p next`,
+`-t all` and aliases are named as the page names them. Set `share: "false"` to leave it out.
+
+The link is only added when the page can rerun exactly this check, and is left out:
+
+- for a private repository, on GitHub Enterprise Server, and on `schedule` events, whose payload doesn't say whether
+  the repository is public;
+- with `compare-to` or `dist`, with `summary: "false"`, and when no report was written;
+- when `args` hold anything but one input and `-p`, `-t`, `--explain` and `--quiet`/`--no-quiet` (so not for
+  `diff`, `--dockerfile`, `--glibc`, `--ignore`, `--no-dev` and the like), or the input's `[tool.wheelgap]` sets
+  anything but `python`, `targets` and `quiet`;
+- when the run read more than one file, the file isn't in a checkout of this same repository, or a Python or
+  platform isn't one the page checks (such as `linux-riscv64` from `-t everything`).
+
+The page checks the repository's default branch, so on a `pull_request` run the link shows the default branch's
+result, not the pull request's.
 
 ### Only fail when a pull request makes things worse {#compare-to}
 

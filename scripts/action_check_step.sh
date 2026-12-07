@@ -26,8 +26,25 @@ code=$?
 # Exit code 2 means bad input, which the log above already explains. The extra flags go first
 # so a `--` in args can't turn them into package names, and only a real Markdown report is
 # appended (not help, --version or --list-targets output).
+wrote=
 if [ "$WHEELGAP_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ "$code" -le 1 ]; then
   report=$(pipx run --spec "$GITHUB_ACTION_PATH" wheelgap --markdown --no-quiet --exit-zero "$@" 2>/dev/null) \
-    && [[ "$report" == "### wheelgap"* ]] && printf '%s\n' "$report" >> "$GITHUB_STEP_SUMMARY"
+    && [[ "$report" == "### wheelgap"* ]] && printf '%s\n' "$report" >> "$GITHUB_STEP_SUMMARY" && wrote=1
+fi
+# A public github.com repository's report ends with the repo checker link for this same check, so the team is one
+# click from a result it can share. The link must rerun exactly this check, so it is built from a --json run's own
+# targets and file, and left out whenever the page can't repeat it (scripts/action_share_link.py says when). --check
+# first, so a run the page can't repeat costs no --json run. Nothing for private repositories, or with share off.
+if [ -n "$wrote" ] && [ "${WHEELGAP_SHARE:-}" = "true" ]; then
+  py=
+  for candidate in python3 python; do
+    "$candidate" -c "import sys; sys.exit(sys.version_info < (3, 9))" 2>/dev/null && py=$candidate && break
+  done
+  helper=$GITHUB_ACTION_PATH/scripts/action_share_link.py
+  if [ -n "$py" ] && "$py" "$helper" --check "$@" 2>/dev/null; then
+    json=$(pipx run --spec "$GITHUB_ACTION_PATH" wheelgap --json --exit-zero "$@" 2>/dev/null) \
+      && share=$(printf '%s\n' "$json" | "$py" "$helper" "$@" 2>/dev/null) && [ -n "$share" ] \
+      && printf '\nShare this result: %s\n' "$share" >> "$GITHUB_STEP_SUMMARY"
+  fi
 fi
 exit "$code"

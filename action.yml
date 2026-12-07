@@ -18,6 +18,14 @@ inputs:
     description: Also write the gap table to the job summary page (true or false; skipped when args include --json).
     required: false
     default: "true"
+  share:
+    description: >-
+      End the job summary of a public github.com repository's check with a link that reruns the same check on the
+      repo checker page (true or false). Left out when the page can't repeat the check exactly (see the docs), for
+      private repositories, with compare-to or dist, and on schedule events, which don't say whether the repository
+      is public.
+    required: false
+    default: "true"
   compare-to:
     description: >
       "base" to fail only when the pull request makes the lockfile worse than on its base branch, or a git ref to
@@ -83,6 +91,10 @@ runs:
         WHEELGAP_ARGS: ${{ inputs.args }}
         WHEELGAP_DIST: ${{ inputs.dist }}
         WHEELGAP_SUMMARY: ${{ inputs.summary }}
+        WHEELGAP_SHARE: ${{ inputs.share }}
+        WHEELGAP_REPO: ${{ github.repository }}
+        WHEELGAP_REPO_PRIVATE: ${{ github.event.repository.private }}
+        WHEELGAP_SERVER_URL: ${{ github.server_url }}
         FORCE_COLOR: "1"
       # WHEELGAP_ARGS is split into separate arguments in the script. It is a file, so the log shows this one
       # line rather than the whole script.
