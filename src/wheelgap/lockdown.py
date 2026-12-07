@@ -287,14 +287,26 @@ def _compiled_from(tool: str, command: list[str] | None, compiled: Path, source_
 
 def compile_note(target: WriteTarget, plan: Plan) -> tuple[str, bool] | None:
     """For lines written to a .in: what regenerating the file pip reads does with them, and whether that's a warning.
-    Checked with pip-tools 7.7.0: pip-compile copies them, `:all:` first (its OutputWriter's write_format_controls).
-    Only pip-compile's files get here: _requirements_target refuses the others."""
+    Only pip-compile's files get here: _requirements_target refuses the others. pip-tools 7.5.0 and later copy the
+    lines `:all:` first (OutputWriter.write_format_controls; checked with 7.5.0 and 7.7.0); 6.14.0 to 7.4.1 put the
+    --no-binary lines first, which pip 26.3 reads as refusing those packages. The header doesn't record the version.
+    pip-compile resolves under the lines too, so it needs the wheels on the machine it runs on."""
     if target.compiled is None:
         return None
     regenerate = f"regenerate {target.compiled.name} to apply them"
     if target.command is not None and "--no-emit-options" in target.command:
         return f"{regenerate}: pip-compile leaves them out while its command has --no-emit-options", True
-    return f"{regenerate}: pip-compile copies them into it in this order", False
+    resolves = (
+        "pip-compile resolves under these lines too, so regenerate on one of the checked targets (or in CI on one): "
+        "elsewhere it can fail, or pick other pins where a pin has no wheel"
+    )
+    if plan._allowed_names():
+        return (
+            f"{regenerate} with pip-tools 7.5.0 or later (check `pip-compile --version`): older versions write the "
+            f"--no-binary lines before --only-binary :all:, which pip reads as refusing those packages. {resolves}",
+            True,
+        )
+    return f"{regenerate}: pip-compile copies them into it. {resolves}", False
 
 
 def _requirements_target(source: Source) -> WriteTarget:
@@ -305,12 +317,18 @@ def _requirements_target(source: Source) -> WriteTarget:
     fc = source.format_control
     if fc is not None and fc.prefer_binary:
         raise SourceError(f"{path}: --write won't add build settings beside --prefer-binary ({fc.prefer_binary})")
-    original = _replaceable(path, "requirements file")
+    # Read only for now: a generated file isn't replaced (its .in is), so it may be read-only or linked.
+    try:
+        original = path.read_bytes()
+    except OSError as e:
+        raise SourceError(f"{path}: couldn't read the requirements file for --write ({e})") from None
     text = _requirements_text(path, original)
     if line := _pip_build_option(text):
         raise SourceError(f"{path}: --write won't add build settings beside existing ones ({line})")
     compiled = _compiled_by(text, source.compiled)
     if compiled is None:
+        if _replaceable(path, "requirements file") != original:
+            raise SourceError(f"{path}: the requirements file changed while reading it; run --write again")
         return WriteTarget(path, original)
     tool, command = compiled
     how = f"by {tool}"
@@ -332,7 +350,9 @@ def _requirements_target(source: Source) -> WriteTarget:
         raise SourceError(
             f"{path} looks generated (it pins every requirement with --hash or has `# via` lines) but doesn't say by "
             "what, and a uv pip compile regenerate would drop these lines or write --no-binary before --only-binary "
-            f":all:, so pip would refuse the packages that have to build: {instead}"
+            ":all:, so pip would refuse the packages that have to build: if pip-compile makes it, add the lines "
+            "lockdown prints without --write to its .in and regenerate with pip-tools 7.5.0 or later (older ones "
+            f"write them in that wrong order too); otherwise {instead}"
         )
     if source_in == path or not (source_in.exists() or source_in.is_symlink()):
         raise SourceError(

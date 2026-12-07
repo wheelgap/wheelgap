@@ -800,15 +800,28 @@ def test_write_requirements_covers_the_files_it_includes(capsys, fake_pypi, deps
     assert _pip_reads(reqs) == {"fastlib": "source only", "purewheel": "wheel only"}
 
 
+RESOLVES = (
+    "pip-compile resolves under these lines too, so regenerate on one of the checked targets (or in CI on one): "
+    "elsewhere it can fail, or pick other pins where a pin has no wheel"
+)
+# pip-tools before 7.5.0 writes the --no-binary lines first, and the header doesn't say which version wrote it.
+NEEDS_7_5 = (
+    "regenerate requirements.txt to apply them with pip-tools 7.5.0 or later (check `pip-compile --version`): older "
+    "versions write the --no-binary lines before --only-binary :all:, which pip reads as refusing those packages. "
+    + RESOLVES
+)
+
+
 @pytest.mark.parametrize(
     "header,warning,note",
     [
-        (PIP_COMPILE.format("pip-compile --generate-hashes requirements.in"), False, "pip-compile copies them into it"),
-        (PIP_COMPILE.format("pip-compile --generate-hashes"), False, "pip-compile copies them into it in this order"),
+        (PIP_COMPILE.format("pip-compile --generate-hashes requirements.in"), True, NEEDS_7_5),
+        (PIP_COMPILE.format("pip-compile --generate-hashes"), True, NEEDS_7_5),
         (
             PIP_COMPILE.format("pip-compile --no-emit-options --output-file=requirements.txt requirements.in"),
             True,
-            "pip-compile leaves them out while its command has --no-emit-options",
+            "regenerate requirements.txt to apply them: pip-compile leaves them out while its command has "
+            "--no-emit-options",
         ),
     ],
 )
@@ -826,7 +839,7 @@ def test_write_generated_requirements_goes_to_the_in_source(capsys, fake_pypi, t
         f"wheelgap: wrote --only-binary :all:, --no-binary fastlib to {source} (the source requirements.txt is "
         "compiled from)\n"
     ) in err
-    assert f"wheelgap: {'warning' if warning else 'note'}: regenerate requirements.txt to apply them: {note}" in err
+    assert f"wheelgap: {'warning' if warning else 'note'}: {note}\n" in err
     assert reqs.read_bytes() == compiled  # a regenerate would drop lines added here
     assert source.read_bytes() == b"# what the app needs\n" + PIP_LINES + b"fastlib\npurewheel\n"
     assert _pip_reads(source) == {"fastlib": "source only", "purewheel": "wheel only"}
@@ -836,8 +849,43 @@ def test_write_generated_requirements_goes_to_the_in_source(capsys, fake_pypi, t
     code, out, _ = run(capsys, "lockdown", str(reqs), *PIP_TARGET, "--write")
     assert code == 0
     assert f"Wrote these lines to {source}, the source requirements.txt is compiled from, in this order:" in out
-    assert f"Regenerate requirements.txt to apply them: {note}" in out
+    assert f"R{note[1:]}.\n" in out
     assert ("! Regenerate" in out) is warning
+
+
+def test_write_generated_requirements_without_exemptions_notes_only_where_to_regenerate(capsys, fake_pypi, tmp_path):
+    """With nothing to let build there's no --no-binary line for an old pip-compile to put first: the note says only
+    that pip-compile resolves under the lines."""
+    reqs = tmp_path / "requirements.txt"
+    reqs.write_bytes(_compiled(PIP_COMPILE.format("pip-compile requirements.in"), ("purewheel==3.1",)).encode())
+    source = tmp_path / "requirements.in"
+    source.write_bytes(b"purewheel\n")
+    code, _, err = run(capsys, "lockdown", str(reqs), *PIP_TARGET, "--json", "--write")
+    assert code == 0
+    assert (
+        f"wheelgap: note: regenerate requirements.txt to apply them: pip-compile copies them into it. {RESOLVES}\n"
+        in err
+    )
+    assert "7.5.0" not in err
+    assert source.read_bytes() == b"--only-binary :all:\npurewheel\n"
+
+
+@pytest.mark.parametrize("case", ["read-only", "hard-link"])
+def test_write_to_the_in_source_leaves_the_generated_file_alone(capsys, fake_pypi, tmp_path, case):
+    """Only the .in is replaced, so a read-only or hard-linked generated file doesn't stop the write."""
+    reqs = tmp_path / "requirements.txt"
+    compiled = _compiled(PIP_COMPILE.format("pip-compile requirements.in")).encode()
+    reqs.write_bytes(compiled)
+    source = tmp_path / "requirements.in"
+    source.write_bytes(b"fastlib\npurewheel\n")
+    if case == "read-only":
+        reqs.chmod(0o444)
+    else:
+        os.link(reqs, tmp_path / "requirements-link.txt")
+    code, out, err = run(capsys, "lockdown", str(reqs), *PIP_TARGET, "--write")
+    assert code == 0, err
+    assert source.read_bytes() == PIP_LINES + b"fastlib\npurewheel\n"
+    assert reqs.read_bytes() == compiled
 
 
 def test_write_pip_compile_round_trip_keeps_pip_order(capsys, fake_pypi, tmp_path):
@@ -871,6 +919,11 @@ def test_write_pip_compile_round_trip_keeps_pip_order(capsys, fake_pypi, tmp_pat
         ("via-no-in", "looks generated (it pins every requirement with --hash or has `# via` lines) but doesn't"),
         # With a .in beside it, still refused: a uv pip compile --no-header file would break pip on a regenerate.
         ("headerless", "doesn't say by what, and a uv pip compile regenerate would drop these lines"),
+        (
+            "headerless-pip-compile",
+            "if pip-compile makes it, add the lines lockdown prints without --write to its .in and regenerate with "
+            "pip-tools 7.5.0 or later",
+        ),
         ("headerless-via", "install with uv pip install, which reads them in either order, or move to a uv.lock"),
         ("pip-compile-no-in", "is generated by pip-compile, so regenerating it would drop lines added to it"),
         ("other-input", "is generated by pip-compile from something other than requirements.in"),
@@ -918,7 +971,7 @@ def test_write_requirements_refusals_leave_files_unchanged(
         options.append("--offline")
     if case in ("hashed-no-in", "in-has-options", "in-includes-options", "in-symlink", "in-read-only", "stale-in"):
         text = _compiled("# pinned\n" if case == "hashed-no-in" else header)
-    if case == "headerless":
+    if case in ("headerless", "headerless-pip-compile"):
         text = _compiled("")
     if case in ("via-no-in", "headerless-via"):
         text = "fastlib==2.0.0\n    # via -r requirements.in\npurewheel==3.1\n    # via -r requirements.in\n"
