@@ -1847,7 +1847,7 @@ def test_explain_build_lab_wins_over_static_pure_note(capsys, tmp_path, fake_fil
     assert "* no compiled-language files in the sdist" in out.splitlines()
 
 
-# The `source*` mark, the summary's count and pure_python_sdist (#686 step 2)
+# The `source*` mark, the summary's count and no_compiled_files (#686 step 2)
 
 PURE_MEMBERS = (member("nowheels-0.9/pkg/__init__.py", b""), member("nowheels-0.9/setup.py", b"setup(name='x')\n"))
 FOOTNOTE = "* no compiled-language files in the sdist"
@@ -1883,7 +1883,7 @@ def test_pure_sdist_is_marked_in_the_table_summary_json_and_markdown(capsys, tmp
         assert "*" not in out
         assert "1 of 1 package has gaps: 1 will build from source." in out
     _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--json")
-    assert "pure_python_sdist" not in json.loads(out)["packages"][0]
+    assert "no_compiled_files" not in json.loads(out)["packages"][0]
     _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--markdown")
     assert "source\\*" not in out and "compiled-language" not in out
 
@@ -1897,7 +1897,7 @@ def test_pure_sdist_is_marked_in_the_table_summary_json_and_markdown(capsys, tmp
     assert out.count("  no compiled-language files in the sdist") == 1
 
     _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--json")
-    assert json.loads(out)["packages"][0]["pure_python_sdist"] is True
+    assert json.loads(out)["packages"][0]["no_compiled_files"] is True
 
     _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--markdown")
     assert "| nowheels | 0.9 | ● source\\* | ● source\\* |" in out
@@ -1949,7 +1949,7 @@ def test_no_mark_unless_the_sdist_was_read_and_is_pure(capsys, tmp_path, fake_fi
     assert "*" not in out and "compiled-language" not in out
     assert fake_files.calls or data == "zip"  # it was looked up (a .zip isn't downloaded)
     _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--no-cache", "--json")
-    assert json.loads(out)["packages"][0]["pure_python_sdist"] is expected
+    assert json.loads(out)["packages"][0]["no_compiled_files"] is expected
 
 
 @pytest.mark.parametrize(("outcome", "extensions"), [("failed", 0), ("built", 1)])
@@ -1961,7 +1961,7 @@ def test_a_build_lab_result_against_it_drops_the_mark(capsys, tmp_path, fake_fil
     assert "build lab" in out
     assert "*" not in out and "compiled-language" not in out
     _, out, _ = run(capsys, *args, "--json")
-    assert json.loads(out)["packages"][0]["pure_python_sdist"] is False
+    assert json.loads(out)["packages"][0]["no_compiled_files"] is False
 
 
 def test_a_pure_build_lab_result_keeps_the_mark(capsys, tmp_path, fake_files, tracker):
@@ -1973,7 +1973,22 @@ def test_a_pure_build_lab_result_keeps_the_mark(capsys, tmp_path, fake_files, tr
     assert "no compiled-language files in the sdist" in out  # under win-amd64, which the lab didn't build
 
 
-def test_the_summary_counts_pure_packages_among_source_builds(capsys, tmp_path, fake_files):
+@pytest.mark.parametrize(
+    ("first", "summary"),
+    [
+        # Every sdist read: the count is exact.
+        ("native", "4 will build from source (2 of them with no compiled-language files in the sdist)."),
+        # One download fails: it may have none too, so the count is a floor.
+        (
+            "missing",
+            "4 will build from source (at least 2 of them with no compiled-language files in the sdist; 1 with no "
+            "answer).",
+        ),
+        # None has none: nothing to say, whatever wasn't read.
+        ("only-native", "4 will build from source."),
+    ],
+)
+def test_the_summary_counts_pure_packages_among_source_builds(capsys, tmp_path, fake_files, first, summary):
     packages = []
     for name in ("nowheels", "purea", "pureb", "native"):
         packages.append(
@@ -1981,19 +1996,22 @@ def test_the_summary_counts_pure_packages_among_source_builds(capsys, tmp_path, 
             f'sdist = {{ url = "{FILES}/{name}-0.9.tar.gz", size = 1 }}\n'
         )
         members = [member(f"{name}-0.9/pkg/__init__.py", b""), member(f"{name}-0.9/setup.py", b"setup()\n")]
-        if name == "native":
-            members.append(member(f"{name}-0.9/pkg/_speedups.c", b""))
+        if (
+            name == "native"
+            or (first == "only-native" and name != "nowheels")
+            or (first, name) == ("native", "nowheels")
+        ):
+            # With a [build-system] table, so the answer is false (without one, a compiled sdist gives no answer).
+            members += [member(f"{name}-0.9/pkg/_speedups.c", b""), member(f"{name}-0.9/pyproject.toml", SETUPTOOLS)]
         fake_files.files[f"{name}-0.9.tar.gz"] = sdist(tmp_path, *members, name=f"{name}-0.9.tar.gz")
-    del fake_files.files["nowheels-0.9.tar.gz"]  # its download fails: not counted, not marked
+    if first != "native":
+        del fake_files.files["nowheels-0.9.tar.gz"]  # its download fails: not counted, not marked
     (tmp_path / "uv.lock").write_text('version = 1\nrequires-python = ">=3.13"\n\n' + "\n".join(packages))
     _, out, _ = run(capsys, str(tmp_path / "uv.lock"), *TARGETS, "--explain", "--build-info", "--no-cache")
-    assert (
-        "4 of 4 packages have gaps: 4 will build from source (2 of them with no compiled-language files in the sdist)."
-        in out
-    )
+    assert f"4 of 4 packages have gaps: {summary}" in out
     marked = sorted(line.split()[0] for line in out.splitlines() if line.endswith("source*"))
-    assert marked == ["purea", "pureb"]
-    assert out.count(FOOTNOTE) == 1
+    assert marked == ([] if first == "only-native" else ["purea", "pureb"])
+    assert out.count(FOOTNOTE) == (0 if first == "only-native" else 1)
 
 
 # Fortran compiler detection (Part of #740)

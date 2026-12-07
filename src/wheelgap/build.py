@@ -189,8 +189,8 @@ def no_compiled_files(info: BuildInfo, targets: list[Target]) -> bool:
     return all(canonicalize_name(r.name) in PLAIN_BUILD_TOOLS and not r.url for r in requires_for(info, targets))
 
 
-def pure_python_sdist(info: BuildInfo | None, targets: list[Target]) -> bool | None:
-    """--json's `pure_python_sdist` for a release that builds from source on `targets`: True when no_compiled_files
+def no_compiled_files_answer(info: BuildInfo | None, targets: list[Target]) -> bool | None:
+    """--json's `no_compiled_files` for a release that builds from source on `targets`: True when no_compiled_files
     holds, False when the sdist was read and it doesn't, and None when there's no answer: no source target, no
     BuildInfo (the sdist wasn't read: not looked up, a `.zip`, refused, over a limit, a failed download), or a pass
     that was unsure (or an answer cached before the pass looked)."""

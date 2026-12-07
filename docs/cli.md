@@ -847,8 +847,9 @@ or Amazon Linux, read from a glibc 2.28 or 2.34 floor, adding `gfortran` or `gcc
 only those gaps' sdists are read then.
 When the sdist it read has no compiled-language files and builds with a plain backend, the table marks its `source`
 cells `source*` (with a footnote under the table, in `--markdown` too), the summary says how many of the packages that
-build from source have none (`3 will build from source (2 of them with no compiled-language files in the sdist)`), and
-`--json --explain` gives `pure_python_sdist`. A package whose sdist wasn't read is never marked.
+build from source have none (`3 will build from source (2 of them with no compiled-language files in the sdist)`, or
+`at least 2 of them ...; 1 with no answer` when some sdists weren't read or gave no answer), and
+`--json --explain` gives `no_compiled_files`. A package whose sdist wasn't read is never marked.
 It downloads sdists, so it's
 opt-in, and only for packages that pass [the PyPI-origin rule](how-it-works.md#pypi-origin); it's off with `--offline`,
 `--index-url`, `WHEELGAP_INDEX_URL` or a pip or uv index setting in the environment. `build-info = true` in
