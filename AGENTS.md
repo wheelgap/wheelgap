@@ -32,7 +32,7 @@ uv run --group dev pytest
 | `targets.py` | Targets (Python × platform) and the wheel tags each accepts |
 | `check.py` | The status per package and target (`wheel`, `source`, `missing`, `unknown`, `n/a`, `bundled`) and `--explain` reasons |
 | `pypi.py` | The only HTTP client (`fetch_json`: retries, https-only redirects; `fetch_sdist_pyproject` reads an sdist's `pyproject.toml` as pip would) and the PyPI lookups (`fill`, `fill_all`, `recheck_lock`) |
-| `cache.py` | The 24-hour on-disk cache of pinned PyPI lookups, `--conda-forge` and `--piwheels` lookups, the tracker's notes, `--build-info` answers, and the `--fix` gap wheel list for an hour (`--no-cache` and `--online` skip it) |
+| `cache.py` | The 24-hour on-disk cache of pinned PyPI lookups, `--conda-forge` and `--piwheels` lookups, the tracker's notes and its package list (for the report's tracker links), `--build-info` answers, and the `--fix` gap wheel list for an hour (`--no-cache` and `--online` skip it) |
 | `build.py` | `--explain --build-info`: what a `source` build needs, from the `[build-system]` table of the sdist's `pyproject.toml` (read with `pypi.fetch_sdist_pyproject`) |
 | `dockerfile.py` | `--dockerfile`: reads the final stage's image and platform the way Docker/BuildKit does |
 | `suggest_targets.py` | `--suggest-targets`: targets and Pythons read from GitHub Actions workflows and `.gitlab-ci.yml` (only files whose every line is in a small, strict subset of YAML), and from Dockerfiles |
@@ -41,7 +41,7 @@ uv run --group dev pytest
 | `condaforge.py` | `--conda-forge`: under `--explain`, whether conda-forge has a build of the same package and version that fits a gap's target (anaconda.org, through `pypi.fetch_json`) |
 | `piwheels.py` | `--piwheels`: under `--explain`, whether piwheels has a wheel of the same package and version that fits a `linux-armv7l` gap (piwheels.org, through `pypi.fetch_json`) |
 | `origin.py` | `known_pypi`: whether a package is positively PyPI's, so its name may go to another service (`--conda-forge`, `--piwheels`, `--notes`); never for private-index names |
-| `notes.py` | `--explain`: the [coverage tracker](https://wheelgap.github.io/tracker/)'s notes for packages with gaps, opt-in with `--notes`, looked up only for names `origin.known_pypi` accepts (from `uv.lock` and `pylock.toml` for a registry), never with `--offline`, `--index-url` or a `WHEELGAP_INDEX_URL` mirror |
+| `notes.py` | `--explain`: the [coverage tracker](https://wheelgap.github.io/tracker/)'s notes for packages with gaps, opt-in with `--notes`, looked up only for names `origin.known_pypi` accepts (from `uv.lock` and `pylock.toml` for a registry), never with `--offline`, `--index-url` or a `WHEELGAP_INDEX_URL` mirror; and the tracker page links (`tracker_url`) for the same names, when the tracker's package list (`pypi.fetch_tracker_packages`) has the package |
 | `gapwheels.py` | `--fix`: which gaps a wheel on wheelgap's gap wheel index fills (the list from `pypi.fetch_gap_wheels`, each entry checked and dropped whole if malformed), and how to install from the index; only for names `origin.known_pypi` accepts, never with `--offline`, `--index-url` or a mirror |
 | `fix.py` | `--fix`: each gap cell's way out, an upgrade first (the releases `--suggest` looks up, through `cli.release_lookups`), else a gap wheel (`gapwheels.py`), else none with the reason; the summary, and what to run or change per input |
 | `github.py` | `--github-annotations`: GitHub Actions `::error`/`::warning` lines, and each package's line in its input file |
@@ -53,7 +53,7 @@ uv run --group dev pytest
 ## Tests
 
 - **No network, ever.** Use the `fake_pypi` fixture in `tests/conftest.py`. To add a package, add it to `FAKE_INDEX`. The fixture returns the list of URLs fetched, so tests can assert what was (or wasn't) looked up. Lockfile fixtures live in `tests/fixtures/`; small one-off lockfiles go in `tmp_path`.
-- `--explain --notes` asks the coverage tracker for notes; the autouse `tracker` fixture answers instead (a 404 for every name, unless a test adds a file with `tracker.add(name, note)`), and `tracker.calls` lists what was asked.
+- `--explain --notes` asks the coverage tracker for notes; the autouse `tracker` fixture answers instead (a 404 for every name, unless a test adds a file with `tracker.add(name, note)`), and `tracker.calls` lists what was asked. It also serves the tracker's package list for the report's tracker links: empty, so no links, unless a test sets `tracker.packages` (names, or an exception to raise).
 - `fake_pypi` patches `wheelgap.pypi.fetch_json`. New code that fetches should call `pypi.fetch_json` at call time (as `pyodide.py` does), not import the name, so the fixture catches it.
 - `--fix` reads the gap wheel list through `pypi.fetch_gap_wheels`; the autouse `gap_wheels` fixture answers instead (an empty list unless a test calls `gap_wheels.add(...)` or sets `gap_wheels.doc`), and `gap_wheels.calls` counts the fetches.
 - `fake_files` serves sdists (for `--build-info`) at `https://files.example/<filename>`, the URL `fake_pypi` gives every file. Any other real request fails at once (the autouse `no_network` fixture), except to a test's own localhost server.

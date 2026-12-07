@@ -544,6 +544,10 @@
                     "type": ["string", "null"],
                     "description": "Present from 0.12.0 on (older versions don't write it), with --explain: the package's issue tracker URL from its PyPI metadata (or GitHub /issues fallback), or null if none was found or the package's index isn't known to be PyPI."
                 },
+                "tracker_url": {
+                    "type": "string",
+                    "description": "Present from 0.20.0 on (older versions don't write it), for a package with a gap: its page on the wheelgap coverage tracker (https://wheelgap.github.io/tracker/p/NAME/, NAME the normalized name). Left out unless the package is known to come from PyPI and the tracker has a page for it (its top 5,000), and always with --offline, --index-url or a WHEELGAP_INDEX_URL mirror, or when the tracker's package list couldn't be read."
+                },
                 "build_requires": {
                     "type": ["array", "null"],
                     "items": {"type": "string"},

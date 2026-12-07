@@ -161,11 +161,17 @@ psycopg2 2.9.10: note from the wheelgap tracker for linux-x86_64 (alternative, c
   sets it), plus the `targets` (labels, like
   `rejected`'s keys) it covers. `--markdown` puts them in the collapsed section with the rejected wheels, as plain
   text.
+- **`tracker_url`**: a package with a gap that has a page on the [coverage tracker](https://wheelgap.github.io/tracker/)
+  gets its address (`https://wheelgap.github.io/tracker/p/NAME/`) in `--json`, as a link in `--markdown`, and as a
+  `tracker:` line under `--explain`. To know which packages have a page, wheelgap reads the tracker's
+  `data/packages.json` once: one GET of a static file that sends no package names, cached for 24 hours, tried once with a
+  5-second limit, and skipped with `--offline`, `--index-url` or a `WHEELGAP_INDEX_URL` mirror. Only names that pass
+  [the PyPI-origin rule](how-it-works.md#pypi-origin) get a link, and the plain table makes no request.
 - Notes come from a public repository, so treat their text as plain text, not markup. wheelgap shows only notes in the
   tracker's published format, as strictly as the tracker's own checker reads it, and drops any whose text or links
   could pass for a GitHub Actions workflow command (`##[`, or a word starting with `::`).
 - **It sends the names of packages with gaps to wheelgap.github.io** (one small file per package), which is why it's
-  opt-in: `--explain` on a lockfile otherwise makes no requests. When there's a package it could look up, `--explain`
+  opt-in: apart from the tracker's package list (below), `--explain` on a lockfile otherwise makes no requests. When there's a package it could look up, `--explain`
   says so in one dim line on stderr (not with `-q`). Only names that pass
   [the PyPI-origin rule](how-it-works.md#pypi-origin) are sent, and nothing at all with `--offline`, `--index-url` or a
   `WHEELGAP_INDEX_URL` mirror; `--notes` then says on stderr that notes are off.
