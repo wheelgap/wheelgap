@@ -48,10 +48,91 @@ def test_range_ignores_timestamps_of_releases_outside_its_constraint():
     ) == ("2.0", [matching])
 
 
-@pytest.mark.parametrize("value", ["9999-12-31", "0001-01-01T00:00:00+01:00", "2025-01-01T00:00:00.1234567890Z"])
+@pytest.mark.parametrize("value", ["9999-12-31", "2025-01-01T00:00:00.1234567890Z"])
 def test_out_of_range_cutoffs_are_refused_not_a_crash(value):
     with pytest.raises(ValueError):
         parse_cutoff(value)
+
+
+# Every row here was checked against uv 0.13.13: the exclude-newer it writes to uv.lock for `[tool.uv] exclude-newer`
+# set to TEXT is the cutoff asserted here.
+UV_READS_TIMESTAMPS = [
+    ("2025-01-01t00:00:00z", datetime(2025, 1, 1, tzinfo=UTC)),
+    ("2025-01-01 00:00:00Z", datetime(2025, 1, 1, tzinfo=UTC)),
+    ("2025-01-01T00:00Z", datetime(2025, 1, 1, tzinfo=UTC)),
+    ("2025-01-01T00Z", datetime(2025, 1, 1, tzinfo=UTC)),
+    ("2025-01-01T000000Z", datetime(2025, 1, 1, tzinfo=UTC)),
+    ("20250101T000000Z", datetime(2025, 1, 1, tzinfo=UTC)),
+    ("20250101T00:00:00Z", datetime(2025, 1, 1, tzinfo=UTC)),
+    ("2025-01-01T00:00:00,5Z", datetime(2025, 1, 1, 0, 0, 0, 500_000, tzinfo=UTC)),
+    ("2025-01-01T05:30:00+0530", datetime(2025, 1, 1, tzinfo=UTC)),
+    ("2025-01-01T05:00:00+05", datetime(2025, 1, 1, tzinfo=UTC)),
+    ("2025-01-01T05:30:15+05:30:15", datetime(2025, 1, 1, tzinfo=UTC)),
+    ("2025-01-01T00:00:00+25:00", datetime(2024, 12, 30, 23, 0, tzinfo=UTC)),  # uv's offset runs to 25:59:59
+    # A leap second is read as :59: uv writes 2025-01-01T00:00:59Z and 2025-01-01T22:59:59Z for these.
+    ("2025-01-01T00:00:60Z", datetime(2025, 1, 1, 0, 0, 59, tzinfo=UTC)),
+    ("2025-01-01T23:59:60+01:00", datetime(2025, 1, 1, 22, 59, 59, tzinfo=UTC)),
+    ("9999-12-30T22:00:00Z", datetime(9999, 12, 30, 22, 0, tzinfo=UTC)),  # jiff's last timestamp
+]
+
+
+@pytest.mark.parametrize("text, cutoff", UV_READS_TIMESTAMPS)
+def test_timestamp_forms_uv_reads_are_read(text, cutoff):
+    assert parse_cutoff(text, NOW) == cutoff
+    assert not is_duration(text)
+
+
+@pytest.mark.parametrize("text", ["2025-01-01T00:00:00", "2025-01-01 12:00", "2025-01-01T23:59:59", "20250101T0000"])
+def test_timestamp_without_an_offset_is_its_whole_local_day(text):
+    # uv keeps only the date: in TZ=UTC it writes 2025-01-02T00:00:00Z to uv.lock for each of these, and in
+    # Asia/Tehran 2025-01-01T20:30:00Z, the same as for the date 2025-01-01 alone.
+    assert parse_cutoff(text, NOW) == parse_cutoff("2025-01-01", NOW)
+
+
+def test_basic_date_ends_its_whole_local_day_like_an_extended_one():
+    assert parse_cutoff("20250101") == parse_cutoff("2025-01-01")
+
+
+@pytest.mark.parametrize(
+    "text", ["0000-01-01", "0000-02-29", "0000-02-29T00:00Z", "0000-06-01T00:00", "0001-01-01T00:00:00+01:00"]
+)
+def test_year_zero_is_before_every_upload(text):
+    # uv reads each of these; a datetime starts at year 1, and no file predates either.
+    assert parse_cutoff(text, NOW) == datetime.min.replace(tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "2025-01-01T00:00:00+25:60",
+        "2025-01-01T00:00:00+26:00",
+        "2025-01-01T00:00:61Z",
+        "2025-01-01T24:00Z",
+        "2025-01-01T25:00",
+        "2025-01-01T0",
+        "2025011",
+        "2025-01-01T00:00:",
+        # A fraction only follows the seconds.
+        "2025-01-01T00:30.5Z",
+        "2025-01-01T00.5Z",
+        "2025-01-01T00:30.5",
+        # Colons or none, within the time and within the offset.
+        "2025-01-01T00:0000Z",
+        "2025-01-01T0000:00Z",
+        "2025-01-01T00:00:00+05:3000",
+        "2025-01-01T00:00+05:3015",
+        # A month or day year 0 doesn't have, and a time no day has: uv refuses them whatever the year.
+        "0000-13-01",
+        "0000-02-30T00:00Z",
+        "0000-01-01T25:00Z",
+        # After jiff's last timestamp, 9999-12-30T22:00:00Z.
+        "9999-12-30T22:00:01Z",
+        "9999-12-31T00:00:00-01:00",
+    ],
+)
+def test_timestamps_uv_refuses_are_refused(text):
+    with pytest.raises(ValueError):
+        parse_cutoff(text, NOW)
 
 
 def test_cutoff_compares_whole_milliseconds_as_uv_does():
@@ -207,7 +288,7 @@ def test_duration_is_not_tried_for_dates_and_timestamps():
     assert parse_cutoff("2025-01-01T00:00:00Z", NOW) == datetime(2025, 1, 1, tzinfo=UTC)
     assert parse_cutoff("2025-01-01", NOW) == datetime(2025, 1, 2).astimezone(UTC)
     assert not is_duration("2025-01-01") and not is_duration("2025-01-01T00:00:00Z")
-    for text in ("2025-02-30", "2025-01-01T00:00:00", "2025-1-1"):
+    for text in ("2025-02-30", "2025-1-1", "2025011"):
         with pytest.raises(ValueError) as error:
             parse_cutoff(text, NOW)
         assert "duration" not in str(error.value)

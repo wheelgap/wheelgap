@@ -723,8 +723,11 @@ them is passed over. That holds for ranges, unpinned requirements and exact `==`
 unknown, since uv won't install it. `exclude-newer-package` gives each package it names its own cutoff (a
 timestamp, a date or a duration), or none with `false`.
 
-A cutoff is an RFC 3339 timestamp with an explicit offset (for example `"2025-01-01T00:00:00Z"`), or a `"YYYY-MM-DD"`
-date, which includes that whole day in the local time zone, as uv does. It can also be a duration,
+A cutoff is a timestamp with an offset (for example `"2025-01-01T00:00:00Z"`), in any form uv reads: a space or
+lowercase `t` for the `T`, the time cut short after the hour or minute, the basic form `"20250101T000000Z"`, a comma
+for the fraction, an offset written `+05`, `+0530`, `+05:30` or with seconds. A leap second is read as `:59`, as uv
+does. A cutoff can also be a date, `"YYYY-MM-DD"` or `"YYYYMMDD"`, which includes that whole day in the local time
+zone, as uv does; uv reads a timestamp with no offset (`"2025-01-01T12:00"`) the same way, keeping only its date. It can also be a duration,
 uv's [dependency cooldown](https://docs.astral.sh/uv/concepts/resolution/#dependency-cooldowns): `"3 days"`,
 `"1 week"`, `"24 hours"`, `"P3D"`, `"PT24H"`. uv counts a duration back from the current time whenever it resolves,
 and wheelgap counts it back from the time of the run, so the answer is what `uv lock` would pick now and can change
@@ -740,8 +743,9 @@ Durations are read exactly as uv reads them:
 - a file uploaded at the cutoff itself is left out, compared in whole milliseconds.
 
 `exclude-newer = false` means no cutoff. Any other value is an input error that names the file: a duration uv
-refuses (`"1 month"`, `"3 dayz"`, `"1.5 days"`), a date or timestamp written another way (`"20250101"`,
-`"2025-01-01T00:00:00"` without an offset), and uv's table form (`{ timestamp = ..., span = ... }`), which wheelgap
+refuses (`"1 month"`, `"3 dayz"`, `"1.5 days"`), a timestamp uv refuses (a fraction without seconds, colons in
+only part of the time, anything after 9999-12-30T22:00:00Z) or one written in a form wheelgap doesn't read (with a
+`[time zone]` annotation), and uv's table form (`{ timestamp = ..., span = ... }`), which wheelgap
 doesn't read. uv itself warns about a value it can't read and then ignores the file's settings; wheelgap stops, since
 the project meant to set a cutoff.
 

@@ -6224,7 +6224,6 @@ def test_project_exclude_newer_limits_range_resolution(fake_pypi, capsys, tmp_pa
         '"1 day and 2 hours"',
         '"5000000 days"',  # further back than uv's earliest timestamp
         '"2025-02-30"',
-        '"2025-01-01T00:00:00"',
         "123",
         "true",
         '{ timestamp = "2025-01-01T00:00:00Z", span = "P3D" }',  # uv's table form, which wheelgap doesn't read
