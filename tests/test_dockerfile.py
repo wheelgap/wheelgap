@@ -6676,8 +6676,8 @@ def _named(tmp_path, body, build_args=None, head="FROM python:3.13\nWORKDIR /app
         ("pip install -i https://mirrors.aliyun.com/pypi/simple six", ["six"]),
         ("pip install six --index-url=https://pypi.tuna.tsinghua.edu.cn/simple/", ["six"]),
         (
-            "pip install --index-url https://repo.huaweicloud.com/repository/pypi/simple "
-            "--trusted-host repo.huaweicloud.com six",
+            "pip install --index-url https://mirrors.cloud.tencent.com/pypi/simple "
+            "--trusted-host mirrors.cloud.tencent.com six",
             ["six"],
         ),
         ("pip install --trusted-host=mirrors.ustc.edu.cn six -i 'https://mirrors.ustc.edu.cn/pypi/simple'", ["six"]),
@@ -6781,6 +6781,8 @@ _ANOTHER_INDEX = (
         ("pip install -i https://mirrors.aliyun.com/simple six", ":4: pip install -i: "),
         ("pip install -i https://mirrors.aliyun.com/pypi/simple/secret six", ":4: pip install -i: "),
         ("pip install -i https://mirror.baidu.com/pypi/simple six", ":4: pip install -i: "),
+        # Huawei's pages drop PyPI's yanked marks: pip there takes a release PyPI would skip.
+        ("pip install -i https://repo.huaweicloud.com/repository/pypi/simple six", ":4: pip install -i: "),
         ("pip install -i https://pypi.doubanio.com/simple six", ":4: pip install -i: "),
         ("pip install -i https://mirrors.aliyun.com.example.test/pypi/simple six", ":4: pip install -i: "),
         ("pip install -ihttps://mirrors.aliyun.com/pypi/simple six", ":4: pip install -i: "),
@@ -7528,10 +7530,10 @@ _MIRROR_FILE = "-i https://mirrors.aliyun.com/pypi/simple\n--trusted-host mirror
             " (ENV UV_INDEX_URL on line 4)",
         ),
         (
-            "ENV UV_DEFAULT_INDEX https://repo.huaweicloud.com/repository/pypi/simple/\n"
+            "ENV UV_DEFAULT_INDEX https://mirrors.cloud.tencent.com/pypi/simple/\n"
             "RUN uv pip install --system purewheel==3.1\n",
             None,
-            "repo.huaweicloud.com",
+            "mirrors.cloud.tencent.com",
             " (ENV UV_DEFAULT_INDEX on line 4)",
         ),
         (
@@ -7557,12 +7559,82 @@ def test_cli_dockerfile_inputs_reads_a_pypi_mirror_as_pypi(tmp_path, capsys, fak
     line = path.read_text(encoding="utf-8").count("\n")
     message = (
         f"installs from the PyPI mirror {host}{how}; a mirror can lag PyPI, so a release uploaded since its last "
-        "sync may be missing there"
+        "sync may be missing there, and one yanked since may still be installable"
     )
     assert [n for n in report["dockerfile_notes"] if n["kind"] == "pypi-mirror"] == [
         {"dockerfile": str(path), "line": line, "kind": "pypi-mirror", "message": message}
     ]
     assert f"https://{host}" not in out + err
+    # The mirror's index line was read, so no note says the file's index option isn't.
+    assert "which wheelgap doesn't read" not in err
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "error"),
+    [
+        # The same line in both files: one index, read as PyPI.
+        ("-i https://mirrors.aliyun.com/pypi/simple\n", "-i https://mirrors.aliyun.com/pypi/simple\n", None),
+        ("-i https://mirrors.aliyun.com/pypi/simple\n", "", None),
+        # uv: "Multiple index URLs specified", or for an included file "conflicting --index-url", even for one
+        # mirror with and without a final / (only exactly the same string is read).
+        ("-i https://mirrors.aliyun.com/pypi/simple\n", "-i https://pypi.tuna.tsinghua.edu.cn/simple\n", ":4: "),
+        (
+            "-i https://mirrors.aliyun.com/pypi/simple\n",
+            "--index-url=https://mirrors.aliyun.com/pypi/simple/\n",
+            ":4: ",
+        ),
+        ("-i https://mirrors.aliyun.com/pypi/simple\n-r c.txt\n", "", "nested"),
+    ],
+)
+def test_cli_dockerfile_inputs_uv_reads_one_mirror_across_its_files(tmp_path, capsys, fake_pypi, a, b, error):
+    path = _context(tmp_path, _UV_RUN.format("a.txt b.txt c.txt", "-r a.txt -r b.txt"), ["a.txt", "b.txt", "c.txt"])
+    (tmp_path / "a.txt").write_text(a + "purewheel==3.1\n", encoding="utf-8")
+    (tmp_path / "b.txt").write_text(b + "purewheel==3.1\n", encoding="utf-8")
+    if error == "nested":
+        (tmp_path / "c.txt").write_text("-i https://mirrors.aliyun.com/pypi/simple/\n", encoding="utf-8")
+    code = main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    out, err = capsys.readouterr()
+    if error is None:
+        assert code == 0
+        assert "which wheelgap doesn't read" not in err  # not for a.txt, nor for b.txt through a.txt
+        notes = json.loads(out)["dockerfile_notes"]
+        assert [n["message"].split(";")[0] for n in notes if n["kind"] == "pypi-mirror"] == [
+            f"installs from the PyPI mirror mirrors.aliyun.com (an index line in {name})"
+            for name in ("a.txt", "b.txt")
+            if (a if name == "a.txt" else b)
+        ]
+    else:
+        assert code == 2
+        assert f"{path}:4: the requirements files this uv pip install reads name more than one index URL" in err
+        assert "://" not in out + err
+
+
+@pytest.mark.parametrize(
+    ("install", "error"),
+    [
+        # uv takes UV_DEFAULT_INDEX over -i and --index-url, from the line or the environment.
+        ("uv pip install --system purewheel==3.1 -i https://pypi.tuna.tsinghua.edu.cn/simple", "-i"),
+        ("uv pip install --system purewheel==3.1 --index-url=https://pypi.tuna.tsinghua.edu.cn/simple", "--index-url"),
+        ("uv pip install --system torch --index-url https://download.pytorch.org/whl/cpu", "--index-url"),
+        # A --default-index on the line wins over the ENV's, and an extra index is used beside it.
+        ("uv pip install --system purewheel==3.1 --default-index https://pypi.tuna.tsinghua.edu.cn/simple", None),
+        ("uv pip install --system torch --extra-index-url https://download.pytorch.org/whl/cpu", None),
+        ("pip install purewheel==3.1 -i https://pypi.tuna.tsinghua.edu.cn/simple", None),  # pip doesn't read it
+    ],
+)
+def test_dockerfile_requirements_uv_default_index_env_beats_the_line_index(tmp_path, install, error):
+    body = f"ENV UV_DEFAULT_INDEX=https://mirrors.aliyun.com/pypi/simple\nRUN {install}\n"
+    if error is None:
+        _, report = _inputs(tmp_path, body)
+        assert report.named and report.named[0][0] == 5 or report.pytorch_lines == [5]
+    else:
+        with pytest.raises(
+            DockerfileError, match=f":5: uv pip install {error} with ENV UV_DEFAULT_INDEX on line 4: uv takes"
+        ):
+            _inputs(tmp_path, body)
+    # UV_INDEX_URL is the one a line's -i or --index-url replaces.
+    _, report = _inputs(tmp_path, body.replace("UV_DEFAULT_INDEX", "UV_INDEX_URL"))
+    assert report.named or report.pytorch_lines
 
 
 @pytest.mark.parametrize(

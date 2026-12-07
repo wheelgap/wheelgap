@@ -1956,6 +1956,18 @@ def _option_list(options: list[str]) -> str:
     return options[0] if len(options) == 1 else f"{', '.join(options[:-1])} and {options[-1]}"
 
 
+def drop_mirror_index_options(source: Source) -> None:
+    """Forget the --index-url lines of a file a uv install in a Dockerfile read as a listed PyPI mirror
+    (InputsReport.mirror_files): its packages were checked on PyPI because the mirror serves PyPI's files, so the
+    note_index_options note would contradict the mirror's own note. uv refuses every other index option there."""
+    source.index_options = [option for option in source.index_options if option != "--index-url"]
+    source.line_index_options = [
+        (setter, kept)
+        for setter, options in source.line_index_options
+        if (kept := [option for option in options if option != "--index-url"])
+    ]
+
+
 def note_index_options(sources: list[Source]) -> None:
     """One note per requirements file that sets an index option pip reads and wheelgap doesn't (Source.index_options):
     by the option's name only, since its value may hold credentials. Another -r file of the same pip install line
@@ -2907,6 +2919,8 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                 for source in sources:
                     if source.path is not None and (pytorch := inputs_report.pytorch_files.get(source.path)):
                         mark_pytorch_packages(source, args.dockerfile, pytorch)
+                    if source.path in inputs_report.mirror_files:
+                        drop_mirror_index_options(source)
                 for (named_line, named_texts, by_uv), line_files in zip(
                     inputs_report.named, inputs_report.named_files, strict=True
                 ):
@@ -2920,6 +2934,8 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                             named.specs.append(text)
                     if pytorch := inputs_report.pytorch_named.get(named_line):
                         mark_pytorch_packages(named, args.dockerfile, pytorch)
+                    if any(file in inputs_report.mirror_files for file in line_files):
+                        drop_mirror_index_options(named)
                     sources.append(named)
                     if by_uv:
                         uv_named.add(id(named))

@@ -195,8 +195,8 @@ a `--requirements=FILE` or `-rFILE` spelling, option lines in `FILE` or the file
 **PyPI mirrors.** A public mirror of all of PyPI serves PyPI's own files, so a line whose only index is one of these
 is read as if it used PyPI: its names are checked on PyPI as usual, and `--json`'s `dockerfile_notes` gets a
 `pypi-mirror` entry for the line ("installs from the PyPI mirror `HOST`; a mirror can lag PyPI, so a release
-uploaded since its last sync may be missing there"). The listed hosts, each with the exact HTTPS simple index path
-(a trailing `/` or not):
+uploaded since its last sync may be missing there, and one yanked since may still be installable"). The listed
+hosts, each with the exact HTTPS simple index path (a trailing `/` or not):
 
 | Mirror | Index URL |
 | --- | --- |
@@ -204,20 +204,27 @@ uploaded since its last sync may be missing there"). The listed hosts, each with
 | Tsinghua TUNA | `https://pypi.tuna.tsinghua.edu.cn/simple` |
 | USTC | `https://mirrors.ustc.edu.cn/pypi/simple` |
 | Tencent Cloud | `https://mirrors.cloud.tencent.com/pypi/simple` |
-| Huawei Cloud | `https://repo.huaweicloud.com/repository/pypi/simple` |
 | BFSU | `https://mirrors.bfsu.edu.cn/pypi/web/simple` |
+
+Each serves PyPI's files with the same hashes and the same `data-yanked` and `data-requires-python` marks as PyPI's
+pages; `scripts/check_pypi_mirrors.py` checks that again. Huawei Cloud (`repo.huaweicloud.com`) isn't listed: its
+pages drop the yanked marks, so pip there installs a yanked release PyPI would skip (urllib3 2.0.1 for
+`urllib3<2.0.2`). Nor are `mirror.baidu.com` (it answers 403), and `pypi.doubanio.com` and `pypi.mirrors.ustc.edu.cn`,
+which only redirect to another host.
 
 The mirror may be named by `-i URL`, `--index-url URL` or `--index-url=URL` on a `pip install` or
 `uv pip install --system` line (and by `--default-index` on a uv line), with or without `--trusted-host HOST` for a
 listed host; by an earlier `ENV PIP_INDEX_URL` (for pip, with `ENV PIP_TRUSTED_HOST` for a listed host allowed),
-`ENV UV_INDEX_URL` or `ENV UV_DEFAULT_INDEX` (for `uv pip install`; `uv sync` with either is refused, since uv checks
-the lock against the index it is given); or, in a file `uv pip install -r FILE` reads, by an `-i URL` or
-`--index-url` line (with `--trusted-host` lines for a listed host). A `pip install -r FILE` whose file names an index
-was already read against PyPI, with a note that the file's index option isn't read. Still refused: `http://`, a URL
-with credentials, a port, a query or a fragment, any other host or path (`mirror.baidu.com` answers 403, and
-`pypi.doubanio.com` and `pypi.mirrors.ustc.edu.cn` only redirect to another host, so they aren't listed), two index
-options, a mirror together with `--extra-index-url`, `-f` or `--no-index`, an `ARG` that sets the index, and a
-`pip.conf` or `uv.toml` copied into the image.
+`ENV UV_INDEX_URL` or `ENV UV_DEFAULT_INDEX` (for `uv pip install`); or by an `-i URL` or `--index-url` line in the
+files one `uv pip install -r FILE` reads, written exactly the same way in each (uv refuses two different index URLs
+across them, even one mirror with and without a final `/`). A `--trusted-host` line in such a file is taken and
+does nothing (uv ignores it with a warning). uv takes `UV_DEFAULT_INDEX` over a line's `-i` or `--index-url`, so a
+uv line with either after `ENV UV_DEFAULT_INDEX` is refused, PyTorch's index included; `uv sync` after
+`ENV UV_INDEX_URL` or `UV_DEFAULT_INDEX` is refused too, since uv checks the lock against the index it is given. A
+`pip install -r FILE` whose file names an index was already read against PyPI, with a note that the file's index
+option isn't read. Still refused: `http://`, a URL with credentials, a port, a query or a fragment, any other host
+or path, two index options, a mirror together with `--extra-index-url`, `-f` or `--no-index`, an `ARG` that sets
+the index, and a `pip.conf` or `uv.toml` copied into the image.
 
 **`uv pip install` flags.** `--system` (or an earlier `ENV UV_SYSTEM_PYTHON=1` or
 `=true`) is required: without it uv installs into a virtual environment. Any other flag is an error, pip's own among

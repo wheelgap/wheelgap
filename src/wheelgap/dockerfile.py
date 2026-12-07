@@ -2101,9 +2101,9 @@ _PIP_PYLOCK_NAME_RE = re.compile(r"pylock(?:\.[^.]+)?\.toml")
 _UV_REQUIREMENTS_SUFFIXES = (".txt", ".in")
 
 
-def _refuse_uv_option_lines(file: Path, number: int, mirrors_read: bool = True) -> set[str]:
+def _refuse_uv_option_lines(file: Path, number: int, mirrors_read: bool = True) -> list[str]:
     """A file `uv pip install` reads may only hold requirements, plain `-r FILE` / `-c FILE` lines, and index lines
-    on a listed PyPI mirror (`-i URL`, `--index-url URL` or `=URL`, `--trusted-host HOST`), whose hosts it returns: uv
+    on a listed PyPI mirror (`-i URL`, `--index-url URL` or `=URL`, `--trusted-host HOST`), whose URLs it returns: uv
     then installs from the mirror, unless the command line or the environment names an index, which wins (only in a
     -r file: `mirrors_read`). The reader
     follows pip for every other option line, and uv differs: with --extra-index-url uv takes the first index that
@@ -2112,7 +2112,7 @@ def _refuse_uv_option_lines(file: Path, number: int, mirrors_read: bool = True) 
     the wheel). The include itself must be spelled as both read it: uv has no `-rFILE`, pip's optparse reads
     `-r=FILE` as a file named `=FILE`, and uv doesn't take quotes or escapes out of a line as pip's shlex does.
     A requirement with its own options (`six==1.16.0 --hash=...`) isn't an option line."""
-    mirrors: set[str] = set()
+    mirrors: list[str] = []
     for raw in _join_continued_lines(file.read_text(encoding="utf-8-sig")):
         line = _COMMENT_RE.split(raw, 1)[0].strip()
         if not line.startswith("-"):
@@ -2133,8 +2133,8 @@ def _refuse_uv_option_lines(file: Path, number: int, mirrors_read: bool = True) 
                 value = tokens[1] if len(tokens) == 2 else value
                 if name == "--trusted-host" and value.lower() in PYPI_MIRRORS:
                     continue
-                if name != "--trusted-host" and (name != "-i" or not equals) and (mirror := _pypi_mirror(value)):
-                    mirrors.add(mirror)
+                if name != "--trusted-host" and (name != "-i" or not equals) and _pypi_mirror(value):
+                    mirrors.append(value)
                     continue
         if not option.startswith("--"):
             option = option[:2]  # `-ihttps://user:secret@host/simple`: never echo the URL
@@ -3107,6 +3107,9 @@ class InputsReport:
     pytorch_named: dict[int, dict[str, int]] = field(default_factory=dict)
     pytorch_files: dict[Path, dict[str, int]] = field(default_factory=dict)
     projects: set[Path] = field(default_factory=set)  # files read as metadata, not as -r files
+    # Files a uv install reads whose index lines (theirs or another -r file's of the install) name a listed PyPI
+    # mirror, read as PyPI: their --index-url isn't an option wheelgap doesn't read.
+    mirror_files: set[Path] = field(default_factory=set)
 
     def passed(self, kind: str, number: int) -> None:
         lines = self.passed_over.setdefault(kind, [])
@@ -3156,6 +3159,8 @@ class _Install:
     writes: int = 0  # how many of the reader's folder_writes come before it
     pytorch: bool = False  # the explicit requirements on the exact approved index form, with no lookup
     mirror: str | None = None  # the PyPI mirror (PYPI_MIRRORS) its own -i/--index-url names, read as PyPI
+    index_option: str | None = None  # the option that names the line's own index (`-i`, `--index-url`...), if any
+    file_indexes: list[str] = field(default_factory=list)  # the index URLs of its -r files' option lines, as written
 
 
 def _up_the_tree(folder: str) -> Iterable[str]:
@@ -3715,7 +3720,7 @@ class _RunReader:
             # `3< FILE` opens another file descriptor (its operator is "3<"), not the input.
             stdin = command.before == "|" or any(op in ("<", "<<<", "<>", "<&") for op, _ in command.redirects)
             if pytorch is not None:
-                is_uv, pytorch_files, pytorch_names, uv_flags, no_deps = pytorch
+                is_uv, pytorch_files, pytorch_names, uv_flags, no_deps, pytorch_option = pytorch
                 if is_uv:
                     if self.path is not None:
                         self._python("python", "python", cwd, "uv pip install", stop)
@@ -3733,6 +3738,7 @@ class _RunReader:
                                 no_deps=no_deps,
                                 pytorch=True,
                                 uv_flags=uv_flags,
+                                index_option=pytorch_option,
                             ),
                         ),
                         None,
@@ -4396,10 +4402,10 @@ class _RunReader:
                     )
                 _command_line_requirement(number, tool, word.text)  # a project folder or a file: says so
         rest = [word.text for word in args]
-        mirror = None
+        mirror = index_option = None
         if _install_index_option(rest[1:], uv) and (found := _mirror_index_words(args[1:], uv)) is not None:
             # A listed PyPI mirror is read as PyPI: its words are dropped, and the install says which mirror (#690).
-            mirror, drop = found
+            mirror, drop, index_option = found
             args = [args[0], *(word for position, word in enumerate(args[1:]) if position not in drop)]
             rest = [word.text for word in args]
         if index := _install_index_option(rest[1:], uv):
@@ -4448,7 +4454,9 @@ class _RunReader:
                 return "warning", f"`{shown}`, which installs a pip version wheelgap doesn't answer for"
             return "installer-tools", " ".join(dict.fromkeys(tools))
         if not uv and rest[1:] in (["."], ["--no-cache-dir", "."], [".", "--no-cache-dir"]):
-            return "install", _Install(False, [], [], False, [], None, None, project=True, mirror=mirror)
+            return "install", _Install(
+                False, [], [], False, [], None, None, project=True, mirror=mirror, index_option=index_option
+            )
         files, constraints, prefer_binary, names, no_deps, upgrade = _pip_install_files(number, rest, uv, uv_system)
         return "install", _Install(
             uv,
@@ -4463,6 +4471,7 @@ class _RunReader:
             upgrade=upgrade,
             uv_flags=uv_flags,
             mirror=mirror,
+            index_option=index_option,
         )
 
 
@@ -4622,14 +4631,16 @@ PYTORCH_INDEX = "download.pytorch.org"
 _PYTORCH_URL = re.compile(rf"https://{re.escape(PYTORCH_INDEX)}(?:/[A-Za-z0-9_./-]*)?", re.IGNORECASE | re.ASCII)
 # Public mirrors of all of PyPI, by host, with the path of their simple index: a line whose only index is one of these
 # is read as if it used PyPI (#690). Each was checked on 2026-12-07 to serve wheelgap's own files (a small project no
-# subset would hold) with PyPI's sha256 hashes. Left out: mirror.baidu.com (403 Forbidden), and pypi.doubanio.com and
-# pypi.mirrors.ustc.edu.cn, which only redirect to another host.
+# subset would hold) with PyPI's sha256 hashes, and the same data-yanked and data-requires-python attributes as PyPI's
+# pages (pip skips a yanked release for a range, and a mirror that drops the mark makes it pick that release);
+# `python scripts/check_pypi_mirrors.py` checks them again. Left out: repo.huaweicloud.com (no data-yanked marks, so
+# pip there takes urllib3 2.0.1, yanked, for `urllib3<2.0.2`), mirror.baidu.com (403 Forbidden), and
+# pypi.doubanio.com and pypi.mirrors.ustc.edu.cn, which only redirect to another host.
 PYPI_MIRRORS = {
     "mirrors.aliyun.com": "/pypi/simple",
     "pypi.tuna.tsinghua.edu.cn": "/simple",
     "mirrors.ustc.edu.cn": "/pypi/simple",
     "mirrors.cloud.tencent.com": "/pypi/simple",
-    "repo.huaweicloud.com": "/repository/pypi/simple",
     "mirrors.bfsu.edu.cn": "/pypi/web/simple",
 }
 _INDEX_URL_PARTS = re.compile(r"https://([A-Za-z0-9.-]+)(/[A-Za-z0-9_./-]*)", re.ASCII)
@@ -4650,16 +4661,18 @@ def _pypi_mirror(url: str) -> str | None:
 def _mirror_note(host: str, how: str = "") -> str:
     return (
         f"installs from the PyPI mirror {host}{how}; a mirror can lag PyPI, so a release uploaded since its last "
-        "sync may be missing there"
+        "sync may be missing there, and one yanked since may still be installable"
     )
 
 
-def _mirror_index_words(words: list[_Word], uv: bool) -> tuple[str | None, set[int]] | None:
-    """(the mirror host, the positions of its words) when every index option of a `pip install` or `uv pip install`
-    command's words is a single `-i`/`--index-url URL` (or `--index-url=URL`, and uv's `--default-index`) on a listed
-    PyPI mirror, with any `--trusted-host` naming a listed mirror's host; the host is None when only `--trusted-host`
-    is given (an ENV may name the mirror). None when another index option is left, so the line's usual refusal holds."""
+def _mirror_index_words(words: list[_Word], uv: bool) -> tuple[str | None, set[int], str | None] | None:
+    """(the mirror host, the positions of its words, the option that names it) when every index option of a
+    `pip install` or `uv pip install` command's words is a single `-i`/`--index-url URL` (or `--index-url=URL`, and
+    uv's `--default-index`) on a listed PyPI mirror, with any `--trusted-host` naming a listed mirror's host; the host
+    and option are None when only `--trusted-host` is given (an ENV may name the mirror). None when another index
+    option is left, so the line's usual refusal holds."""
     host: str | None = None
+    named_by: str | None = None
     drop: set[int] = set()
     options = ("--index-url", "--default-index", "--trusted-host") if uv else ("--index-url", "--trusted-host")
     i = 0
@@ -4679,9 +4692,11 @@ def _mirror_index_words(words: list[_Word], uv: bool) -> tuple[str | None, set[i
                 return None
         elif host is not None or (host := _pypi_mirror(value)) is None:
             return None
+        else:
+            named_by = option
         drop.update(range(i, i + width))
         i += width
-    return (host, drop) if drop else None
+    return (host, drop, named_by) if drop else None
 
 
 _LITERAL_REQUIREMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+!=~,-]*", re.ASCII)
@@ -4702,7 +4717,7 @@ def _install_index_option(words: list[str], uv: bool) -> str | None:
 
 def _pytorch_requirements(
     args: str, *, uv_system: bool = False
-) -> tuple[bool, list[str], list[str], tuple[str, ...], bool] | None:
+) -> tuple[bool, list[str], list[str], tuple[str, ...], bool, str] | None:
     """The narrow exception is one literal, shell-form RUN pip install or uv pip install (NAME... or -r FILE) with
     a single PyTorch index option."""
     words = re.split(r"[ \t]+", args.strip(" \t"))
@@ -4720,7 +4735,7 @@ def _pytorch_requirements(
     elif words[:2] != ["pip", "install"]:
         return None
     names: list[str] = []
-    has_index = False
+    has_index = ""  # the index option
     other: list[str] = []
     while i < len(words):
         if not is_uv and (skip := _read_flag_words(words, i)):
@@ -4735,7 +4750,7 @@ def _pytorch_requirements(
                 i += 1
             if has_index or not _PYTORCH_URL.fullmatch(url):
                 return None
-            has_index = True
+            has_index = option
         else:
             other.append(word)
             if word in (("-r", "--requirement", "--requirements") if is_uv else ("-r", "--requirement")) and i < len(
@@ -4791,7 +4806,7 @@ def _pytorch_requirements(
             names.append(word)
         else:
             return None
-    return (is_uv, files, names, uv_flags, no_deps) if (names or files) else None
+    return (is_uv, files, names, uv_flags, no_deps, has_index) if (names or files) else None
 
 
 def _command_line_requirement(number: int, tool: str, text: str) -> str:
@@ -5189,7 +5204,19 @@ def _dockerfile_requirements(
             noted = install.mirror is None and not install.pytorch
             noted = noted and not any(name in mirror_env for name in ("UV_DEFAULT_INDEX", "UV_INDEX_URL"))
             for read in (host, *nested):
-                for mirror in sorted(_refuse_uv_option_lines(read, number, option == "-r" and not install.pytorch)):
+                urls = _refuse_uv_option_lines(read, number, option == "-r" and not install.pytorch)
+                install.file_indexes += urls
+                if len(set(install.file_indexes)) > 1:
+                    # uv refuses two index URLs across the files of one install ("Multiple index URLs specified",
+                    # and for a nested file "conflicting --index-url"), even one mirror with and without a final /.
+                    raise DockerfileError(
+                        f"line {number}: the requirements files this uv pip install reads name more than one index "
+                        "URL, which uv refuses or reads by its own rules: --dockerfile-inputs only reads one, "
+                        "written the same way in every file"
+                    )
+                for url in urls:
+                    mirror = _pypi_mirror(url)
+                    assert mirror is not None
                     note = (number, "pypi-mirror", _mirror_note(mirror, f" (an index line in {read.name})"))
                     if noted and note not in report.notes:
                         report.notes.append(note)
@@ -5629,6 +5656,13 @@ def _dockerfile_requirements(
         settings = uv_settings | dict.fromkeys(install.uv_env, "on this RUN")
         if install.uv and (problem := _uv_env_problem(install.uv_flags, settings)):
             raise DockerfileError(f"line {number}: {problem}")
+        if install.uv and install.index_option in ("-i", "--index-url") and "UV_DEFAULT_INDEX" in mirror_env:
+            # uv takes UV_DEFAULT_INDEX (as --default-index) over -i/--index-url, wherever each is given.
+            raise DockerfileError(
+                f"line {number}: uv pip install {install.index_option} with ENV UV_DEFAULT_INDEX on line "
+                f"{mirror_env['UV_DEFAULT_INDEX'][0]}: uv takes UV_DEFAULT_INDEX over {install.index_option}, which "
+                "--dockerfile-inputs doesn't read: give the index once, with --default-index or the ENV"
+            )
         mirror, how = install.mirror, ""
         if mirror is None and not install.pytorch:
             # An index option on the line replaces the ENV's; with none, the ENV's mirror is the index.
@@ -5753,6 +5787,8 @@ def _dockerfile_requirements(
         if constraint_paths and constraints is None:  # never read the requirements without their constraints
             raise DockerfileError(f"line {number}: pip install -c FILE isn't read here")
         hosts = tuple(copied_requirements(file, "-r", uv, install) for file in install.files)
+        if install.file_indexes:
+            report.mirror_files.update(hosts)
         if len(hosts) > 1:
             # pip reads every -r file of the line into one install, so each file's option lines count for the
             # others' requirements: never read one file without the rest.
