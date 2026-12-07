@@ -255,6 +255,19 @@ def save_gap_wheels(url: str, doc: dict) -> None:
     _save(f"gap-wheels-v1 {url}", "list", "schema-1", "document", doc)
 
 
+def load_tracker_packages(url: str) -> list[str] | None:
+    """Cached tracker package index from `url`, or None on miss/expiry."""
+    doc = _load(f"tracker-packages-v1 {url}", "list", "schema-1", "packages")
+    if isinstance(doc, list) and all(isinstance(x, str) for x in doc):
+        return doc
+    return None
+
+
+def save_tracker_packages(url: str, names: list[str]) -> None:
+    """Cache the tracker package index read from `url` for 24 hours."""
+    _save(f"tracker-packages-v1 {url}", "list", "schema-1", "packages", names)
+
+
 def load_notes(source: str, name: str) -> list | None:
     """--notes: a package's cached tracker notes (see notes.py) from `source`, or None. An empty list is a cached
     404. notes.py checks each note again."""

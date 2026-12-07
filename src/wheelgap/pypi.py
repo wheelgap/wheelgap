@@ -302,6 +302,25 @@ def fetch_gap_wheels(timeout: float = 10.0) -> dict:
     return fetch_json(GAP_WHEELS_URL, timeout=timeout, attempts=2, max_bytes=GAP_WHEELS_MAX_BYTES)
 
 
+# The coverage tracker's list of the packages it has a page for, for the report's links to those pages (see
+# notes.load_packages). About 130 KB for its 5,000 packages.
+TRACKER_PACKAGES_URL = "https://wheelgap.github.io/tracker/data/packages.json"
+TRACKER_PACKAGES_MAX_BYTES = 1024 * 1024
+
+
+def fetch_tracker_packages(timeout: float = 5.0) -> dict:
+    """The tracker's whole package list, in one request that names no package. Tried once (the links are extra),
+    capped at TRACKER_PACKAGES_MAX_BYTES, and cut off after `timeout` seconds in all (name resolution and a server that
+    trickles bytes included); the caller checks its shape."""
+    return fetch_json(
+        TRACKER_PACKAGES_URL,
+        timeout=timeout,
+        attempts=1,
+        max_bytes=TRACKER_PACKAGES_MAX_BYTES,
+        deadline=_clock() + timeout,
+    )
+
+
 def _plain(url: str) -> bool:
     """Printable ASCII with no spaces: nothing a terminal would act on, nothing that splits the line."""
     return url.isascii() and url.isprintable() and " " not in url

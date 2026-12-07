@@ -1,5 +1,6 @@
 import json
 import platform
+import re
 import shutil
 import sys
 import sysconfig
@@ -3162,6 +3163,7 @@ def _assert_matches_output_schema(data):
             "via",
             "direct",
             "issues_url",
+            "tracker_url",
             "build_requires",
             "build_needs",
             "notes",
@@ -3200,6 +3202,9 @@ def _assert_matches_output_schema(data):
             assert all(names and all(isinstance(n, str) for n in names) for names in pkg["direct"].values())
         if "issues_url" in pkg:
             assert pkg["issues_url"] is None or isinstance(pkg["issues_url"], str)
+        if "tracker_url" in pkg:  # a gap's page on the tracker (#982)
+            assert re.fullmatch(r"https://wheelgap\.github\.io/tracker/p/[a-z0-9-]+/", pkg["tracker_url"])
+            assert any(s != "wheel" for s in pkg["results"].values())
         if "build_requires" in pkg:
             reqs = pkg["build_requires"]
             assert reqs is None or (isinstance(reqs, list) and all(isinstance(r, str) for r in reqs))

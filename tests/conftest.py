@@ -347,6 +347,11 @@ class FakeTracker:
         self.calls: list[str] = []  # the URLs asked for
         self.options: list[tuple[float, int]] = []  # (timeout, attempts) of each request
         self.respond = None  # a function of the name that answers instead (it may raise or sleep)
+        # The package list (pypi.fetch_tracker_packages) the report's tracker links read: names, or an exception to
+        # raise. Empty, so no links, unless a test sets it; served in the live file's shape
+        # (tests/fixtures/tracker-packages.json).
+        self.packages: list[str] | BaseException = []
+        self.package_list_calls = 0
 
     def add(self, name: str, *notes: dict, version: str = "1.0", builds: object = None) -> None:
         """A package file with these notes and, unless `builds` is None, these build lab results."""
@@ -368,14 +373,25 @@ class FakeTracker:
             raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
         return self.files[name]
 
+    def fetch_packages(self, timeout=5.0):
+        self.package_list_calls += 1
+        if isinstance(self.packages, BaseException):
+            raise self.packages
+        targets = [{"label": "3.14 linux-x86_64", "python": "3.14", "platform": "linux-x86_64"}]
+        doc = {"schema": 1, "generated": "2026-12-07T00:00:00+00:00", "wheelgap": "0.19.0", "targets": targets}
+        return {**doc, "packages": {name: "1.0" for name in self.packages}}
+
 
 @pytest.fixture(autouse=True)
 def tracker(monkeypatch) -> FakeTracker:
-    """Every test gets a fake tracker with no files (each lookup is a 404), so --notes never reaches the network.
-    fake_pypi serves it too; a test that patches pypi.fetch_json itself gets no notes."""
+    """Every test gets a fake tracker with no files (each lookup is a 404) and an empty package list, so --notes and
+    the tracker links never reach the network. fake_pypi serves it too; a test that patches pypi.fetch_json itself
+    gets no notes."""
     from wheelgap import notes, pypi
 
     fake, real = FakeTracker(), pypi.fetch_json
+    fake.real_fetch_packages = pypi.fetch_tracker_packages  # type: ignore[attr-defined]  # for a test of the fetch
+    monkeypatch.setattr(pypi, "fetch_tracker_packages", fake.fetch_packages)
 
     def fetch_json(url, timeout=20.0, attempts=4, max_bytes=None, deadline=None):
         if url.startswith(notes.TRACKER + "/"):
