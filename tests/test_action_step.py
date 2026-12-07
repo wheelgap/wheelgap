@@ -8,6 +8,7 @@ environment variables. Both, and `python3`, record it if the token ever reaches 
 
 import base64
 import html
+import importlib.util
 import json
 import os
 import shutil
@@ -16,6 +17,8 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from wheelgap.cli import main
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32" or not shutil.which("bash") or not shutil.which("git"),
@@ -668,6 +671,9 @@ with open(os.environ["PIPX_LOG"], "a", encoding="utf-8") as log:
 if "--markdown" in sys.argv[5:]:
     print(os.environ.get("STEP_REPORT", "### wheelgap\\n\\nA report."))
     sys.exit(int(os.environ.get("STEP_SUMMARY_CODE", "0")))
+if "--json" in sys.argv[5:]:
+    print(os.environ.get("STEP_JSON", ""))
+    sys.exit(0)
 sys.exit(int(os.environ.get("STEP_CHECK_CODE", "0")))
 ' "$@"
 """,
@@ -795,3 +801,192 @@ def test_dist_and_compare_to_are_refused(run):
     assert r["code"] == 2
     assert r["log"].startswith("::error::wheelgap: ") and "can't be combined with compare-to" in r["log"]
     assert r["summary"] == "" and r["gh"] == []
+
+
+CHECKER = "https://wheelgap.github.io/tracker/check/"
+SHARE_HELPER = ROOT / "scripts" / "action_share_link.py"
+PUBLIC = {
+    "WHEELGAP_SHARE": "true",
+    "WHEELGAP_REPO": "owner/name",
+    "WHEELGAP_REPO_PRIVATE": "false",
+    "WHEELGAP_SERVER_URL": "https://github.com",
+}
+
+
+def share_report(pythons=("3.13",), platforms=("linux-aarch64", "musl-x86_64"), **extra) -> dict:
+    """What wheelgap --json says about the run, as far as the share link reads it."""
+    targets = [{"label": f"{p} {t}", "python": p, "platform": t} for p in pythons for t in platforms]
+    return {"sources": ["uv.lock"], "targets": targets, "ignored": [], "ignored_targets": [], "advisory": [], **extra}
+
+
+def checkout(folder, remote="https://github.com/owner/name"):
+    """A checkout as actions/checkout leaves one: its origin is the repository's https URL."""
+    git(folder, "init", "-q")
+    git(folder, "remote", "add", "origin", remote)
+    (folder / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+
+
+@pytest.fixture
+def share_step(record_step):
+    """The check step in a checkout of a public github.com repository, with wheelgap's --json report stubbed."""
+    checkout(record_step.work)
+
+    def go(report=None, **env):
+        report = share_report() if report is None else report
+        r = record_step(**{**PUBLIC, "STEP_JSON": json.dumps(report), **env})
+        r["calls"] = [json.loads(line) for line in r["pipx"]]
+        r["json_runs"] = [c for c in r["calls"] if "--json" in c]
+        return r
+
+    go.work = record_step.work  # type: ignore[attr-defined]
+    return go
+
+
+def test_a_public_repository_summary_ends_with_the_checker_link(share_step):
+    r = share_step(WHEELGAP_ARGS="uv.lock -p 3.13 -t linux-aarch64,musl-x86_64")
+    assert r["code"] == 0, r["log"]
+    link = f"{CHECKER}?repo=owner/name&lock=uv.lock&py=3.13&t=linux-aarch64,musl-x86_64"
+    assert r["summary"] == f"### wheelgap\n\nA report.\n\nShare this result: {link}\n"
+    # The link's targets come from wheelgap's own --json run of the same args, after the report.
+    prefix = ["run", "--spec", str(ROOT), "wheelgap"]
+    assert r["calls"][2:] == [
+        prefix + ["--json", "--exit-zero", "uv.lock", "-p", "3.13", "-t", "linux-aarch64,musl-x86_64"]
+    ]
+
+
+def test_the_link_takes_the_targets_wheelgap_resolved(share_step):
+    # -p next, -t all and aliases are resolved by wheelgap, never copied from args: the page drops names it
+    # doesn't know, and would then check something else.
+    report = share_report(
+        ("3.15", "3.14t"),
+        ("linux-x86_64", "macos-arm64", "win-amd64"),
+        directory_inputs=[{"directory": ".", "file": "uv.lock"}],
+    )
+    r = share_step(report, WHEELGAP_ARGS="-p next -p 3.14t -t linux,mac,windows")
+    query = "repo=owner/name&lock=uv.lock&py=3.15,3.14t&t=linux-x86_64,macos-arm64,win-amd64"
+    assert r["summary"].endswith(f"Share this result: {CHECKER}?{query}\n")
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        share_report(platforms=("linux-x86_64", "linux-riscv64")),  # -t everything: the page has no riscv64
+        share_report(pythons=("3.9",)),
+        share_report(sources=["uv.lock", "requirements.txt"]),
+        share_report(ignored=["numpy"]),
+        # Not every Python on every platform.
+        {**share_report(), "targets": share_report(("3.13", "3.14"))["targets"][:3]},
+        {},
+    ],
+)
+def test_no_link_when_the_page_cant_check_the_same_targets_or_file(share_step, report):
+    r = share_step(report, WHEELGAP_ARGS="uv.lock -p 3.13 -t all")
+    assert r["code"] == 0 and r["summary"] == "### wheelgap\n\nA report.\n"
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"WHEELGAP_REPO_PRIVATE": "true"},
+        {"WHEELGAP_REPO_PRIVATE": ""},  # schedule: the event doesn't say whether the repository is public
+        {"WHEELGAP_SERVER_URL": "https://ghe.example.com"},
+        {"WHEELGAP_SHARE": "false"},
+        {"WHEELGAP_SHARE": "yes"},  # like summary, only "true" turns it on
+        {"WHEELGAP_REPO": ""},
+    ],
+)
+def test_no_link_and_no_json_run_unless_a_public_github_com_repository_shares(share_step, env):
+    r = share_step(WHEELGAP_ARGS="uv.lock -p 3.13 -t linux-aarch64", **env)
+    assert r["code"] == 0 and r["summary"] == "### wheelgap\n\nA report.\n"
+    assert r["json_runs"] == []
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        "diff base.lock uv.lock",
+        "uv.lock --dockerfile Dockerfile",
+        "uv.lock -p 3.13 --glibc 2.28",
+        "uv.lock --ignore numpy",
+        "uv.lock --no-dev",
+        "uv.lock requirements.txt",
+        "-- uv.lock",
+    ],
+)
+def test_no_link_for_runs_the_page_cant_repeat(share_step, args):
+    r = share_step(WHEELGAP_ARGS=args, STEP_CHECK_CODE="1")
+    assert "Share this result" not in r["summary"] and r["json_runs"] == []
+
+
+def test_no_link_for_a_dist_run(share_step):
+    build_dist(share_step.work, "pkg-1.0-py3-none-any.whl")
+    r = share_step(WHEELGAP_ARGS="-p 3.13", WHEELGAP_DIST="dist")
+    assert "Share this result" not in r["summary"] and r["json_runs"] == []
+
+
+def test_no_link_without_a_report_in_the_summary(share_step):
+    # --list-targets, help or a failed summary run write no report, so no lone share line either.
+    r = share_step(WHEELGAP_ARGS="uv.lock -p 3.13", STEP_REPORT="usage: wheelgap ...")
+    assert r["summary"] == "" and r["json_runs"] == []
+    r = share_step(WHEELGAP_ARGS="uv.lock -p 3.13", WHEELGAP_SUMMARY="false")
+    assert r["summary"] == "" and r["json_runs"] == []
+
+
+def test_a_refused_run_does_not_offer_to_share(share_step):
+    r = share_step(STEP_CHECK_CODE="2")
+    assert r["code"] == 2 and r["summary"] == "" and r["json_runs"] == []
+
+
+def test_no_link_for_wheelgap_settings_the_page_has_no_setting_for(share_step):
+    (share_step.work / "pyproject.toml").write_text('[tool.wheelgap]\nignore = ["numpy"]\n', encoding="utf-8")
+    r = share_step(WHEELGAP_ARGS="uv.lock -p 3.13")
+    assert "Share this result" not in r["summary"] and r["json_runs"] == []
+    (share_step.work / "pyproject.toml").write_text('[tool.wheelgap]\npython = ["3.13"]\n', encoding="utf-8")
+    assert "Share this result" in share_step(WHEELGAP_ARGS="uv.lock")["summary"]
+
+
+def test_no_link_for_a_checkout_of_another_repository(share_step):
+    other = share_step.work / "vendor"
+    other.mkdir()
+    checkout(other, "https://github.com/someone/else.git")
+    r = share_step(WHEELGAP_ARGS="vendor/uv.lock -p 3.13")
+    assert "Share this result" not in r["summary"]
+
+
+def test_the_link_names_the_file_wheelgap_picked_in_a_folder(share_step):
+    backend = share_step.work / "backend api"
+    backend.mkdir()
+    (backend / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    report = share_report(directory_inputs=[{"directory": "backend api", "file": "uv.lock"}])
+    r = share_step(report, WHEELGAP_ARGS="'backend api' -p 3.13")
+    # Word splitting gives the args "'backend", "api'", which the page can't repeat.
+    assert "Share this result" not in r["summary"]
+    r = share_step(report, WHEELGAP_ARGS="-p 3.13 -t linux-aarch64,musl-x86_64")
+    assert "Share this result" not in r["summary"]  # "." isn't the folder wheelgap reported
+    root = share_report(directory_inputs=[{"directory": ".", "file": "backend api/uv.lock"}])
+    r = share_step(root, WHEELGAP_ARGS="-p 3.13 -t linux-aarch64,musl-x86_64")
+    # As URLSearchParams writes a space, and the page reads it back.
+    assert r["summary"].endswith(
+        f"{CHECKER}?repo=owner/name&lock=backend+api/uv.lock&py=3.13&t=linux-aarch64,musl-x86_64\n"
+    )
+
+
+def test_the_share_helper_reads_wheelgaps_own_json(tmp_path, monkeypatch, capsys, fake_pypi):
+    # End to end on the real --json report: -p next and -t all become the page's names.
+    work = tmp_path / "work"
+    shutil.copytree(ROOT / "tests" / "fixtures" / "uvproj", work)
+    checkout_remote = "https://github.com/Owner/Name.git"
+    git(work, "init", "-q")
+    git(work, "remote", "add", "origin", checkout_remote)
+    monkeypatch.chdir(work)
+    assert main(["--json", "--exit-zero", "-p", "next", "-t", "all"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    spec = importlib.util.spec_from_file_location("action_share_link", SHARE_HELPER)
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    env = {**PUBLIC, "WHEELGAP_REPO": "owner/name"}
+    platforms = "linux-x86_64,linux-aarch64,musl-x86_64,musl-aarch64,macos-arm64,macos-x86_64,win-amd64,win-arm64"
+    assert helper.share_url(["-p", "next", "-t", "all"], report, env) == (
+        f"{CHECKER}?repo=owner/name&lock=uv.lock&py=3.15&t={platforms}"
+    )
+    assert helper.share_url(["-p", "next", "--offline"], report, env) is None
