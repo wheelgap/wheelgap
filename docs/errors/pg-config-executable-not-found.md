@@ -78,11 +78,12 @@ build, require wheels explicitly:
 $ python -m pip install --only-binary=:all: "psycopg2==2.9.9"
 ```
 
-**On Windows ARM64, or with 32-bit Python**, neither helps: every Windows
-wheel of `psycopg2` 2.9.13, `psycopg2-binary` and psycopg 3's binary package is
-`win_amd64`. Use 64-bit x64 Python (it runs emulated on ARM, see
-[Windows on ARM](../windows-arm.md)) or build from source. `-t win-arm64` or
-`-t win32` in the commands above shows it.
+**On Windows ARM64**, neither helps: every Windows wheel of `psycopg2` 2.9.13,
+`psycopg2-binary` and psycopg 3's binary package is `win_amd64`. Use 64-bit x64
+Python (it runs emulated on ARM, see [Windows on ARM](../windows-arm.md)) or build
+from source. **With 32-bit Python** the current releases have no `win32` wheels
+either, but `psycopg2==2.9.9` still has them, for CPython 3.7 to 3.12.
+`-t win-arm64` or `-t win32` in the commands above shows it.
 
 If you need to build from source, install PostgreSQL's development files and
 make sure `pg_config` is on `PATH`. On Windows, the build also needs a working
