@@ -444,8 +444,8 @@ def make_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--write",
         action="store_true",
-        help="with --lockdown, write a complete uv plan into the project's uv.toml or [tool.uv]; lockdown otherwise "
-        "only prints the plan",
+        help="with --lockdown, write a complete plan into the project's uv.toml or [tool.uv], or into the requirements "
+        "file (its .in source if it's generated); lockdown otherwise only prints the plan",
     )
     p.add_argument(
         "--lockdown-format",
@@ -3798,7 +3798,12 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                 if args.json:
                     keys = ", ".join(line.partition(" = ")[0] for line in lockdown_plan.settings())
                     table = f" ({lockdown_plan.table})" if lockdown_plan.table else ""
+                    if write_target.compiled is not None:
+                        table = f" (the source {write_target.compiled.name} is compiled from)"
                     print(f"wheelgap: wrote {keys} to {write_target.path}{table}", file=sys.stderr)
+                    if compiled := lockdown.compile_note(write_target, lockdown_plan):
+                        level = "warning" if compiled[1] else "note"
+                        print(f"wheelgap: {level}: {compiled[0]}", file=sys.stderr)
         except SourceError as e:
             print(f"wheelgap: error: {e}", file=sys.stderr)
             return input_error_json(e) if args.json else 2
@@ -3830,7 +3835,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
             style.yellow,
             style.dim,
             args.lockdown_format,
-            write_target.path if write_target is not None else None,
+            write_target,
         ):
             print(ln)
         for r in installed_rows:
