@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
+import io
 import json
 import os
 import platform
@@ -20,7 +22,7 @@ from packaging.markers import InvalidMarker, Marker
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name
 
-from . import __version__, cache, condaforge, fix, gapwheels, lockdown, origin, piwheels, pytorch
+from . import __version__, cache, condaforge, fix, gapwheels, lockdown, origin, piwheels, pypi, pytorch, share
 from . import cutoff as upload_cutoffs
 from . import notes as tracker
 from . import suggest as release_suggest
@@ -419,6 +421,12 @@ def make_parser() -> argparse.ArgumentParser:
         help="with --explain, also show the coverage tracker's notes for packages with gaps, which sends the names of "
         "those from PyPI to wheelgap.github.io (never with --offline, --index-url or a WHEELGAP_INDEX_URL mirror; "
         "--no-notes overrides notes = true)",
+    )
+    p.add_argument(
+        "--share",
+        action="store_true",
+        help="for a public GitHub repository, print the link to the repo checker that reruns this check (on stdout, "
+        "or stderr with --json or --markdown); otherwise a note on stderr says why there is no link",
     )
     p.add_argument(
         "--fix",
@@ -2420,7 +2428,84 @@ def main(argv: list[str] | None = None, *, project: Path | None = None) -> int:
         return mcp_main(argv[1:], prog="wheelgap mcp")
     # Lockfile text must never run as a GitHub Actions workflow command in a CI log (see logsafe).
     with guarded_output():
+        if "--share" in argv:
+            return share_run(argv, project)
         return _main(argv, project)
+
+
+# Flags that change the output or the exit code, not the check the checker page would rerun.
+SHARE_OUTPUT_FLAGS = ("--json", "--markdown", "--exit-zero")
+
+
+def share_run(argv: list[str], project: Path | None) -> int:
+    """--share: the run as usual, then the checker link for it (see share.py), or a note on stderr saying why not.
+    GitHub is asked before the run, so a run that can't be shared is never repeated."""
+    rest = [arg for arg in argv if arg != "--share"]
+    page_args = [arg for arg in rest if arg not in SHARE_OUTPUT_FLAGS]
+    repo, why = share_repo(page_args)
+    if repo is None:
+        code = _main(rest, project)
+        print(f"wheelgap: note: --share: no link: {why}", file=sys.stderr)
+        return code
+    if "--json" in rest:  # the run's own report is what it prints
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = _main(rest, project)
+        sys.stdout.write(buffer.getvalue())
+        report = _parse_report(buffer.getvalue())
+    else:
+        code = _main(rest, project)
+        report = _json_report(page_args, project)  # a second run, for its targets and file; its notes are not repeated
+    url = share.share_url(page_args, report, repo) if report is not None else None
+    if url is None:
+        why = "the checker page can't repeat this run (its targets, input file or args)"
+        print(f"wheelgap: note: --share: no link: {why}", file=sys.stderr)
+        return code
+    print(url, file=sys.stderr if "--json" in rest or "--markdown" in rest else sys.stdout)
+    return code
+
+
+def share_repo(page_args: list[str]) -> tuple[str | None, str]:
+    """The github.com repository of the run's input, when GitHub says it's public, or (None, why there is no link).
+    Asks GitHub once, unauthenticated; nothing else is sent."""
+    if "--offline" in page_args:
+        return None, "--offline sends no request, and the link needs GitHub's answer about the repository"
+    item = share.the_input(page_args)
+    if item is None or not share.config_ok(item):
+        return None, "this run can't be repeated on the checker page (--dist, --dockerfile, diff or another flag)"
+    folder = Path(item) if Path(item).is_dir() else Path(item).parent
+    remote = share.git(folder.resolve(), "config", "--get", "remote.origin.url")
+    if not remote:
+        return None, "the input's folder has no git remote named origin"
+    repo = share.github_repo(remote)
+    if repo is None:
+        return None, "origin isn't a github.com repository"
+    try:
+        info = pypi.fetch_json(f"https://api.github.com/repos/{repo}", timeout=5.0, attempts=1)
+    except Exception:  # best effort: a failed lookup means no link, never a failed run
+        return None, f"GitHub didn't answer for {repo}"
+    if not isinstance(info, dict) or info.get("private") is not False:
+        return None, f"{repo} is private, or GitHub didn't say it's public"
+    return repo, ""
+
+
+def _json_report(page_args: list[str], project: Path | None) -> dict | None:
+    """The report of the run as --json gives it, for a run that printed text or --markdown."""
+    buffer = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(io.StringIO()):
+            _main([*page_args, "--json"], project)
+    except SystemExit:  # a flag the run's parser refuses with --json
+        return None
+    return _parse_report(buffer.getvalue())
+
+
+def _parse_report(text: str) -> dict | None:
+    try:
+        report = json.loads(text)
+    except ValueError:
+        return None
+    return report if isinstance(report, dict) else None
 
 
 def _main(argv: list[str], project: Path | None = None) -> int:

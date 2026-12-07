@@ -1264,6 +1264,15 @@ Exit 0 even when gaps are found, for informational runs. Bad input still exits 2
 
 ## Other
 
+### `--share` {#share}
+
+After the check, print one line: a link to the [repo checker](https://wheelgap.github.io/tracker/check/) that reruns
+this check. Only for a public repository on github.com: wheelgap reads `origin` from the input's git checkout and asks
+GitHub once, without a token, whether the repository is public. Nothing is printed for a private repository, a folder
+without a remote, a remote that isn't on github.com, or a run the checker can't repeat (`--dist`, `--dockerfile`,
+`diff`, `--glibc` and other flags it has no setting for). A note on stderr says why. The link goes to stdout, or to
+stderr with `--json` or `--markdown`. It is never built with `--offline`, and package names are never sent.
+
 ### `--list-targets` {#list-targets}
 
 List the platforms, their aliases and compatibility limits (and the `--distro` names), then exit. With `--json`, print
