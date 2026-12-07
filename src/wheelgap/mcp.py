@@ -294,9 +294,9 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "description": "Also return pure_python_sdist: download the package's sdist from PyPI (as "
                     "wheelgap --build-info does) when some target builds from source, and say whether it has no "
-                    "compiled-language files (true: a pure Python sdist, which builds without a compiler), has some "
-                    "or may compile (false), or wasn't read (null: no source target, another index, or the sdist "
-                    "couldn't be downloaded or read, or was refused). Default: false.",
+                    "compiled-language files in the sdist (true), has some or may compile (false), or wasn't read "
+                    "(null: no source target, another index, or the sdist couldn't be downloaded or read, or was "
+                    "refused). Default: false.",
                 },
             },
             "required": ["name"],

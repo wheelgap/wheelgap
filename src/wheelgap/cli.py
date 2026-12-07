@@ -881,7 +881,7 @@ def render_table(
 
 
 PURE_MARK = "*"
-PURE_FOOTNOTE = f"{PURE_MARK} pure Python sdist: no compiled-language files, so it builds without a compiler"
+PURE_FOOTNOTE = f"{PURE_MARK} no compiled-language files in the sdist"
 
 
 def marked_cell(row: Row, target: Target, pure: frozenset[int]) -> str:
@@ -966,9 +966,9 @@ def source_targets(row: Row, targets: list[Target]) -> list[Target]:
 def pure_sdist(
     row: Row, targets: list[Target], build_info: dict[int, BuildInfo] | None, builds: RowBuilds | None = None
 ) -> bool | None:
-    """--build-info: whether this row's `source` builds are of a pure Python sdist (build.pure_python_sdist: True
-    only when the sdist was read and has no compiled-language files), False as well when the tracker's build lab
-    (--notes) failed to build it or built an extension on one of them. None when not checked: no --build-info, no
+    """--build-info: whether this row's `source` builds are of an sdist with no compiled-language files
+    (build.pure_python_sdist: True only when the sdist was read and has none), False as well when the tracker's build
+    lab (--notes) failed to build it or built an extension on one of them. None when not checked: no --build-info, no
     `source` cell, or no answer from the sdist."""
     if build_info is None:
         return None
@@ -1593,8 +1593,8 @@ def worst_status(row: Row) -> Status:
 
 
 def gap_summary(gaps: list[Row], total: int, style: Style, pure: frozenset[int] = frozenset()) -> str:
-    """`pure`: id() of the rows with a pure Python sdist (pure_rows); a package that builds from source counts as one
-    when every row of it that builds from source does."""
+    """`pure`: id() of the rows whose sdist has no compiled-language files (pure_rows); a package that builds from
+    source counts as one when every row of it that builds from source does."""
     # Each package is counted once, under its worst status across its rows, so the parts always add up to n_gaps.
     groups = _group_rows(gaps)
     worst = [_worst_in(s for r in group for s in r.counted) for group in groups]
@@ -1607,8 +1607,8 @@ def gap_summary(gaps: list[Row], total: int, style: Style, pure: frozenset[int] 
     parts = []
     if source:
         pure_part = ""
-        if n_pure:  # --build-info read the sdist: say how many of them need no compiler
-            pure_part = f" ({'' if source == 1 else f'{n_pure} of them '}pure Python: no compiler needed)"
+        if n_pure:  # --build-info read the sdist: say how many of them have no compiled-language files in it
+            pure_part = f" ({'' if source == 1 else f'{n_pure} of them '}with no compiled-language files in the sdist)"
         parts.append(style.yellow(f"{source} will build from source{pure_part}"))
     if missing:
         parts.append(style.red(f"{missing} can't install at all"))

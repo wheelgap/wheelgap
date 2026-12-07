@@ -1842,13 +1842,15 @@ def test_explain_build_lab_wins_over_static_pure_note(capsys, tmp_path, fake_fil
         "--no-cache",
     )
     assert "build lab (2026-11-20, ubuntu-24.04, Python 3.13.1): builds in 12 s as pure Python" in out
-    assert "no compiled-language files in the sdist" not in out
+    # The lab's verdict replaces the --explain line; the table's footnote, in the same words, stays (#686).
+    assert "  no compiled-language files in the sdist" not in out
+    assert "* no compiled-language files in the sdist" in out.splitlines()
 
 
 # The `source*` mark, the summary's count and pure_python_sdist (#686 step 2)
 
 PURE_MEMBERS = (member("nowheels-0.9/pkg/__init__.py", b""), member("nowheels-0.9/setup.py", b"setup(name='x')\n"))
-FOOTNOTE = "* pure Python sdist: no compiled-language files, so it builds without a compiler"
+FOOTNOTE = "* no compiled-language files in the sdist"
 
 
 def lab_build(outcome="built", extensions=0):
@@ -1883,7 +1885,7 @@ def test_pure_sdist_is_marked_in_the_table_summary_json_and_markdown(capsys, tmp
     _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--json")
     assert "pure_python_sdist" not in json.loads(out)["packages"][0]
     _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--markdown")
-    assert "source\\*" not in out and "pure Python" not in out
+    assert "source\\*" not in out and "compiled-language" not in out
 
     code, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info")
     assert code == 1  # `source` stays `source`
@@ -1891,7 +1893,7 @@ def test_pure_sdist_is_marked_in_the_table_summary_json_and_markdown(capsys, tmp
     head = lines.index("package   version  linux-x86_64  win-amd64")  # the mark widens the columns, as any cell would
     assert lines[head + 1 : head + 3] == ["nowheels  0.9      ● source*     ● source*", FOOTNOTE]
     assert out.count(FOOTNOTE) == 1
-    assert "1 of 1 package has gaps: 1 will build from source (pure Python: no compiler needed)." in out
+    assert "1 of 1 package has gaps: 1 will build from source (with no compiled-language files in the sdist)." in out
     assert out.count("  no compiled-language files in the sdist") == 1
 
     _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--json")
@@ -1899,8 +1901,8 @@ def test_pure_sdist_is_marked_in_the_table_summary_json_and_markdown(capsys, tmp
 
     _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--markdown")
     assert "| nowheels | 0.9 | ● source\\* | ● source\\* |" in out
-    assert out.count("\\* pure Python sdist: no compiled-language files, so it builds without a compiler") == 1
-    assert "1 will build from source (pure Python: no compiler needed)." in out
+    assert out.count("\\* no compiled-language files in the sdist") == 1
+    assert "1 will build from source (with no compiled-language files in the sdist)." in out
 
 
 def test_an_ignored_target_is_not_marked(capsys, tmp_path, fake_files):
@@ -1944,7 +1946,7 @@ def test_no_mark_unless_the_sdist_was_read_and_is_pure(capsys, tmp_path, fake_fi
         fake_files.files["nowheels-0.9.zip"] = b"PK\x05\x06" + b"\x00" * 18
     _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--no-cache")
     assert "nowheels  0.9      ● source      ● source" in out
-    assert "*" not in out and "pure Python" not in out
+    assert "*" not in out and "compiled-language" not in out
     assert fake_files.calls or data == "zip"  # it was looked up (a .zip isn't downloaded)
     _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--no-cache", "--json")
     assert json.loads(out)["packages"][0]["pure_python_sdist"] is expected
@@ -1957,7 +1959,7 @@ def test_a_build_lab_result_against_it_drops_the_mark(capsys, tmp_path, fake_fil
     args = (uv_lock(tmp_path), *TARGETS, "--explain", "--build-info", "--notes", "--no-cache")
     _, out, _ = run(capsys, *args)
     assert "build lab" in out
-    assert "*" not in out and "pure Python" not in out
+    assert "*" not in out and "compiled-language" not in out
     _, out, _ = run(capsys, *args, "--json")
     assert json.loads(out)["packages"][0]["pure_python_sdist"] is False
 
@@ -1985,7 +1987,10 @@ def test_the_summary_counts_pure_packages_among_source_builds(capsys, tmp_path, 
     del fake_files.files["nowheels-0.9.tar.gz"]  # its download fails: not counted, not marked
     (tmp_path / "uv.lock").write_text('version = 1\nrequires-python = ">=3.13"\n\n' + "\n".join(packages))
     _, out, _ = run(capsys, str(tmp_path / "uv.lock"), *TARGETS, "--explain", "--build-info", "--no-cache")
-    assert "4 of 4 packages have gaps: 4 will build from source (2 of them pure Python: no compiler needed)." in out
+    assert (
+        "4 of 4 packages have gaps: 4 will build from source (2 of them with no compiled-language files in the sdist)."
+        in out
+    )
     marked = sorted(line.split()[0] for line in out.splitlines() if line.endswith("source*"))
     assert marked == ["purea", "pureb"]
     assert out.count(FOOTNOTE) == 1

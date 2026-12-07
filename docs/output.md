@@ -255,16 +255,17 @@ rpds-py 0.27.0 on musl-armv7l: ● source
   docopt     0.6.2    ● source      ● source
   jieba      0.42.1   ● source*     ● source*
   webrtcvad  2.0.10   ● source      ● source
-  * pure Python sdist: no compiled-language files, so it builds without a compiler
+  * no compiled-language files in the sdist
 
-  3 of 3 packages have gaps: 3 will build from source (1 of them pure Python: no compiler needed).
+  3 of 3 packages have gaps: 3 will build from source (1 of them with no compiled-language files in the sdist).
   ```
 
   `--markdown` shows the same mark and footnote. A package is marked only when `--build-info` read its sdist: not
   without `--build-info`, nor when the download failed, the sdist was refused, too big or a `.zip`, nor on an ignored
   target or an `unknown` cell, nor when `--notes` has a build lab result for it that failed or built an extension
-  module. The mark changes no status, `--fail-on`, exit code or annotation. (`docopt` isn't marked: its `setup.py`
-  does more than wheelgap reads as plain.)
+  module. The mark changes no status, `--fail-on`, exit code or annotation, and it doesn't mean the build needs no
+  compiler: a build requirement can still compile. (`docopt` isn't marked: its `setup.py` does more than wheelgap
+  reads as plain.)
 - With `--fix`, a gap with no fix on a Linux target that builds from source also says which distro packages provide
   those needs (only a Rust toolchain, CMake, a C/C++ compiler and a Fortran compiler are mapped, and a Fortran
   compiler comes with a C/C++ compiler, since f2py's wrappers are C; `--explain` isn't needed for this):
@@ -300,10 +301,10 @@ rpds-py 0.27.0 on musl-armv7l: ● source
   the build needs nothing; `build_needs` is `null` when there's no source build or no answer. An sdist with no
   `[build-system]` table can still have it (a Fortran compiler its `meson.build` proves) while `build_requires` is
   `null`. It also gets `pure_python_sdist`: `true` for a package the table marks `source*`, `false` when its sdist
-  was read and isn't plainly pure Python (compiled-language files, an extension, a backend or build requirement that
+  was read and that can't be said (compiled-language files, an extension, a backend or build requirement that
   may compile, or a build lab result against it), and `null` when there's no source build or no answer (the sdist
   wasn't read, or was refused, or the pass was unsure). An sdist with no `[build-system]` table gives an answer only
-  when it's plainly pure Python, so such an sdist with compiled files is `null`, not `false`. When build info is off
+  when it plainly has no compiled-language files, so such an sdist with compiled files is `null`, not `false`. When build info is off
   for the whole run (see below), all three keys are left out.
 - **It's off by default because it downloads:** lockfiles are otherwise read without contacting the network. Only
   packages that pass [the PyPI-origin rule](how-it-works.md#pypi-origin) are read, `--online` included, so other names
