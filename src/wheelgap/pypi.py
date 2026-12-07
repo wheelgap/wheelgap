@@ -321,6 +321,24 @@ def fetch_tracker_packages(timeout: float = 5.0) -> dict:
     )
 
 
+# --dockerfile-inputs (#958): the root listing of a PyTorch index a Dockerfile's --extra-index-url names, which says
+# which project names it serves. A few kilobytes of anchors; anything far larger isn't one.
+PYTORCH_HOST = "download.pytorch.org"
+PYTORCH_LISTING_MAX_BYTES = 256 * 1024
+
+
+def fetch_pytorch_listing(index: str, timeout: float = 10.0, deadline: float | None = None) -> str:
+    """The root listing (`{index}/`) of the PyTorch index URL a Dockerfile names, in one request that names no
+    package. Only for an https URL on download.pytorch.org (ValueError otherwise); tried once, and capped at
+    PYTORCH_LISTING_MAX_BYTES. pytorch.py checks the page is a listing."""
+    parts = urlparse(index)
+    if parts.scheme.lower() != "https" or parts.hostname != PYTORCH_HOST or parts.username or parts.port:
+        raise ValueError(f"not a {PYTORCH_HOST} index")
+    return fetch_text(
+        f"{index.rstrip('/')}/", PYTORCH_LISTING_MAX_BYTES, timeout=timeout, attempts=1, deadline=deadline
+    )
+
+
 def _plain(url: str) -> bool:
     """Printable ASCII with no spaces: nothing a terminal would act on, nothing that splits the line."""
     return url.isascii() and url.isprintable() and " " not in url

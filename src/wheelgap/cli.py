@@ -20,7 +20,7 @@ from packaging.markers import InvalidMarker, Marker
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name
 
-from . import __version__, cache, condaforge, fix, gapwheels, lockdown, origin, piwheels
+from . import __version__, cache, condaforge, fix, gapwheels, lockdown, origin, piwheels, pytorch
 from . import cutoff as upload_cutoffs
 from . import notes as tracker
 from . import suggest as release_suggest
@@ -1911,11 +1911,33 @@ def refuse_pyodide_url(spec: str, how: str = "--offline") -> None:
         raise PyodideLockError(f"{how}: {spec} would be downloaded; save it and pass its path, or {undo_offline(how)}")
 
 
-def mark_pytorch_packages(source: Source, dockerfile: str, lines: dict[str, int]) -> None:
-    """Leave unknown rows out of both normal lookups and rechecks of locked files."""
+def mark_pytorch_packages(
+    source: Source,
+    dockerfile: str,
+    lines: dict[str, int],
+    *,
+    urls: dict[int, str] | None = None,
+    listings: dict[str, frozenset[str] | None] | None = None,
+    offline: bool = False,
+    read_cache: bool = True,
+    write_cache: bool = True,
+) -> None:
+    """Leave unknown rows out of both normal lookups and rechecks of locked files. `urls` (#958) maps each
+    --extra-index-url line to its PyTorch index URL (a --index-url line has none: pip and uv look nowhere else, so
+    every name stays unknown): one request per index (cached unless `read_cache` is False, skipped with --offline)
+    reads the names the index serves, and a name it doesn't serve is checked on PyPI as usual instead of staying
+    unknown. `listings` holds each index's names for the whole run (None: unread), so a run asks once per index. A
+    listing that can't be read leaves every name on the line unknown, as before."""
+    if listings is None:
+        listings = {}
     for pkg in source.packages:
         if pkg.skip or (line := lines.get(pkg.key)) is None:
             continue
+        url = urls.get(line) if urls else None
+        if url is not None and url not in listings:
+            listings[url] = pytorch.listing(url, read_cache=read_cache, write_cache=write_cache, offline=offline)
+        if url is not None and (served := listings[url]) is not None and pkg.key not in served:
+            continue  # the PyTorch index doesn't serve this name, so pip takes it from PyPI: check it there
         pkg.error = f"{dockerfile}:{line}: this package may come from {PYTORCH_INDEX}, an index wheelgap doesn't read"
         pkg.files = None
         pkg.registry = None
@@ -2929,12 +2951,22 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                     if args.inputs
                     else []
                 )
+                pytorch_listings: dict[str, frozenset[str] | None] = {}  # #958: each index's names
                 for source in sources:
                     if source.path is not None and source.path in inputs_report.projects:
                         # `pip install .[dev]`: the extras the project provides that its install lines ask for.
                         select_pyproject_extras(source, inputs_report.projects[source.path], False)
                     if source.path is not None and (pytorch := inputs_report.pytorch_files.get(source.path)):
-                        mark_pytorch_packages(source, args.dockerfile, pytorch)
+                        mark_pytorch_packages(
+                            source,
+                            args.dockerfile,
+                            pytorch,
+                            urls=inputs_report.pytorch_urls,
+                            listings=pytorch_listings,
+                            offline=offline,
+                            read_cache=not (args.no_cache or args.online),
+                            write_cache=not args.no_cache,
+                        )
                     if source.path in inputs_report.mirror_files:
                         drop_mirror_index_options(source)
                 for (named_line, named_texts, by_uv), line_files in zip(
@@ -2949,7 +2981,16 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                             named.packages.append(requirement_to_package(text, named.label))
                             named.specs.append(text)
                     if pytorch := inputs_report.pytorch_named.get(named_line):
-                        mark_pytorch_packages(named, args.dockerfile, pytorch)
+                        mark_pytorch_packages(
+                            named,
+                            args.dockerfile,
+                            pytorch,
+                            urls=inputs_report.pytorch_urls,
+                            listings=pytorch_listings,
+                            offline=offline,
+                            read_cache=not (args.no_cache or args.online),
+                            write_cache=not args.no_cache,
+                        )
                     if any(file in inputs_report.mirror_files for file in line_files):
                         drop_mirror_index_options(named)
                     sources.append(named)
@@ -2964,6 +3005,15 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                             f"wheelgap: note: {named.label}: RUN {installer} names {len(loose)} unpinned {noun} "
                             f"({listed}), so the newest matching release was checked; pin them to check what "
                             "you install",
+                            file=sys.stderr,
+                        )
+                if not quiet:
+                    for unread in (index for index, names in pytorch_listings.items() if names is None):
+                        first = min(n for n, index in inputs_report.pytorch_urls.items() if index == unread)
+                        why = "--offline reads no index" if offline else "it couldn't be read"
+                        print(
+                            f"wheelgap: note: {args.dockerfile}:{first}: the list of names PyTorch's index serves "
+                            f"wasn't read ({why}), so every package that line may install is unknown",
                             file=sys.stderr,
                         )
             else:

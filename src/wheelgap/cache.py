@@ -23,6 +23,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
+from packaging.utils import canonicalize_name
+
 MAX_AGE = 24 * 60 * 60  # seconds: new wheels for an existing release show up within a day
 GAP_WHEELS_MAX_AGE = 60 * 60  # seconds: new gap wheels are published often, but an hour avoids CI stampedes
 GAP_WHEELS_RECHECK_AGE = 5 * 60  # seconds: don't re-fetch an empty-fill cached list fetched minutes ago
@@ -253,6 +255,21 @@ def save_gap_wheels(url: str, doc: dict) -> None:
     """Store the gap wheel list read from `url`, once gapwheels.parse has accepted it (a failed fetch saves nothing,
     so it never replaces the last good list)."""
     _save(f"gap-wheels-v1 {url}", "list", "schema-1", "document", doc)
+
+
+def load_pytorch_names(index: str, max_age: float = MAX_AGE) -> frozenset[str] | None:
+    """#958: the canonical names the PyTorch index at `index` serves (see pytorch.py), or None: not cached, older
+    than max_age, unreadable, or not a non-empty list of names (pytorch._parse never accepts an empty listing)."""
+    names = _load(f"pytorch-names-v2 {index}", "list", "names", "names", max_age=max_age)
+    if isinstance(names, list) and names and all(isinstance(name, str) for name in names):
+        return frozenset(canonicalize_name(name) for name in names)
+    return None
+
+
+def save_pytorch_names(index: str, names: list[str]) -> None:
+    """Store the names the PyTorch index serves, once pytorch._parse has accepted the listing (a failed fetch
+    saves nothing, so it never replaces the last good list)."""
+    _save(f"pytorch-names-v2 {index}", "list", "names", "names", names)
 
 
 def load_tracker_packages(url: str) -> list[str] | None:
