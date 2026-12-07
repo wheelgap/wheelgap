@@ -14,7 +14,12 @@ Building an sdist runs the package's own build code on the machine that installs
   covers what pip finds on an index: pip still builds a requirement given by path, URL or `-e`. uv pip refuses to
   build a path or URL requirement under it (not an editable one) unless --no-binary names it.
 
-Checked with pip 26.0.1 and uv 0.13.1 on throwaway packages.
+Checked with pip 26.0.1 and uv 0.13.1 on throwaway packages, and again for --write with pip 26.3 (`pip install
+--dry-run --report` on a file --write wrote: the listed package from its sdist, the rest as wheels; in the other
+order, the listed one as a wheel too).
+
+--write puts pip's lines in the requirements file pip reads, or in the .in source of a generated one, since
+regenerating would drop them (compile_note); a file uv pip compile generates is refused (_requirements_target).
 
 Because the listed packages never get a wheel, a package with a wheel on some targets and a build on others can't be
 allowed exactly: listing it would make it build everywhere (needing a compiler where a wheel works today). Those are
@@ -27,6 +32,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import stat
 import tempfile
 import tomllib
@@ -40,7 +46,18 @@ from packaging.utils import canonicalize_name
 
 from . import fix
 from .check import Row, Status
-from .sources import _UV_BUILD_RESTRICTIONS, Source, SourceError, _find_uv_settings, _input_folder
+from .sources import (
+    _COMMENT_RE,
+    _PIP_FILE_OPTIONS,
+    _UV_BUILD_RESTRICTIONS,
+    _VIA_COMMENT_RE,
+    Source,
+    SourceError,
+    _find_uv_settings,
+    _input_folder,
+    _numbered_lines,
+    parse_requirements,
+)
 from .targets import PLATFORMS, Target
 
 UV, PIP = "uv", "pip"
@@ -49,6 +66,8 @@ _UV_SOURCE_TREES = ("git", "path", "directory", "url", "editable")
 _TOOL_HEADER = rb"""\[\s*(?:tool|"tool"|'tool')\s*"""
 _UV_HEADER = re.compile(_TOOL_HEADER + rb"""\.\s*(?:uv|"uv"|'uv')\s*\][ \t]*(?:\#.*)?$""")
 _TOOL_TABLE = re.compile(_TOOL_HEADER + rb"""\][ \t]*(?:\#.*)?$""")
+# pip's options that choose between a wheel and an sdist: a requirements file with any of them already has settings.
+_PIP_BUILD_OPTIONS = ("--only-binary", "--no-binary", "--prefer-binary")
 
 
 @dataclass
@@ -157,28 +176,221 @@ class WriteTarget:
 
     path: Path
     original: bytes
+    # pip: the generated requirements file whose .in source `path` is, with its contents when planned (a change to
+    # either while planning stops the write), and what to say about regenerating it.
+    compiled: Path | None = None
+    compiled_original: bytes | None = None
+    # The tool that generated it ("" when only its --hash or `# via` lines say so) and the command its header records.
+    tool: str | None = None
+    command: tuple[str, ...] | None = None
 
 
 def write_target(source: Source) -> WriteTarget:
     """Select the settings file without editing it. Never write inherited or linked settings."""
+    if source.kind == "requirements" and source.path is not None:
+        return _requirements_target(source)
     if source.kind != UV or source.path is None:
-        raise SourceError("--write takes a project's uv.lock, not a requirements file")
+        raise SourceError("--write takes a project's uv.lock or a requirements file")
     here = _input_folder(source.path)
     found = uv_settings_file(source)
     if found is not None and found[0].parent != here:
         raise SourceError(f"--write won't change or hide inherited uv settings from {found[0]}")
     path = found[0] if found is not None else here / "pyproject.toml"
+    return WriteTarget(path, _replaceable(path, "settings file"))
+
+
+def _replaceable(path: Path, what: str) -> bytes:
+    """The file's bytes, if --write may replace it."""
     if path.is_symlink() or not path.is_file():
-        raise SourceError(f"--write needs an existing, regular project settings file, not {path}")
+        raise SourceError(f"--write needs an existing, regular project {what}, not {path}")
     # The file is replaced, not edited in place: that would get around a read-only file and split a hard link.
     if not os.access(path, os.W_OK):
-        raise SourceError(f"{path}: --write won't replace a read-only settings file")
+        raise SourceError(f"{path}: --write won't replace a read-only {what}")
     try:
         if path.stat().st_nlink > 1:
-            raise SourceError(f"{path}: --write won't replace a settings file with other hard links to it")
-        return WriteTarget(path, path.read_bytes())
+            raise SourceError(f"{path}: --write won't replace a {what} with other hard links to it")
+        return path.read_bytes()
     except OSError as e:
-        raise SourceError(f"{path}: couldn't read uv settings for --write ({e})") from None
+        raise SourceError(f"{path}: couldn't read the {what} for --write ({e})") from None
+
+
+def _requirements_text(path: Path, data: bytes) -> str:
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise SourceError(f"{path}: --write edits only UTF-8 requirements files") from None
+
+
+def _pip_build_option(text: str) -> str | None:
+    """The first line that sets --only-binary, --no-binary or --prefer-binary, spelled out or as a prefix optparse
+    may expand to one (`--no-b`, `--only-b`; older pips take `--o`), anywhere on the line."""
+    for _, raw in _numbered_lines(text):
+        line = _COMMENT_RE.split(raw, 1)[0].strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            tokens = line.split()
+        for token in tokens:
+            option = token.partition("=")[0]
+            if option in _PIP_BUILD_OPTIONS or (
+                len(option) > 2
+                and option.startswith("--")
+                and option not in _PIP_FILE_OPTIONS
+                and any(name.startswith(option) for name in _PIP_BUILD_OPTIONS)
+            ):
+                return line
+    return None
+
+
+def _compiled_by(text: str, has_hashes: bool) -> tuple[str, list[str] | None] | None:
+    """Whether a requirements file is generated, so regenerating it drops lines added to it: (the tool, the command
+    its header records), or None. The tool is "" when only the file's --hash or `# via` lines say so."""
+    header: list[str] = []
+    for line in text.splitlines():
+        if not line.strip().startswith("#"):
+            break
+        header.append(line.strip().lstrip("#").strip())
+    said = " ".join(header).lower()
+    tool = (
+        "pip-compile"
+        if "autogenerated by pip-compile" in said
+        else "uv pip compile"
+        if "uv pip compile" in said
+        else ""
+    )
+    if tool:
+        for line in header:
+            if line.startswith(tool):
+                try:
+                    return tool, shlex.split(line)[len(tool.split()) :]
+                except ValueError:
+                    return tool, line.split()[len(tool.split()) :]
+        return tool, None
+    if has_hashes or any(_VIA_COMMENT_RE.match(line.lstrip()) for line in text.splitlines()):
+        return "", None
+    return None
+
+
+def _compiled_from(tool: str, command: list[str] | None, compiled: Path, source_in: Path) -> bool:
+    """Whether the header's command compiles `source_in`, as far as it says: it names the file, or it's pip-compile
+    with no input named, which reads requirements.in."""
+    if command is None:
+        return True
+    named = [Path(token.partition("=")[2] or token).name for token in command]
+    if source_in.name in named:
+        return True
+    inputs = [n for n in named if Path(n).suffix in (".in", ".txt", ".toml", ".py", ".cfg") and n != compiled.name]
+    return tool == "pip-compile" and not inputs and source_in.name == "requirements.in"
+
+
+def compile_note(target: WriteTarget, plan: Plan) -> tuple[str, bool] | None:
+    """For lines written to a .in: what regenerating the file pip reads does with them, and whether that's a warning.
+    Only pip-compile's files get here: _requirements_target refuses the others. pip-tools 7.5.0 and later copy the
+    lines `:all:` first (OutputWriter.write_format_controls; checked with 7.5.0 and 7.7.0); 6.14.0 to 7.4.1 put the
+    --no-binary lines first, which pip 26.3 reads as refusing those packages. The header doesn't record the version.
+    pip-compile resolves under the lines too, so it needs the wheels on the machine it runs on."""
+    if target.compiled is None:
+        return None
+    regenerate = f"regenerate {target.compiled.name} to apply them"
+    if target.command is not None and "--no-emit-options" in target.command:
+        return f"{regenerate}: pip-compile leaves them out while its command has --no-emit-options", True
+    resolves = (
+        "pip-compile resolves under these lines too, so regenerate on one of the checked targets (or in CI on one): "
+        "elsewhere it can fail, or pick other pins where a pin has no wheel"
+    )
+    if plan._allowed_names():
+        return (
+            f"{regenerate} with pip-tools 7.5.0 or later (check `pip-compile --version`): older versions write the "
+            f"--no-binary lines before --only-binary :all:, which pip reads as refusing those packages. {resolves}",
+            True,
+        )
+    return f"{regenerate}: pip-compile copies them into it. {resolves}", False
+
+
+def _requirements_target(source: Source) -> WriteTarget:
+    """The requirements file pip reads, or the .in source of a generated one, which a regenerate copies the lines
+    from: a line added to the generated file itself would be dropped the next time."""
+    assert source.path is not None
+    path = source.path
+    fc = source.format_control
+    if fc is not None and fc.prefer_binary:
+        raise SourceError(f"{path}: --write won't add build settings beside --prefer-binary ({fc.prefer_binary})")
+    # Read only for now: a generated file isn't replaced (its .in is), so it may be read-only or linked.
+    try:
+        original = path.read_bytes()
+    except OSError as e:
+        raise SourceError(f"{path}: couldn't read the requirements file for --write ({e})") from None
+    text = _requirements_text(path, original)
+    if line := _pip_build_option(text):
+        raise SourceError(f"{path}: --write won't add build settings beside existing ones ({line})")
+    compiled = _compiled_by(text, source.compiled)
+    if compiled is None:
+        if _replaceable(path, "requirements file") != original:
+            raise SourceError(f"{path}: the requirements file changed while reading it; run --write again")
+        return WriteTarget(path, original)
+    tool, command = compiled
+    how = f"by {tool}"
+    source_in = path.with_suffix(".in")
+    # Checked with uv 0.13.1: uv pip compile copies the lines only with --emit-build-options, and then writes the
+    # --no-binary lines before --only-binary :all:, which pip reads as refusing to build the listed packages. A file
+    # with no header may be uv's (--no-header), so it's refused too.
+    instead = (
+        "add the lines lockdown prints without --write to its source yourself and install with uv pip install, which "
+        "reads them in either order, or move to a uv.lock and run wheelgap lockdown on that"
+    )
+    if tool == "uv pip compile":
+        raise SourceError(
+            f"{path} is generated by uv pip compile, which on a regenerate drops these lines (without "
+            "--emit-build-options) or writes --no-binary before --only-binary :all: (with it), so pip would refuse "
+            f"the packages that have to build: {instead.replace('its source', source_in.name)}"
+        )
+    if not tool:
+        raise SourceError(
+            f"{path} looks generated (it pins every requirement with --hash or has `# via` lines) but doesn't say by "
+            "what, and a uv pip compile regenerate would drop these lines or write --no-binary before --only-binary "
+            ":all:, so pip would refuse the packages that have to build: if pip-compile makes it, add the lines "
+            "lockdown prints without --write to its .in and regenerate with pip-tools 7.5.0 or later (older ones "
+            f"write them in that wrong order too); otherwise {instead}"
+        )
+    if source_in == path or not (source_in.exists() or source_in.is_symlink()):
+        raise SourceError(
+            f"{path} is generated {how}, so regenerating it would drop lines added to it: add the lines lockdown "
+            "prints without --write to whatever generates it"
+        )
+    if not _compiled_from(tool, command, path, source_in):
+        raise SourceError(
+            f"{path} is generated {how} from something other than {source_in.name} ({' '.join(command or [])}): add "
+            "the lines lockdown prints without --write to its input"
+        )
+    in_original = _replaceable(source_in, "requirements file")
+    in_text = _requirements_text(source_in, in_original)
+    if line := _pip_build_option(in_text):
+        raise SourceError(f"{source_in}: --write won't add build settings beside existing ones ({line})")
+    # Its own -r and -c files too, which the compiler reads with it.
+    in_source = parse_requirements(source_in)
+    in_fc = in_source.format_control
+    if in_fc is not None and (in_fc.no_binary or in_fc.only_binary or in_fc.prefer_binary):
+        raise SourceError(
+            f"{source_in}: --write won't add build settings beside existing ones in the files it includes"
+        )
+    # The plan read the generated file, so it covers what the .in and its includes require only if every one is in
+    # it. A requirement with a marker may be left out for the compiler's own platform.
+    checked = {p.key for p in source.packages}
+    if stale := sorted({p.name for p in in_source.packages if not p.skip and not p.markers and p.key not in checked}):
+        raise SourceError(
+            f"{path} doesn't have {', '.join(stale[:3])}{', …' * (len(stale) > 3)} from {source_in.name}: regenerate "
+            "it, then run --write again"
+        )
+    return WriteTarget(
+        source_in,
+        in_original,
+        compiled=path,
+        compiled_original=original,
+        tool=tool,
+        command=tuple(command) if command is not None else None,
+    )
 
 
 def _edited_settings(target: WriteTarget, settings: list[str]) -> bytes:
@@ -227,8 +439,50 @@ def _edited_settings(target: WriteTarget, settings: list[str]) -> bytes:
     raise SourceError(f"{target.path}: --write can't safely edit this TOML layout; add the printed settings by hand")
 
 
+def _edited_requirements(target: WriteTarget, settings: list[str]) -> bytes:
+    """The option lines inserted at the top, after any leading comment block (a compiler's header), keeping the
+    file's bytes otherwise: its BOM, line endings, comments and a missing final newline."""
+    original = target.original
+    start = len(BOM_UTF8) if original.startswith(BOM_UTF8) else 0
+    newline = b"\r\n" if b"\r\n" in original else b"\n"
+    at = start
+    for line in original[start:].splitlines(keepends=True):
+        # A comment line never continues onto the next one in pip (join_lines), so the block ends cleanly.
+        if not line.lstrip().startswith(b"#"):
+            break
+        at += len(line)
+    sep = newline if at > start and original[at - 1 : at] not in (b"\n", b"\r") else b""
+    added = newline.join(setting.encode("utf-8") for setting in settings) + newline
+    return original[:at] + sep + added + original[at:]
+
+
+def _check_requirements(written: Path, out: Plan, source: Source, target: WriteTarget) -> None:
+    """Read the written file (beside the original, so its -r and -c lines resolve the same) as pip would, and keep it
+    only if pip gets exactly the plan from it: the same requirements as before, every package wheel-only except the
+    listed ones, and (for the file pip reads) no package the plan didn't check, from any file it includes."""
+    before, after = parse_requirements(target.path), parse_requirements(written)
+
+    def shape(read: Source) -> list[tuple[object, ...]]:
+        return [(p.key, p.version, p.spec, p.skip, p.markers) for p in read.packages]
+
+    fc = after.format_control
+    listed = {canonicalize_name(n) for n in out._allowed_names()}
+    if fc is None or fc.only_binary != {":all:"} or fc.no_binary != listed or shape(after) != shape(before):
+        raise SourceError(
+            f"{target.path}: --write can't safely edit this requirements file; add the lines lockdown prints "
+            "without --write by hand"
+        )
+    if target.compiled is None:
+        checked = {p.key for p in source.packages}
+        if unchecked := sorted({p.name for p in after.packages if not p.skip and p.key not in checked}):
+            raise SourceError(
+                f"{target.path}: the plan didn't check {', '.join(unchecked)}, which pip installs from it"
+            )
+
+
 def write_settings(out: Plan, source: Source, target: WriteTarget) -> None:
     """Apply a complete plan to the checked file with a same-directory atomic replacement."""
+    what = "uv settings" if out.installer == UV else "the requirements file"
     if not out.complete or out.narrowed or out.missing:
         reason = (
             "packages are missing on a checked target"
@@ -237,28 +491,34 @@ def write_settings(out: Plan, source: Source, target: WriteTarget) -> None:
             if out.narrowed
             else "the lockdown plan is incomplete"
         )
-        raise SourceError(f"--write won't change uv settings: {reason}; run without --write to see the plan")
+        raise SourceError(f"--write won't change {what}: {reason}; run without --write to see the plan")
 
     def unchanged() -> None:
         if write_target(source) != target:
-            raise SourceError(f"{target.path}: uv settings changed while planning; run --write again")
+            changed = "uv settings" if out.installer == UV else "requirements"
+            raise SourceError(f"{target.path}: {changed} changed while planning; run --write again")
 
     path = target.path
     temp: Path | None = None
     try:
         unchanged()
-        proposed = _edited_settings(target, out.settings())
+        if out.installer == UV:
+            proposed = _edited_settings(target, out.settings())
+        else:
+            proposed = _edited_requirements(target, out.settings())
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as handle:
             temp = Path(handle.name)
             handle.write(proposed)
             handle.flush()
             os.fsync(handle.fileno())
+        if out.installer == PIP:
+            _check_requirements(temp, out, source, target)
         # Don't change the original's read/write permissions when replacing it with the temp file.
         temp.chmod(stat.S_IMODE(path.stat().st_mode))
         unchanged()
         os.replace(temp, path)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
-        raise SourceError(f"{path}: couldn't write uv settings ({e})") from None
+        raise SourceError(f"{path}: couldn't write {what} ({e})") from None
     finally:
         if temp is not None:
             with suppress(OSError):
@@ -427,7 +687,7 @@ def text_lines(
     warn: Callable[[str], str] = str,
     dim: Callable[[str], str] = str,
     settings_format: str | None = None,
-    written_to: Path | None = None,
+    written: WriteTarget | None = None,
 ) -> list[str]:
     out: list[str] = []
     builds = plan.allowed + plan.split
@@ -456,9 +716,13 @@ def text_lines(
     else:
         out.append(f"No package builds from source on the {_count(plan.targets)} checked.")
     out.append("")
-    if written_to is not None:
+    if written is not None and plan.installer == UV:
         table = f" ({plan.table})" if plan.table else ""
-        out.append(f"Wrote these uv settings to {written_to}{table}:")
+        out.append(f"Wrote these uv settings to {written.path}{table}:")
+        settings = plan.settings()
+    elif written is not None:
+        source = f", the source {written.compiled.name} is compiled from" if written.compiled is not None else ""
+        out.append(f"Wrote these lines to {written.path}{source}, in this order:")
         settings = plan.settings()
     elif settings_format is not None:
         where = "in a Dockerfile" if settings_format == "dockerfile" else "in a CI job's environment"
@@ -479,6 +743,9 @@ def text_lines(
     out.append("")
     out.extend(f"  {code(line)}" for line in settings)
     out.append("")
+    if written is not None and (note := compile_note(written, plan)):
+        text = note[0][0].upper() + note[0][1:] + "."
+        out.append(warn(f"! {text}") if note[1] else text)
     if plan.shared and settings_format is None:
         out.append(
             warn(
