@@ -18,6 +18,7 @@ AGENT_DOCS = [
     ROOT / "integrations" / "claude-code" / "skills" / "check-wheels" / "SKILL.md",
     ROOT / "integrations" / "cursor" / "wheelgap.mdc",
     ROOT / "llms.txt",
+    ROOT / "GEMINI.md",
     ROOT / "docs" / "recipes.md",
 ]
 

@@ -287,7 +287,7 @@ wheelgap ships a **`check-wheels` skill** that teaches coding agents to run it, 
 claude mcp add wheelgap -- uvx --from wheelgap wheelgap-mcp
 ```
 
-The [MCP setup guide](https://github.com/wheelgap/wheelgap/blob/main/docs/mcp.md) has the tools and a copy-paste snippet for Claude Code, Cursor, VS Code, Codex and Claude Desktop.
+The [MCP setup guide](https://github.com/wheelgap/wheelgap/blob/main/docs/mcp.md) has the tools and a copy-paste snippet for Claude Code, Cursor, VS Code, Codex, Claude Desktop, Goose and Gemini CLI.
 
 <!-- mcp-name: io.github.wheelgap/wheelgap -->
 

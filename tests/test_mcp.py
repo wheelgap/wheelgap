@@ -2418,6 +2418,16 @@ def test_server_json_matches_the_package_version():
     assert [p["version"] for p in server["packages"]] == [__version__]
     plugin = Path(__file__).parent.parent / "integrations" / "claude-code" / ".claude-plugin" / "plugin.json"
     assert json.loads(plugin.read_text(encoding="utf-8"))["version"] == __version__  # read by the plugin directory
+    gemini = json.loads((Path(__file__).parent.parent / "gemini-extension.json").read_text(encoding="utf-8"))
+    assert gemini["version"] == __version__
+
+
+def test_gemini_extension_starts_the_server_with_uvx():
+    root = Path(__file__).parent.parent
+    gemini = json.loads((root / "gemini-extension.json").read_text(encoding="utf-8"))
+    assert gemini["name"] == "wheelgap"
+    assert gemini["mcpServers"]["wheelgap"] == {"command": "uvx", "args": ["--from", "wheelgap", "wheelgap-mcp"]}
+    assert (root / gemini["contextFileName"]).is_file()
 
 
 def with_token(message: dict, token: object) -> dict:
