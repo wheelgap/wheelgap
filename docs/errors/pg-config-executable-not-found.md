@@ -12,7 +12,7 @@ building `psycopg2` instead of installing a wheel, and the build cannot find
 those files. On Linux and macOS that is the normal case: the 2.8 and 2.9
 releases of `psycopg2` on PyPI have Windows wheels and an sdist, nothing else.
 On Windows it happens when the pinned release has no wheel for your Python
-version.
+version, or when Python is the ARM64 or 32-bit build.
 
 ## Check the failed install
 
@@ -62,7 +62,9 @@ $ uvx wheelgap "psycopg2-binary==2.9.13" -p 3.15 -t linux-x86_64,musl-aarch64,ma
 ```
 
 New code can also move to psycopg 3 (`psycopg[binary]`), which has wheels for
-the same platforms.
+the same platforms. Both binary packages bundle their own libpq and OpenSSL,
+and psycopg's docs suggest building from source for production; if that matters
+to you, see the last paragraph on this page.
 
 **On Windows**, try a release with a compatible wheel first. For this example,
 `psycopg2==2.9.13` has a `cp315-win_amd64` wheel. Update your project's
@@ -75,6 +77,12 @@ build, require wheels explicitly:
 ```console
 $ python -m pip install --only-binary=:all: "psycopg2==2.9.9"
 ```
+
+**On Windows ARM64, or with 32-bit Python**, neither helps: every Windows
+wheel of `psycopg2` 2.9.13, `psycopg2-binary` and psycopg 3's binary package is
+`win_amd64`. Use 64-bit x64 Python (it runs emulated on ARM, see
+[Windows on ARM](../windows-arm.md)) or build from source. `-t win-arm64` or
+`-t win32` in the commands above shows it.
 
 If you need to build from source, install PostgreSQL's development files and
 make sure `pg_config` is on `PATH`. On Windows, the build also needs a working
