@@ -156,7 +156,7 @@ claude mcp add wheelgap -- uvx --from wheelgap wheelgap-mcp
 ```
 
 [MCP server](mcp.md) has its tools and the setup for Claude Code, Cursor, VS Code, Codex, Claude Desktop, Goose and Gemini CLI.
-For Gemini CLI, `gemini extensions install https://github.com/wheelgap/wheelgap` adds the server and when-to-use guidance in one step.
+For Gemini CLI, from wheelgap 0.20.0, `gemini extensions install https://github.com/wheelgap/wheelgap` adds the server and when-to-use guidance in one step (until then, the [MCP guide](mcp.md#gemini-cli) has the `settings.json` snippet).
 
 ## Prevent source builds
 

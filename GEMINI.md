@@ -28,7 +28,7 @@ finds nothing (**missing**). The extension starts its MCP server with
 - With gaps, read each gap's `fix`: `check_project` returns it already, and `check_lockfile` and
   `check_dockerfile` return it when called again with `fix: true` (the other tools don't take `fix`).
   Lead with the official upgrade it names. Entries in `gap_wheels` are
-  unofficial builds from PyPI sdists: say so and ask before adding that index to project files.
+  unofficial builds from PyPI sdists: say so and ask before installing from that index or adding it to project files.
 - `unknown` means a lookup failed, never that the package is fine, and `skipped` packages weren't checked.
 
 Without the MCP tools, run the command line: `uvx wheelgap@latest -p 3.13 -t linux-aarch64 --json`
