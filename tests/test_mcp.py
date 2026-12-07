@@ -3289,6 +3289,52 @@ def test_explain_install_failure_build_packages(fake_pypi, fake_files, tmp_path)
     assert bad["isError"] is True
 
 
+def _sdist_bytes(tmp_path, *members: tuple[str, bytes]) -> bytes:
+    path = tmp_path / "sdist.tar.gz"
+    with tarfile.open(path, "w:gz") as tar:
+        for name, data in members:
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            tar.addfile(entry, io.BytesIO(data))
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("members", "expected"),
+    [
+        ((("nowheels-0.9/pkg/__init__.py", b""), ("nowheels-0.9/setup.py", b"setup(name='x')\n")), True),
+        ((("nowheels-0.9/pkg/__init__.py", b""), ("nowheels-0.9/pkg/_speedups.c", b"")), None),  # no build-system
+        (
+            (
+                ("nowheels-0.9/pyproject.toml", b'[build-system]\nrequires = ["setuptools"]\n'),
+                ("nowheels-0.9/pkg/_speedups.c", b""),
+            ),
+            False,
+        ),
+        (None, None),  # the download fails: not read, so null, never false
+    ],
+)
+def test_check_package_build_info_pure_python_sdist(fake_pypi, fake_files, tmp_path, members, expected):
+    if members is not None:
+        fake_files.files["nowheels-0.9.tar.gz"] = _sdist_bytes(tmp_path, *members)
+    asked = {"name": "nowheels", "python": "3.13", "targets": ["linux-x86_64"]}
+    (_, reply) = run(init(), call("check_package", **asked))
+    assert "pure_python_sdist" not in reply["result"]["structuredContent"] and fake_files.calls == []  # opt-in
+    (_, reply) = run(init(), call("check_package", **asked, build_info=True))
+    assert reply["result"]["structuredContent"]["pure_python_sdist"] is expected
+    assert fake_files.calls == ["https://files.example/nowheels-0.9.tar.gz"]
+
+
+def test_check_package_build_info_without_a_source_target(fake_pypi, fake_files):
+    (_, reply) = run(
+        init(), call("check_package", name="purewheel", python="3.13", targets=["linux-x86_64"], build_info=True)
+    )
+    assert reply["result"]["structuredContent"]["pure_python_sdist"] is None
+    assert fake_files.calls == []
+    (_, reply) = run(init(), call("check_package", name="nowheels", build_info="yes"))
+    assert reply["result"]["isError"] is True
+
+
 def test_explain_install_failure_build_packages_rhel_dnf(fake_pypi, fake_files, tmp_path):
     pyproject = b'[build-system]\nrequires = ["meson-python", "cython"]\nbuild-backend = "mesonpy"\n'
     path = tmp_path / "nowheels-0.9.tar.gz"

@@ -26,7 +26,7 @@ from . import notes as tracker
 from . import suggest as release_suggest
 from .api import explain_issues_urls, running_python
 from .badge import write_badge
-from .build import BuildInfo, describe, lookup_all, needs_for, no_compiled_files, requires_for, shown
+from .build import BuildInfo, describe, lookup_all, needs_for, pure_python_sdist, requires_for, shown
 from .check import (
     CELL,
     EXPLAIN_LIMIT,
@@ -846,14 +846,19 @@ def gap_name(row: Row) -> str:
 
 
 def render_table(
-    rows: list[Row], targets: list[Target], style: Style, advisory: frozenset[Target] = frozenset()
+    rows: list[Row],
+    targets: list[Target],
+    style: Style,
+    advisory: frozenset[Target] = frozenset(),
+    pure: frozenset[int] = frozenset(),
 ) -> list[str]:
+    """`pure`: id() of the rows whose `source` cells get PURE_MARK (pure_rows), with PURE_FOOTNOTE under the table."""
     multi_py = len({t.python for t in targets}) > 1
     headers = ["package", "version"] + [heading(t, multi_py, advisory) for t in targets]
     body = []
     for r in rows:
         cells = [gap_name(r), r.package.version or "?"]
-        cells += [cell(r, t)[0] for t in targets]
+        cells += [marked_cell(r, t, pure) for t in targets]
         body.append(cells)
     widths = [max(len(h), *(len(c[i]) for c in body)) for i, h in enumerate(headers)]
 
@@ -870,7 +875,21 @@ def render_table(
     for r, cells in zip(rows, body, strict=True):
         colors = ["", "dim"] + [cell(r, t)[1] for t in targets]
         out.append(line(cells, colors))
+    if any(id(r) in pure for r in rows):
+        out.append(style.dim(PURE_FOOTNOTE))
     return out
+
+
+PURE_MARK = "*"
+PURE_FOOTNOTE = f"{PURE_MARK} pure Python sdist: no compiled-language files, so it builds without a compiler"
+
+
+def marked_cell(row: Row, target: Target, pure: frozenset[int]) -> str:
+    """A table cell's text, with PURE_MARK on a `source` cell (one --explain explains) of a row in `pure`."""
+    text = cell(row, target)[0]
+    if id(row) in pure and target in source_targets(row, [target]):
+        return text + PURE_MARK
+    return text
 
 
 def gap_targets(row: Row, targets: list[Target]) -> list[Target]:
@@ -944,6 +963,28 @@ def source_targets(row: Row, targets: list[Target]) -> list[Target]:
     return [t for t in gap_targets(row, targets) if row.results[t] == Status.SOURCE]
 
 
+def pure_sdist(
+    row: Row, targets: list[Target], build_info: dict[int, BuildInfo] | None, builds: RowBuilds | None = None
+) -> bool | None:
+    """--build-info: whether this row's `source` builds are of a pure Python sdist (build.pure_python_sdist: True
+    only when the sdist was read and has no compiled-language files), False as well when the tracker's build lab
+    (--notes) failed to build it or built an extension on one of them. None when not checked: no --build-info, no
+    `source` cell, or no answer from the sdist."""
+    if build_info is None:
+        return None
+    pure = pure_python_sdist(build_info.get(id(row.package)), source_targets(row, targets))
+    if pure and any(b.outcome != "built" or (b.extensions or 0) > 0 for _, b in (builds or {}).get(id(row), [])):
+        return False
+    return pure
+
+
+def pure_rows(
+    rows: list[Row], targets: list[Target], build_info: dict[int, BuildInfo] | None, builds: RowBuilds | None = None
+) -> frozenset[int]:
+    """id() of the rows pure_sdist says True for: the table's and Markdown's `source*` cells."""
+    return frozenset(id(r) for r in rows if pure_sdist(r, targets, build_info, builds) is True)
+
+
 def render_explain(
     rows: list[Row],
     targets: list[Target],
@@ -974,15 +1015,9 @@ def render_explain(
         info = (build_info or {}).get(id(r.package))
         sources = source_targets(r, targets)
         needs = describe(info, sources) if info and sources else None
-        lab = (builds or {}).get(id(r), [])
-        lab_targets = {t for t, _ in lab}
-        pure = bool(
-            info
-            and sources
-            and no_compiled_files(info, sources)
-            and not (needs and needs.startswith("no compiler"))
-            and not any(b.outcome != "built" or (b.extensions or 0) > 0 for _, b in lab)
-        )
+        lab_targets = {t for t, _ in (builds or {}).get(id(r), [])}
+        # "no compiler (...)" already says it for a backend that can't compile.
+        pure = pure_sdist(r, targets, build_info, builds) is True and not (needs and needs.startswith("no compiler"))
         ask = (issues_urls or {}).get(id(r.package))  # once per release, under its first gap
         trk = (tracker_urls or {}).get(id(r.package))  # once per package, under its first gap
         gap_wheel = filled.get(id(r))  # once per release, under its first filled target
@@ -1248,6 +1283,8 @@ def report_json(
                 out["build_needs"] = (
                     {t.label(multi_py): needs_for(info, [t]) for t in sources} if info and sources else None
                 )
+                # Whether the sdist has no compiled-language files (the table's `source*`); null when not checked.
+                out["pure_python_sdist"] = pure_sdist(r, targets, build_info, builds)
             if suggestions is not None and (found := suggestions.get(id(r.package))) is not None:
                 # --suggest: by gap target, the release it names; a target with no newer wheel is left out.
                 out["suggest"] = {
@@ -1555,15 +1592,24 @@ def worst_status(row: Row) -> Status:
     return _worst_in(row.counted)
 
 
-def gap_summary(gaps: list[Row], total: int, style: Style) -> str:
+def gap_summary(gaps: list[Row], total: int, style: Style, pure: frozenset[int] = frozenset()) -> str:
+    """`pure`: id() of the rows with a pure Python sdist (pure_rows); a package that builds from source counts as one
+    when every row of it that builds from source does."""
     # Each package is counted once, under its worst status across its rows, so the parts always add up to n_gaps.
     groups = _group_rows(gaps)
     worst = [_worst_in(s for r in group for s in r.counted) for group in groups]
     n_gaps = len(groups)
     source, missing, unknown = (worst.count(s) for s in (Status.SOURCE, Status.MISSING, Status.UNKNOWN))
+    n_pure = sum(
+        w == Status.SOURCE and all(id(r) in pure for r in group if Status.SOURCE in r.counted)
+        for group, w in zip(groups, worst, strict=True)
+    )
     parts = []
     if source:
-        parts.append(style.yellow(f"{source} will build from source"))
+        pure_part = ""
+        if n_pure:  # --build-info read the sdist: say how many of them need no compiler
+            pure_part = f" ({'' if source == 1 else f'{n_pure} of them '}pure Python: no compiler needed)"
+        parts.append(style.yellow(f"{source} will build from source{pure_part}"))
     if missing:
         parts.append(style.red(f"{missing} can't install at all"))
     if unknown:
@@ -1671,6 +1717,7 @@ def render_markdown(
     gaps = [r for r in rows if not r.ok]
     total_pkgs = len(_group_rows(rows))
     gap_pkgs = len(_group_rows(gaps))
+    pure = pure_rows(gaps, targets, build_info, builds)  # --build-info: the `source*` rows
     n_t = len(targets)
     not_seen = "".join(f"; {qualifier}" for qualifier in not_covered or ())
     if gaps:
@@ -1707,9 +1754,11 @@ def render_markdown(
             pkg_cell = _md(gap_name(r))
             if (trk := (tracker_urls or {}).get(id(r.package))) is not None:
                 pkg_cell = f"[{pkg_cell}]({trk})"
-            cells = [pkg_cell, _md(r.package.version or "?")] + [_md(cell(r, t)[0]) for t in targets]
+            cells = [pkg_cell, _md(r.package.version or "?")] + [_md(marked_cell(r, t, pure)) for t in targets]
             out.append("| " + " | ".join(cells) + " |")
         out.append("")
+        if any(id(r) in pure for r in shown):
+            out += [_md(PURE_FOOTNOTE), ""]
         hidden = [] if args.all else [r for r in rows if r.ok]
         if hidden:
             out += [f"{hidden_line(hidden, shown)} (`--all` to show).", ""]
@@ -1719,7 +1768,7 @@ def render_markdown(
         if per_target:
             out += [f"- {_md(head)}: {text}" for head, text in per_target]
             out.append("")
-        out += [gap_summary(gaps, total_pkgs, plain), ""]
+        out += [gap_summary(gaps, total_pkgs, plain, pure), ""]
         if blocking := blocking_newer_python(rows, targets):
             out += [_md(blocking_line(blocking)), ""]
         if line := advisory_line(rows, targets, advisory):
@@ -3951,9 +4000,10 @@ def _main(argv: list[str], project: Path | None = None) -> int:
         ),
     ]
     total_pkgs = len(_group_rows(rows))
+    pure = pure_rows(gaps, targets, build_info, row_builds)  # --build-info: the `source*` rows
     if quiet:
         if gaps:
-            print(gap_summary(gaps, total_pkgs, style))
+            print(gap_summary(gaps, total_pkgs, style, pure))
             print("gaps: " + ", ".join(group[0].package.name for group in _group_rows(gaps)))
             if blocking := blocking_newer_python(rows, targets):
                 print(blocking_line(blocking))
@@ -3988,7 +4038,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
 
     shown = rows if args.all else gaps
     if shown:
-        for ln in render_table(shown, targets, style, advisory):
+        for ln in render_table(shown, targets, style, advisory, pure):
             print(ln)
         print()
         hidden = [] if args.all else [r for r in rows if r.ok]
@@ -4063,7 +4113,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
 
     for line in target_lines(gaps, targets, style, advisory):
         print(line)
-    print(gap_summary(gaps, total_pkgs, style))
+    print(gap_summary(gaps, total_pkgs, style, pure))
     if dropped:
         for label, version in dropped.items():
             print(f"{label}: {version} had a wheel, this release has none")

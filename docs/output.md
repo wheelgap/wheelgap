@@ -246,6 +246,25 @@ rpds-py 0.27.0 on musl-armv7l: ● source
   --build-info` also notes `no compiled-language files in the sdist`
   unless `--notes` already has a build lab verdict or `no compiler` already applies. A `.zip` or refused sdist says
   nothing, and `source` stays `source`.
+- Such a package's `source` cells are marked `source*` in the table, with one footnote under it, and the summary
+  counts them among the packages that build from source (a package counts when every release of it that builds
+  from source is marked):
+
+  ```text
+  package    version  linux-x86_64  win-amd64
+  docopt     0.6.2    ● source      ● source
+  jieba      0.42.1   ● source*     ● source*
+  webrtcvad  2.0.10   ● source      ● source
+  * pure Python sdist: no compiled-language files, so it builds without a compiler
+
+  3 of 3 packages have gaps: 3 will build from source (1 of them pure Python: no compiler needed).
+  ```
+
+  `--markdown` shows the same mark and footnote. A package is marked only when `--build-info` read its sdist: not
+  without `--build-info`, nor when the download failed, the sdist was refused, too big or a `.zip`, nor on an ignored
+  target or an `unknown` cell, nor when `--notes` has a build lab result for it that failed or built an extension
+  module. The mark changes no status, `--fail-on`, exit code or annotation. (`docopt` isn't marked: its `setup.py`
+  does more than wheelgap reads as plain.)
 - With `--fix`, a gap with no fix on a Linux target that builds from source also says which distro packages provide
   those needs (only a Rust toolchain, CMake, a C/C++ compiler and a Fortran compiler are mapped, and a Fortran
   compiler comes with a C/C++ compiler, since f2py's wrappers are C; `--explain` isn't needed for this):
@@ -280,7 +299,12 @@ rpds-py 0.27.0 on musl-armv7l: ● source
   rather than only the first 50 the text line shows. An empty list means the sdist proves none of them, not that
   the build needs nothing; `build_needs` is `null` when there's no source build or no answer. An sdist with no
   `[build-system]` table can still have it (a Fortran compiler its `meson.build` proves) while `build_requires` is
-  `null`. When build info is off for the whole run (see below), both keys are left out.
+  `null`. It also gets `pure_python_sdist`: `true` for a package the table marks `source*`, `false` when its sdist
+  was read and isn't plainly pure Python (compiled-language files, an extension, a backend or build requirement that
+  may compile, or a build lab result against it), and `null` when there's no source build or no answer (the sdist
+  wasn't read, or was refused, or the pass was unsure). An sdist with no `[build-system]` table gives an answer only
+  when it's plainly pure Python, so such an sdist with compiled files is `null`, not `false`. When build info is off
+  for the whole run (see below), all three keys are left out.
 - **It's off by default because it downloads:** lockfiles are otherwise read without contacting the network. Only
   packages that pass [the PyPI-origin rule](how-it-works.md#pypi-origin) are read, `--online` included, so other names
   don't reach pypi.org. Nothing is read in a run with `--index-url`, `WHEELGAP_INDEX_URL` or a `PIP_*`/`UV_*` index

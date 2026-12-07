@@ -49,7 +49,8 @@ the command line. `list_targets` and `suggest_targets` contact nothing. Like whe
   This checks the selected project input, not every Dockerfile install.
 - `check_package`: one package, the latest release or a given version, on each
   target. `explain: true` adds why each target with a gap can't use its
-  wheels, and `dependencies: true` checks what it installs too. The response's
+  wheels, `dependencies: true` checks what it installs too, and `build_info: true`
+  adds `pure_python_sdist`, as `--json --explain --build-info` does. The response's
   `assumes` includes the platform version floors used for the check.
 - `check_lockfile`: the same answer as `wheelgap PATH --json`, `[tool.wheelgap]`
   settings included: the packages with gaps, the ones it skipped (git, path and
@@ -206,6 +207,7 @@ for `check_dist` the nearest folder above the dist folder with a
 | `pyodide_lock` | string | none | Absolute path or https URL of a Pyodide release's `pyodide-lock.json`, so packages that release ships itself count as 'bundled' on pyodide targets for its Python. |
 | `explain` | boolean | `false` | Also return `rejected` (and `via`, always empty for one package) and `issues_url` (the package's issue tracker from PyPI metadata): why each source or missing target can't use the published wheels. |
 | `dependencies` | boolean | `false` | Also check everything the package installs (its dependency tree, resolved from PyPI for each target, as `--deps` does) and return `dependency_gaps`. |
+| `build_info` | boolean | `false` | Also return `pure_python_sdist`: download the package's sdist from PyPI (as `--build-info` does) when some target builds from source, and say whether it has no compiled-language files (`true`), has some or may compile (`false`), or wasn't read (`null`: no source target, another index, or an sdist that couldn't be downloaded or read, or was refused). |
 
 #### `check_lockfile`
 

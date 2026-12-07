@@ -3166,6 +3166,7 @@ def _assert_matches_output_schema(data):
             "tracker_url",
             "build_requires",
             "build_needs",
+            "pure_python_sdist",
             "notes",
             "build_lab",
             "bundled",
@@ -3212,6 +3213,9 @@ def _assert_matches_output_schema(data):
             needs = pkg["build_needs"]
             assert needs is None or (isinstance(needs, dict) and set(needs) <= set(pkg["rejected"]))
             assert all(isinstance(n, str) for ns in (needs or {}).values() for n in ns)
+        if "pure_python_sdist" in pkg:  # only next to build_needs, and only for a source build
+            assert "build_needs" in pkg and pkg["pure_python_sdist"] in (True, False, None)
+            assert pkg["pure_python_sdist"] is None or "source" in pkg["results"].values()
         if "conda_forge" in pkg:  # a hint for some of the targets in rejected, never an empty one
             assert pkg["conda_forge"]["builds"] and set(pkg["conda_forge"]["builds"]) <= set(pkg["rejected"])
             assert all(pkg["conda_forge"]["builds"].values())

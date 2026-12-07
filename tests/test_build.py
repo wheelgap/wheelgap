@@ -1845,6 +1845,152 @@ def test_explain_build_lab_wins_over_static_pure_note(capsys, tmp_path, fake_fil
     assert "no compiled-language files in the sdist" not in out
 
 
+# The `source*` mark, the summary's count and pure_python_sdist (#686 step 2)
+
+PURE_MEMBERS = (member("nowheels-0.9/pkg/__init__.py", b""), member("nowheels-0.9/setup.py", b"setup(name='x')\n"))
+FOOTNOTE = "* pure Python sdist: no compiled-language files, so it builds without a compiler"
+
+
+def lab_build(outcome="built", extensions=0):
+    return {
+        "target": "3.13 linux-x86_64",
+        "version": "0.9",
+        "outcome": outcome,
+        "seconds": 12,
+        "wheel": None if outcome != "built" else "cp313-cp313-manylinux_2_17_x86_64" if extensions else "py3-none-any",
+        "extensions": extensions if outcome == "built" else None,
+        "import": "ok" if outcome == "built" else None,
+        "gil": None,
+        "reason": None if outcome == "built" else "compile error",
+        "excerpt": "",
+        "toolchains": [],
+        "runner": "ubuntu-24.04",
+        "python": "3.13.1",
+        "date": "2026-11-20",
+    }
+
+
+def test_pure_sdist_is_marked_in_the_table_summary_json_and_markdown(capsys, tmp_path, fake_files):
+    fake_files.files["nowheels-0.9.tar.gz"] = sdist(tmp_path, *PURE_MEMBERS, name="nowheels-0.9.tar.gz")
+    lock = uv_lock(tmp_path)
+
+    # Without --build-info nothing changes: the flag needs the sdist.
+    for args in ((), ("--explain",)):
+        _, out, _ = run(capsys, lock, *TARGETS, *args)
+        assert "nowheels  0.9      ● source      ● source" in out
+        assert "*" not in out
+        assert "1 of 1 package has gaps: 1 will build from source." in out
+    _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--json")
+    assert "pure_python_sdist" not in json.loads(out)["packages"][0]
+    _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--markdown")
+    assert "source\\*" not in out and "pure Python" not in out
+
+    code, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info")
+    assert code == 1  # `source` stays `source`
+    lines = out.splitlines()
+    head = lines.index("package   version  linux-x86_64  win-amd64")  # the mark widens the columns, as any cell would
+    assert lines[head + 1 : head + 3] == ["nowheels  0.9      ● source*     ● source*", FOOTNOTE]
+    assert out.count(FOOTNOTE) == 1
+    assert "1 of 1 package has gaps: 1 will build from source (pure Python: no compiler needed)." in out
+    assert out.count("  no compiled-language files in the sdist") == 1
+
+    _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--json")
+    assert json.loads(out)["packages"][0]["pure_python_sdist"] is True
+
+    _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--markdown")
+    assert "| nowheels | 0.9 | ● source\\* | ● source\\* |" in out
+    assert out.count("\\* pure Python sdist: no compiled-language files, so it builds without a compiler") == 1
+    assert "1 will build from source (pure Python: no compiler needed)." in out
+
+
+def test_an_ignored_target_is_not_marked(capsys, tmp_path, fake_files):
+    fake_files.files["nowheels-0.9.tar.gz"] = sdist(tmp_path, *PURE_MEMBERS, name="nowheels-0.9.tar.gz")
+    _, out, _ = run(capsys, uv_lock(tmp_path), *TARGETS, "--explain", "--build-info", "--ignore", "nowheels:win-amd64")
+    assert "nowheels  0.9      ● source*     ● source (ignored)" in out.splitlines()
+    assert out.count(FOOTNOTE) == 1
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        # Read, and not pure: compiled files, or a backend that may compile.
+        ("compiled", False),
+        ("maturin", False),
+        ("refused", None),  # not a tarball
+        ("missing", None),  # the download fails
+        ("too-big", None),  # over the download cap
+        ("zip", None),
+    ],
+)
+def test_no_mark_unless_the_sdist_was_read_and_is_pure(capsys, tmp_path, fake_files, monkeypatch, data, expected):
+    lock = uv_lock(tmp_path)
+    if data == "compiled":
+        files = [member("nowheels-0.9/pyproject.toml", SETUPTOOLS), member("nowheels-0.9/src/mod.c", b"")]
+        fake_files.files["nowheels-0.9.tar.gz"] = sdist(tmp_path, *files, name="nowheels-0.9.tar.gz")
+    elif data == "maturin":
+        fake_files.files["nowheels-0.9.tar.gz"] = nowheels_sdist(tmp_path)
+    elif data == "refused":
+        fake_files.files["nowheels-0.9.tar.gz"] = b"not a tarball"
+    elif data == "too-big":
+        monkeypatch.setattr(pypi, "SDIST_MAX_BYTES", 64 * 1024)
+        files = [*PURE_MEMBERS, member("nowheels-0.9/pkg/data.txt", os.urandom(256 * 1024))]
+        fake_files.files["nowheels-0.9.tar.gz"] = sdist(tmp_path, *files, name="nowheels-0.9.tar.gz")
+    elif data == "zip":
+        (tmp_path / "uv.lock").write_text(
+            'version = 1\nrequires-python = ">=3.13"\n\n[[package]]\nname = "nowheels"\nversion = "0.9"\n'
+            f'source = {{ registry = "{PYPI}" }}\n'
+            f'sdist = {{ url = "{FILES}/nowheels-0.9.zip", size = 1 }}\n'
+        )
+        fake_files.files["nowheels-0.9.zip"] = b"PK\x05\x06" + b"\x00" * 18
+    _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--no-cache")
+    assert "nowheels  0.9      ● source      ● source" in out
+    assert "*" not in out and "pure Python" not in out
+    assert fake_files.calls or data == "zip"  # it was looked up (a .zip isn't downloaded)
+    _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--no-cache", "--json")
+    assert json.loads(out)["packages"][0]["pure_python_sdist"] is expected
+
+
+@pytest.mark.parametrize(("outcome", "extensions"), [("failed", 0), ("built", 1)])
+def test_a_build_lab_result_against_it_drops_the_mark(capsys, tmp_path, fake_files, tracker, outcome, extensions):
+    fake_files.files["nowheels-0.9.tar.gz"] = sdist(tmp_path, *PURE_MEMBERS, name="nowheels-0.9.tar.gz")
+    tracker.add("nowheels", version="0.9", builds=[lab_build(outcome, extensions)])
+    args = (uv_lock(tmp_path), *TARGETS, "--explain", "--build-info", "--notes", "--no-cache")
+    _, out, _ = run(capsys, *args)
+    assert "build lab" in out
+    assert "*" not in out and "pure Python" not in out
+    _, out, _ = run(capsys, *args, "--json")
+    assert json.loads(out)["packages"][0]["pure_python_sdist"] is False
+
+
+def test_a_pure_build_lab_result_keeps_the_mark(capsys, tmp_path, fake_files, tracker):
+    fake_files.files["nowheels-0.9.tar.gz"] = sdist(tmp_path, *PURE_MEMBERS, name="nowheels-0.9.tar.gz")
+    tracker.add("nowheels", version="0.9", builds=[lab_build()])
+    _, out, _ = run(capsys, uv_lock(tmp_path), *TARGETS, "--explain", "--build-info", "--notes", "--no-cache")
+    assert "builds in 12 s as pure Python" in out
+    assert "nowheels  0.9      ● source*     ● source*" in out
+    assert "no compiled-language files in the sdist" in out  # under win-amd64, which the lab didn't build
+
+
+def test_the_summary_counts_pure_packages_among_source_builds(capsys, tmp_path, fake_files):
+    packages = []
+    for name in ("nowheels", "purea", "pureb", "native"):
+        packages.append(
+            f'[[package]]\nname = "{name}"\nversion = "0.9"\nsource = {{ registry = "{PYPI}" }}\n'
+            f'sdist = {{ url = "{FILES}/{name}-0.9.tar.gz", size = 1 }}\n'
+        )
+        members = [member(f"{name}-0.9/pkg/__init__.py", b""), member(f"{name}-0.9/setup.py", b"setup()\n")]
+        if name == "native":
+            members.append(member(f"{name}-0.9/pkg/_speedups.c", b""))
+        fake_files.files[f"{name}-0.9.tar.gz"] = sdist(tmp_path, *members, name=f"{name}-0.9.tar.gz")
+    del fake_files.files["nowheels-0.9.tar.gz"]  # its download fails: not counted, not marked
+    (tmp_path / "uv.lock").write_text('version = 1\nrequires-python = ">=3.13"\n\n' + "\n".join(packages))
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), *TARGETS, "--explain", "--build-info", "--no-cache")
+    assert "4 of 4 packages have gaps: 4 will build from source (2 of them pure Python: no compiler needed)." in out
+    marked = sorted(line.split()[0] for line in out.splitlines() if line.endswith("source*"))
+    assert marked == ["purea", "pureb"]
+    assert out.count(FOOTNOTE) == 1
+
+
 # Fortran compiler detection (Part of #740)
 
 MESON_PYPROJECT = b'[build-system]\nrequires = ["meson-python", "cython"]\nbuild-backend = "mesonpy"\n'
