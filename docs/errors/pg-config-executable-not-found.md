@@ -9,8 +9,10 @@ pg_config is required to build psycopg2 from source.
 
 `pg_config` comes with PostgreSQL's development files. The error means pip is
 building `psycopg2` instead of installing a wheel, and the build cannot find
-those files. That usually happens because no wheel matches both the pinned
-release and your Python version and platform.
+those files. On Linux and macOS that is the normal case: the 2.8 and 2.9
+releases of `psycopg2` on PyPI have Windows wheels and an sdist, nothing else.
+On Windows it happens when the pinned release has no wheel for your Python
+version.
 
 ## Check the failed install
 
@@ -49,13 +51,26 @@ psycopg2 2.9.9 -> 2.9.13 has wheels for win-amd64
 
 ## Fix it
 
-Try a release with a compatible wheel first. For this example, `psycopg2==2.9.13`
-has a `cp315-win_amd64` wheel. Update your project's dependency pin to that
-release, then regenerate its lockfile if you use one.
+**On Linux or macOS** (a Docker image, a Mac), no current `psycopg2` release
+has a wheel, so upgrading it won't help. Install `psycopg2-binary` instead: the
+same code, published by the same project as wheels for Linux (glibc and musl),
+macOS and Windows. Check that it covers your Python and platforms before you
+switch:
 
-If you must keep `psycopg2==2.9.9`, use a Python version it has a wheel for,
-such as CPython 3.12 on Windows x86-64. To prevent pip from falling back to a
-source build, require wheels explicitly:
+```console
+$ uvx wheelgap "psycopg2-binary==2.9.13" -p 3.15 -t linux-x86_64,musl-aarch64,macos-arm64
+```
+
+New code can also move to psycopg 3 (`psycopg[binary]`), which has wheels for
+the same platforms.
+
+**On Windows**, try a release with a compatible wheel first. For this example,
+`psycopg2==2.9.13` has a `cp315-win_amd64` wheel. Update your project's
+dependency pin to that release, then regenerate its lockfile if you use one.
+
+If you must keep `psycopg2==2.9.9` on Windows, use a Python version it has a
+wheel for, such as CPython 3.12. To prevent pip from falling back to a source
+build, require wheels explicitly:
 
 ```console
 $ python -m pip install --only-binary=:all: "psycopg2==2.9.9"
