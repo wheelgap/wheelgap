@@ -735,10 +735,11 @@ def test_uv_range_refuses_a_prerelease_past_a_final_release_it_cant_take(
 
 
 @pytest.mark.parametrize("simple", [False, True])
-@pytest.mark.parametrize("spec", [">=1.0rc1", ">=0.9"])
-def test_uv_range_fallback_takes_prereleases_only_when_named(fake_pypi, fake_simple, monkeypatch, simple, spec):
-    # uv's default pre-release policy: 1.0rc1 is a fallback only for a range that names a pre-release; pip keeps it
-    # either way (it decides among the candidates that fit the target).
+@pytest.mark.parametrize("spec", [">=1.0rc1", ">=0.9", ""])
+def test_uv_range_fallback_takes_prereleases(fake_pypi, fake_simple, monkeypatch, simple, spec):
+    # uv's default pre-release policy falls back to a pre-release once every final release is rejected, whether or not
+    # the range names one: uv 0.13.13 installs 1.0rc1 for each of these on aarch64 (--python-platform
+    # aarch64-manylinux_2_28), where 2.0 has only an x86-64 wheel. pip keeps it too.
     monkeypatch.setitem(
         FAKE_INDEX,
         "uvfallpre",
@@ -747,24 +748,21 @@ def test_uv_range_fallback_takes_prereleases_only_when_named(fake_pypi, fake_sim
             "2.0": [{"filename": "uvfallpre-2.0-cp313-cp313-manylinux_2_17_x86_64.whl", "requires_python": None}],
         },
     )
-    uv_named = spec == ">=1.0rc1"
     aarch64 = Target(3, 13, False, "linux-aarch64")
     uv_pkg = Package("uvfallpre", None, spec=spec, uv_resolution=True)
     pip_pkg = Package("uvfallpre", None, spec=spec)
 
-    for pkg, takes_pre in ((uv_pkg, uv_named), (pip_pkg, True)):
-        assert pypi._fallback_prereleases(spec, None, pkg.uv_resolution) is takes_pre
+    for pkg in (uv_pkg, pip_pkg):
+        assert pypi._fallback_prereleases(None, pkg.uv_resolution) is True
+    assert pypi._fallback_prereleases(False, True) is True  # uv doesn't read a requirements file's --only-final
 
     options = {"simple_index": "https://private.example/simple"} if simple else {}
     pypi.fill_all([uv_pkg, pip_pkg], python="3.13", **options)
     assert uv_pkg.error is None and uv_pkg.version == pip_pkg.version == "2.0"
-    # Where a range names a pre-release, whether uv falls back to it from a final release with no file for the
-    # target isn't modelled, so it counts: `unknown`, never a wrong `missing`.
-    assert uv_pkg.older_files == (["uvfallpre-1.0rc1-py3-none-any.whl"] if uv_named else [])
-    assert pip_pkg.older_files == ["uvfallpre-1.0rc1-py3-none-any.whl"]
+    assert uv_pkg.older_files == pip_pkg.older_files == ["uvfallpre-1.0rc1-py3-none-any.whl"]
     uv_row, pip_row = check([Source("uv", [uv_pkg]), Source("pip", [pip_pkg])], [aarch64])
 
-    assert uv_row.results[aarch64] is (Status.UNKNOWN if uv_named else Status.MISSING)
+    assert uv_row.results[aarch64] is Status.UNKNOWN
     assert pip_row.results[aarch64] is Status.UNKNOWN
 
 
