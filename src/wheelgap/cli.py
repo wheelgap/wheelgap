@@ -1221,6 +1221,7 @@ def report_json(
     from_log_notes: list[dict[str, str]] | None = None,
     lockdown_plan: dict[str, object] | None = None,
     tracker_urls: dict[int, str] | None = None,
+    lockdown_gate: dict[str, object] | None = None,
     github: dict[str, object] | None = None,
 ) -> str:
     multi_py = len({t.python for t in targets}) > 1
@@ -1368,6 +1369,8 @@ def report_json(
         report["from_log_notes"] = from_log_notes
     if lockdown_plan is not None:  # --lockdown: the settings, and what they allow or can't
         report["lockdown"] = lockdown_plan
+    if lockdown_gate is not None:  # the Action's lockdown input only (lockdown.ACTION_VARIABLE)
+        report["lockdown_gate"] = lockdown_gate
     if github is not None:  # gh:OWNER/NAME: the repository, the commit read and the files fetched from its root
         report["github"] = github
         for entry in directory_inputs or []:  # the folder was a temporary one, gone by now
@@ -4246,6 +4249,11 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
                     lockdown_plan, len({t.python for t in targets}) > 1, fix_cells, args.lockdown_format
                 ),
                 tracker_urls=tracker_urls,
+                lockdown_gate=lockdown.gate(
+                    sources, rows, targets, fix_cells, len({t.python for t in targets}) > 1, advisory
+                )
+                if lockdown_plan is None and os.environ.get(lockdown.ACTION_VARIABLE) == "1"
+                else None,
                 github=getattr(args, "github", None),
             )
         )

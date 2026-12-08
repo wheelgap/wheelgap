@@ -17,6 +17,10 @@ case "$dry" in
 esac
 [ -z "$WHEELGAP_COMPARE_TO" ] || fail "watch can't be combined with compare-to; watch checks the lockfile on a schedule"
 [ -z "$WHEELGAP_DIST" ] || fail "watch can't be combined with dist; dist checks a release, not a lockfile"
+case "$(printf '%s' "${WHEELGAP_LOCKDOWN:-}" | tr '[:upper:]' '[:lower:]')" in
+  false | "") ;;
+  *) fail "watch can't be combined with lockdown; run lockdown on pull requests and watch on a schedule, in two steps" ;;
+esac
 # A pull request's lockfile isn't the project's, and its token can't write issues anyway.
 case "$WHEELGAP_EVENT" in
   schedule | workflow_dispatch | push) ;;

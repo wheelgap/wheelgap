@@ -62,7 +62,7 @@ from pathlib import Path
 from packaging.utils import canonicalize_name
 
 from . import fix
-from .check import Row, Status
+from .check import Row, Status, status_for
 from .sources import (
     _COMMENT_RE,
     _PIP_FILE_OPTIONS,
@@ -72,7 +72,10 @@ from .sources import (
     SourceError,
     _find_uv_settings,
     _input_folder,
+    _lock_uv_layers,
     _numbered_lines,
+    _uv_build_policy,
+    file_kind,
     parse_requirements,
 )
 from .targets import PLATFORMS, Target
@@ -162,6 +165,14 @@ class Plan:
 
 def check_input(sources: list[Source], settings_format: str | None = None) -> Source:
     """The one input --lockdown can write settings for, or a SourceError saying why not. Decided before any lookup."""
+    source = plannable(sources, settings_format)
+    if (already := existing_settings(source)) is not None:
+        raise SourceError(already)
+    return source
+
+
+def plannable(sources: list[Source], settings_format: str | None = None) -> Source:
+    """The one input --lockdown can plan for (a project's uv.lock or a requirements file), whatever its settings."""
     if len(sources) != 1:
         raise SourceError(
             f"--lockdown writes the settings for one input, not {len(sources)} ({', '.join(s.label for s in sources)})"
@@ -181,25 +192,30 @@ def check_input(sources: list[Source], settings_format: str | None = None) -> So
             f"{source.label}: whether pip's PIP_ONLY_BINARY and PIP_NO_BINARY keep --only-binary before "
             "--no-binary hasn't been checked"
         )
+    return source
+
+
+def existing_settings(source: Source) -> str | None:
+    """Why --lockdown won't plan for this input because it already has build settings, or None when it has none."""
     already = f"{source.label}: --lockdown plans from an input without build settings, so remove them first (or run "
     already += "without --lockdown to check the input as it is)"
     if source.kind == UV:
         found = uv_settings_file(source)
         if found is not None and (keys := [k for k in _UV_BUILD_RESTRICTIONS if k in found[1]]):
-            raise SourceError(f"{already}: {found[0]} sets {', '.join(keys)}")
+            return f"{already}: {found[0]} sets {', '.join(keys)}"
     elif source.kind == POETRY:
         # The check doesn't apply poetry.toml's installer settings, so a plan over them would be wrong.
         if keys := _poetry_build_settings(source):
-            raise SourceError(f"{already}: poetry.toml sets {', '.join(f'installer.{k}' for k in keys)}")
+            return f"{already}: poetry.toml sets {', '.join(f'installer.{k}' for k in keys)}"
     elif source.kind == PYLOCK:
         pass  # the options go on the command line: the lock holds none
     else:
         fc = source.format_control
         if fc is not None and (fc.no_binary or fc.only_binary):
-            raise SourceError(f"{already}: it has --only-binary or --no-binary lines")
+            return f"{already}: it has --only-binary or --no-binary lines"
     if set_already := sorted({p.name for p in _packages(source) if p.no_binary or p.only_binary}, key=str.lower):
-        raise SourceError(f"{already}: they apply to {', '.join(set_already[:3])}{', …' * (len(set_already) > 3)}")
-    return source
+        return f"{already}: they apply to {', '.join(set_already[:3])}{', …' * (len(set_already) > 3)}"
+    return None
 
 
 def _poetry_build_settings(source: Source) -> list[str]:
@@ -1077,3 +1093,162 @@ def to_json(
     if plan.command is not None:
         out["command"] = f"{plan.command} {' '.join(plan.settings())}"
     return out
+
+
+# The GitHub Action's `lockdown` input (#922) runs the plain check with `--fail-on missing` and, through this
+# variable, asks for `gate` in its --json report (`lockdown_gate`), and for `settings_in_force` on each side of
+# `wheelgap diff --json` (`build_settings`). Neither is a public interface: the Action and wheelgap ship together.
+ACTION_VARIABLE = "_WHEELGAP_ACTION_LOCKDOWN"
+
+
+def settings_in_force(path: Path) -> dict[str, object] | None:
+    """The build settings uv sync applies to a uv.lock, or pip to a requirements file, in a form two can be compared
+    in (the Action, with compare-to: did the change edit them?). None for any other input, or one that can't be
+    read: then the two sides never compare as the same."""
+    try:
+        kind = file_kind(path)
+        if kind == UV:
+            policy = _uv_build_policy(_lock_uv_layers(path))
+
+            def on(value: str | bool | None) -> bool | None:
+                return True if isinstance(value, str) else value
+
+            return {
+                "installer": UV,
+                "no-build": on(policy.no_build),
+                "no-binary": on(policy.no_binary),
+                "no-build-package": sorted(policy.no_build_package),
+                "no-binary-package": sorted(policy.no_binary_package),
+            }
+        if kind == "requirements":
+            source = parse_requirements(path)
+            fc = source.format_control
+            return {
+                "installer": PIP,
+                "only-binary": sorted(fc.only_binary) if fc is not None else [],
+                "no-binary": sorted(fc.no_binary) if fc is not None else [],
+            }
+    except (OSError, ValueError, SourceError):
+        pass
+    return None
+
+
+def gate(
+    sources: list[Source],
+    rows: list[Row],
+    targets: list[Target],
+    fix_cells: list[fix.Cell] | None,
+    multi_py: bool,
+    advisory: frozenset[Target] = frozenset(),
+) -> dict[str, object]:
+    """For the Action's lockdown input: with build settings in, the packages `--fail-on missing` fails because the
+    settings refuse to build them (`blocked`), those with no wheel and no sdist at all (`missing`), and the lines that
+    would allow the blocked ones that can be allowed exactly (`allow`). Without settings, `settings` is None and the
+    Action shows the lockdown plan instead; an input lockdown can't plan for is `refused`, with the reason."""
+    try:
+        source = plannable(sources)
+    except SourceError as e:
+        return {"refused": str(e)}
+    if source.kind not in (UV, "requirements"):
+        # A poetry.lock's settings are in poetry.toml, which the check doesn't apply, and a pylock.toml's go on the
+        # install command, which nothing here reads: the gate couldn't see them, so it would pass every build.
+        return {
+            "refused": f"{source.label}: the Action's lockdown input takes a project's uv.lock or a requirements file; "
+            "run wheelgap lockdown on it for the plan"
+        }
+    if existing_settings(source) is None:
+        return {"settings": None}
+    can_build = [t for t in targets if t.builds_sdists]
+    if source.kind == UV:
+        found = uv_settings_file(source)
+        uv = found[1] if found is not None else {}
+        here = _input_folder(source.path) if source.path is not None else None
+        settings: dict[str, object] = {
+            "installer": UV,
+            "file": None if found is None else found[0].name if found[0].parent == here else str(found[0]),
+            "table": None if found is None or found[0].name == "uv.toml" else "[tool.uv]",
+        }
+        # A name in no-binary-package builds under no-build = true, but not while no-binary is set at all (uv's
+        # NoBinary::from_args ignores the list then) or while no-build-package names it.
+        blanket = uv.get("no-build") is True and "no-binary" not in uv
+        listed = uv.get("no-binary-package", [])
+        listed = listed if isinstance(listed, list) and all(isinstance(n, str) for n in listed) else None
+        refused_by_name = {canonicalize_name(n) for n in uv.get("no-build-package", []) if isinstance(n, str)}
+    else:
+        fc = source.format_control
+        settings = {"installer": PIP, "file": source.shown, "table": None}
+        blanket = fc is not None and ":all:" in fc.only_binary and ":all:" not in fc.no_binary
+        # pip reads a --no-binary NAME after --only-binary :all: as building NAME, whatever came before it.
+        listed, refused_by_name = [], set()
+    settings["no_build"] = blanket
+    by_key: dict[str, list[Row]] = {}
+    for r in rows:
+        by_key.setdefault(r.package.key, []).append(r)
+    blocked: list[dict[str, object]] = []
+    missing: list[dict[str, object]] = []
+    unknown: list[str] = []
+    allowed: list[str] = []
+    for key, group in by_key.items():
+        builds_on: list[Target] = []
+        wheel_on: list[Target] = []
+        missing_on: list[Target] = []
+        for t in targets:
+            statuses = {r.results.get(t) for r in group}
+            if t in can_build and (Status.WHEEL in statuses or Status.BUNDLED in statuses):
+                wheel_on.append(t)  # listing it would take this wheel away, on any target
+            if t in advisory:
+                continue  # as for --fail-on: an advisory target's gaps don't fail the run
+            for r in group:
+                if t in r.ignored or r.results.get(t) is not Status.MISSING:
+                    continue
+                pkg = r.package
+                # The same check without the settings' wheel-only rule: a build there is what they refuse.
+                files = None if pkg.error else pkg.files
+                free = status_for(files, t, yanked=pkg.yanked, no_binary=pkg.no_binary)
+                where = builds_on if pkg.only_binary and free is Status.SOURCE else missing_on
+                if t not in where:
+                    where.append(t)
+        if any(
+            r.results.get(t) is Status.UNKNOWN and t not in r.ignored and t not in advisory
+            for r in group
+            for t in targets
+        ):
+            unknown.append(group[0].package.name)
+        versions = {r.package.version for r in group}
+        version = versions.pop() if len(versions) == 1 else None
+        name = group[0].package.name
+        if builds_on:
+            exact = blanket and not wheel_on and key not in refused_by_name
+            on = set(builds_on)
+            cells = [c for c in fix_cells or [] if c.row.package.key == key and c.target in on]
+            blocked.append(
+                {
+                    "name": name,
+                    "version": version,
+                    "builds_on": [t.label(multi_py) for t in builds_on],
+                    "wheel_on": [t.label(multi_py) for t in wheel_on],
+                    "allowed_exactly": exact,
+                    "named": key in refused_by_name,  # uv's no-build-package names it
+                    "fix": {c.target.label(multi_py): fix.to_json(c) for c in cells} if fix_cells is not None else None,
+                }
+            )
+            if exact:
+                allowed.append(name)
+        if missing_on:
+            missing.append({"name": name, "version": version, "on": [t.label(multi_py) for t in missing_on]})
+    allow: list[str] | None = None
+    if blanket and listed is not None:
+        new = sorted(set(allowed), key=str.lower)
+        if settings["installer"] == UV:
+            known = {canonicalize_name(n) for n in listed}
+            names = listed + [n for n in new if canonicalize_name(n) not in known]
+            allow = [f"no-binary-package = [{', '.join(json.dumps(n) for n in names)}]"] if new else []
+        else:
+            allow = [f"--no-binary {n}" for n in new]
+    return {
+        "settings": settings,
+        "blocked": sorted(blocked, key=lambda b: str(b["name"]).lower()),
+        "missing": sorted(missing, key=lambda b: str(b["name"]).lower()),
+        "unknown": sorted(set(unknown), key=str.lower),
+        "allow": allow,
+    }

@@ -1344,3 +1344,97 @@ def test_agent_prompt_keeps_a_requirement_with_spaces():
 )
 def test_portable_makes_a_path_relative_to_a_checkout_with_a_space(text, expected):
     assert ac.portable(text, "/home/runner/my repo") == expected
+
+
+# lockdown: true (#922): the plan and the gate, from wheelgap's own --json.
+NASTY = "x<script>|[a](b)@team#1‮"
+
+
+def gate_doc(**gate):
+    base = {"settings": {"installer": "uv", "file": "pyproject.toml", "table": "[tool.uv]", "no_build": True}}
+    base.update({"blocked": [], "missing": [], "unknown": [], "allow": []})
+    return {"lockdown_gate": {**base, **gate}}
+
+
+def blocked(name="nativeext", **extra):
+    entry = {"name": name, "version": "0.3", "builds_on": ["linux-x86_64"], "wheel_on": [], "allowed_exactly": True}
+    return {**entry, "named": False, "fix": None, **extra}
+
+
+@pytest.mark.parametrize(
+    "doc, exit_code, mode",
+    [
+        (gate_doc(), 0, "gate"),
+        (gate_doc(blocked=[blocked()]), 1, "gate"),
+        ({"lockdown_gate": {"settings": None}}, 1, "plan"),  # the check's own result doesn't decide the plan
+        (gate_doc(blocked=[blocked()]), 0, None),  # exit code and report disagree
+        (gate_doc(), 1, None),
+        (gate_doc(blocked=[blocked(builds_on=[])]), 1, None),
+        ({"lockdown_gate": {"refused": "uv.lock: no"}}, 2, None),
+        ({"error": {"message": "bad"}}, 2, None),
+        ({"packages": []}, 0, None),  # no lockdown_gate: not asked for
+        ({"lockdown_gate": {"settings": None}}, 2, None),
+    ],
+)
+def test_load_gate_trusts_only_a_report_and_exit_code_that_agree(tmp_path, doc, exit_code, mode):
+    path = tmp_path / "gate.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    gate, problem = ac.load_gate(str(path), exit_code)
+    assert (gate["mode"] if gate else None) == mode
+    assert bool(problem) == (mode is None)
+
+
+def test_load_plan_trusts_only_an_exit_code_that_matches_completeness(capsys, fake_pypi, gap_wheels, tmp_path):
+    lock = tmp_path / "uv.lock"
+    lock.write_text((FIXTURES / "head" / "uv.lock").read_text(encoding="utf-8"), encoding="utf-8")
+    code = cli_main(["lockdown", str(lock), *ARGS, "--json", "--offline"])
+    (tmp_path / "plan.json").write_text(capsys.readouterr().out, encoding="utf-8")
+    assert code == 1  # armlib: a wheel on one target, a build on the other
+    plan, problem = ac.load_plan(str(tmp_path / "plan.json"), 1)
+    assert plan is not None and not plan["complete"] and problem == ""
+    assert ac.load_plan(str(tmp_path / "plan.json"), 0)[0] is None
+    text = "\n".join(ac.plan_lines(plan))
+    assert "<pre>no-build &#61; true&#10;no-binary-package &#61; &#91;&#34;nativeext&#34;&#93;</pre>" in text
+    assert "a way out needs PyPI" in text  # offline: no --fix
+
+
+def test_lockdown_text_is_inert(tmp_path):
+    gate = gate_doc(
+        blocked=[blocked(NASTY, builds_on=[NASTY], wheel_on=[NASTY], allowed_exactly=False)],
+        missing=[{"name": NASTY, "version": NASTY, "on": [NASTY]}],
+        unknown=[NASTY],
+        allow=[NASTY],
+    )["lockdown_gate"]
+    gate["settings"]["file"] = NASTY
+    lines = ac.gate_lines({**gate, "mode": "gate"})
+    for line in lines:
+        assert "<script>" not in line and "](" not in line and "@team" not in line and "‮" not in line
+    for line in ac.lockdown_annotations(gate, "uv.lock"):
+        assert NASTY not in line and "A package" in line
+
+
+@pytest.mark.parametrize(
+    "sides, changed",
+    [
+        ({"old": {"no-build": True}, "new": {"no-build": True}}, False),
+        ({"old": {"no-build": None}, "new": {"no-build": True}}, True),
+        ({"old": None, "new": None}, True),  # neither readable: never the same
+        (None, True),
+    ],
+)
+def test_settings_changed_only_for_two_equal_readable_sides(sides, changed):
+    data = diff_report()
+    if sides is not None:
+        data["build_settings"] = sides
+    assert ac.settings_changed(data) is changed
+
+
+def test_with_the_same_settings_only_what_the_change_counts_is_listed():
+    gate = {**gate_doc(blocked=[blocked("armlib"), blocked("nativeext")])["lockdown_gate"], "mode": "gate"}
+    data = diff_report(new=[new_entry("nativeext")])
+    data["build_settings"] = {"old": {"no-build": True}, "new": {"no-build": True}}
+    text = "\n".join(ac.compare_lockdown_lines(data, gate, None))
+    assert "<code>nativeext</code>" in text and "<code>armlib</code>" not in text
+    data["build_settings"]["new"] = {"no-build": True, "no-binary-package": ["x"]}
+    text = "\n".join(ac.compare_lockdown_lines(data, gate, None))
+    assert "<code>nativeext</code>" in text and "<code>armlib</code>" in text

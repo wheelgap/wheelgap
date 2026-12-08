@@ -1,13 +1,23 @@
-# The Action's compare-to step (#201): action.yml's "Compare with the base" step runs this file with
-# `bash -eo pipefail`, as GitHub runs a `run:` block, with the inputs and event fields in WHEELGAP_* variables
-# (through env only: never interpolated into the script).
+# The Action's compare-to step (#201), and its lockdown input (#922) with or without compare-to: action.yml's "Compare
+# with the base" step runs this file with `bash -eo pipefail`, as GitHub runs a `run:` block, with the inputs and event
+# fields in WHEELGAP_* variables (through env only: never interpolated into the script).
 set +e -f  # no globbing when args are split below
 token=$WHEELGAP_TOKEN
 fetch_token=$WHEELGAP_FETCH_TOKEN
 unset WHEELGAP_TOKEN WHEELGAP_FETCH_TOKEN  # only gh and git get the token, not wheelgap or Python
 # fail's messages are fixed text: they never quote args, refs or anything else a pull request could set.
 fail() { echo "::error::wheelgap: $1"; exit 2; }
-[ -z "$WHEELGAP_DIST" ] || fail "dist can't be combined with compare-to; they run different checks"
+lockdown=$(printf '%s' "${WHEELGAP_LOCKDOWN:-}" | tr '[:upper:]' '[:lower:]')
+case "$lockdown" in
+  true) ;;
+  false | "") lockdown=false ;;
+  *) fail "lockdown must be true or false" ;;
+esac
+[ -n "$WHEELGAP_COMPARE_TO" ] || [ "$lockdown" = true ] || fail "this step runs only with compare-to or lockdown: true"
+if [ -n "$WHEELGAP_DIST" ]; then
+  [ "$lockdown" = true ] && fail "dist can't be combined with lockdown; dist checks a release, not a lockfile"
+  fail "dist can't be combined with compare-to; they run different checks"
+fi
 sha='^[0-9a-f]{40}([0-9a-f]{24})?$'
 comment=$(printf '%s' "$WHEELGAP_COMMENT" | tr '[:upper:]' '[:lower:]')
 case "$comment" in
@@ -31,6 +41,19 @@ case "$WHEELGAP_EVENT" in
     [ "$comment" = true ] && fail "comment: true is refused on pull_request_target and workflow_run events; use pull_request" ;;
 esac
 set -- $WHEELGAP_ARGS
+if [ "$lockdown" = true ]; then
+  # The Action runs the gate with --fail-on missing and --json, and the plan with --lockdown: these (or --exit-zero,
+  # --markdown or --write) in args would change what they report. argparse also takes any unambiguous abbreviation
+  # (--fa for --fail-on), so an option that starts one of these names is refused too.
+  for arg in "$@"; do
+    opt=${arg%%=*}
+    [[ "$opt" == --?* ]] || continue
+    for name in --fail-on --exit-zero --json --markdown --lockdown --lockdown-format --write --write-constraints; do
+      [[ "$name" == "$opt"* ]] \
+        && fail "with lockdown: true, args can't set --fail-on, --exit-zero, --json, --markdown, --lockdown or --write"
+    done
+  done
+fi
 lockfile=${1:-}
 case "$lockfile" in
   "" | -* | /* | diff) fail "args must start with the lockfile's path in the checkout, e.g. uv.lock -t linux-aarch64" ;;
@@ -38,7 +61,8 @@ esac
 shift
 [ -f "$lockfile" ] || fail "args must start with the lockfile's path in the checkout, and that file must exist"
 # `wheelgap diff` is the subcommand only when there's no file or folder named diff here.
-[ -e diff ] && fail "a file or folder named diff in the working directory stops wheelgap diff from running"
+[ -n "$WHEELGAP_COMPARE_TO" ] && [ -e diff ] \
+  && fail "a file or folder named diff in the working directory stops wheelgap diff from running"
 lockfile=${lockfile#./}
 head=$WHEELGAP_HEAD_SHA
 [[ "$head" =~ $sha ]] || head=$GITHUB_SHA
@@ -51,9 +75,34 @@ done
 helper=$GITHUB_ACTION_PATH/scripts/action_compare.py
 dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/wheelgap-compare.XXXXXX")
 
+kind=compare
+[ -z "$WHEELGAP_COMPARE_TO" ] && kind=lockdown
 write_report() {
+  if [ "$kind" = lockdown ]; then
+    "$py" "$helper" lockdown --lockfile "$lockfile" --head "$head" --markdown "$dir/report.md" \
+      --payload "$dir/comment.json" --comment-markdown "$dir/comment.md" "$@"
+    return
+  fi
   "$py" "$helper" report --lockfile "$lockfile" "${base[@]}" --head "$head" --markdown "$dir/report.md" \
     --payload "$dir/comment.json" --comment-markdown "$dir/comment.md" "$@"
+}
+
+# lockdown: true (#922). The gate, `--fail-on missing` on the lockfile as it is here, says whether the project has
+# build settings yet (its `lockdown_gate`, asked for through _WHEELGAP_ACTION_LOCKDOWN); without them, `wheelgap
+# lockdown` makes the plan. The Action's flags go first, so a `--` in args can't turn them into package names.
+lockdown_files=()
+run_lockdown() {
+  _WHEELGAP_ACTION_LOCKDOWN=1 pipx run --spec "$GITHUB_ACTION_PATH" wheelgap --fail-on missing "${fix[@]}" --json \
+    "$@" > "$dir/gate.json" 2> "$dir/gate.err"
+  gate_code=$?
+  "$py" "$helper" log "$dir/gate.err" || echo "::error::wheelgap: couldn't show wheelgap's messages"
+  lockdown_files=(--lockdown-gate "$dir/gate.json" --lockdown-gate-exit-code "$gate_code" --post-flag "$dir/post")
+  if [ "$("$py" "$helper" lockdown-mode "$dir/gate.json" --exit-code "$gate_code")" = plan ]; then
+    pipx run --spec "$GITHUB_ACTION_PATH" wheelgap --lockdown --json "$@" > "$dir/plan.json" 2> "$dir/plan.err"
+    plan_code=$?
+    "$py" "$helper" log "$dir/plan.err" || echo "::error::wheelgap: couldn't show wheelgap's messages"
+    lockdown_files+=(--lockdown-plan "$dir/plan.json" --lockdown-plan-exit-code "$plan_code")
+  fi
 }
 
 comment_on() {
@@ -95,13 +144,14 @@ comment_on() {
   : > "$dir/gh.err"
   comments="repos/$GITHUB_REPOSITORY/issues/$WHEELGAP_PR/comments"
   if ! gh_ api --paginate "$comments?per_page=100" > "$dir/comments.json" \
-    || ! id=$("$py" "$helper" pick --comments "$dir/comments.json" --login "$me" --lockfile "$lockfile"); then
+    || ! id=$("$py" "$helper" pick --comments "$dir/comments.json" --login "$me" --lockfile "$lockfile" --kind "$kind"); then
     warn "list the pull request's comments, so none was posted"
   elif [[ "$id" =~ ^[0-9]+$ ]]; then
     # Edited whatever the result, so it never shows an older run's answer (head commit in the report).
     gh_ api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" --input "$dir/comment.json" > /dev/null \
       || warn "update the pull request comment"
-  elif [ "$result" -eq 1 ]; then
+  elif [ "$result" -eq 1 ] || [ -f "$dir/post" ]; then
+    # A lockdown plan (#922) is posted too, though it never fails the check.
     gh_ api -X POST "$comments" --input "$dir/comment.json" > /dev/null || warn "post the pull request comment"
   fi
 }
@@ -139,6 +189,16 @@ fetch_with_token() {
     GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic" \
     git fetch --quiet --no-tags --depth=1 "https://$host/$GITHUB_REPOSITORY" "$1" 2>/dev/null
 }
+
+if [ "$kind" = lockdown ]; then
+  run_lockdown "$lockfile" "$@"
+  write_report "${lockdown_files[@]}"
+  result=$?
+  case "$result" in
+    0 | 1) publish "$result" ;;
+    *) publish 2 ;;
+  esac
+fi
 
 if [ "$WHEELGAP_COMPARE_TO" = base ]; then
   base=(--base-branch)
@@ -180,12 +240,35 @@ if [ "$comment" = true ] && [ -n "$token" ] && [[ "${WHEELGAP_PR:-}" =~ ^[0-9]+$
 fi
 # wheelgap's stderr quotes the lockfiles (and git's messages), so it reaches the log only with anything the
 # runner would read as a workflow command defused.
-_WHEELGAP_ACTION_SUGGEST=$suggestions pipx run --spec "$GITHUB_ACTION_PATH" wheelgap diff \
+# With lockdown, diff also reports each side's build settings (_WHEELGAP_ACTION_LOCKDOWN), to tell whether the
+# change edits them.
+lockdown_env=
+[ "$lockdown" = true ] && lockdown_env=1
+_WHEELGAP_ACTION_LOCKDOWN=$lockdown_env _WHEELGAP_ACTION_SUGGEST=$suggestions \
+  pipx run --spec "$GITHUB_ACTION_PATH" wheelgap diff \
   "$old" "$lockfile" "$@" "${fix[@]}" --json > "$dir/diff.json" 2> "$dir/diff.err"
 code=$?
 "$py" "$helper" log "$dir/diff.err" || echo "::error::wheelgap: couldn't show wheelgap's messages"
+if [ "$lockdown" = true ]; then
+  # The gate runs on this side's lockfile with the same options, but --old-dockerfile, which only diff has.
+  head_args=()
+  skip=
+  for arg in "$@"; do
+    if [ -n "$skip" ]; then
+      skip=
+      continue
+    fi
+    case "$arg" in
+      --old-dockerfile) skip=1 ;;
+      --old-dockerfile=*) ;;
+      *) head_args+=("$arg") ;;
+    esac
+  done
+  run_lockdown "$lockfile" "${head_args[@]}"
+fi
 # The helper's exit code is the result: 0 or 1 only when diff's exit code and report agree, else 2.
-write_report --diff-json "$dir/diff.json" --exit-code "$code" --verification-base "$verify" --gate-args "$@"
+write_report --diff-json "$dir/diff.json" --exit-code "$code" --verification-base "$verify" "${lockdown_files[@]}" \
+  --gate-args "$@"
 result=$?
 case "$result" in
   0 | 1) publish "$result" ;;

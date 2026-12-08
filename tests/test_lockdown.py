@@ -1069,6 +1069,176 @@ def test_write_requirements_checks_what_pip_reads_before_replacing(
     assert set(tmp_path.iterdir()) == paths
 
 
+# The GitHub Action's lockdown input (#922): `lockdown_gate` in the check's --json, asked for through
+# lockdown.ACTION_VARIABLE, and each side's build settings in `wheelgap diff --json`.
+LINUX_MUSL = ["-p", "3.13", "-t", "linux-x86_64,musl-aarch64"]
+HALF = "half-1.0-cp313-cp313-manylinux_2_17_x86_64.whl"
+
+
+def _gate(capsys, monkeypatch, *argv):
+    monkeypatch.setenv(lockdown.ACTION_VARIABLE, "1")
+    code, out, _ = run(capsys, *argv, "--fail-on", "missing", "--json", "--offline")
+    return code, json.loads(out).get("lockdown_gate")
+
+
+def test_the_gate_is_asked_for_only_by_the_action(capsys, tmp_path):
+    lock = _uv_project(tmp_path, _app("native"), _pkg("native", "1.0"))
+    _, out, _ = run(capsys, lock, *LINUX_MUSL, "--json", "--offline")
+    assert "lockdown_gate" not in json.loads(out)
+
+
+def test_the_gate_without_build_settings_asks_for_the_plan(capsys, monkeypatch, tmp_path):
+    lock = _uv_project(tmp_path, _app("native"), _pkg("native", "1.0"))
+    code, gate = _gate(capsys, monkeypatch, lock, *LINUX_MUSL)
+    assert code == 0 and gate == {"settings": None}
+
+
+@pytest.mark.parametrize("inputs", [["pdmproj"], ["uvproj/uv.lock", "uvproj/uv.lock"]])
+def test_the_gate_refuses_what_lockdown_cant_plan_for(capsys, fixtures, monkeypatch, inputs):
+    _, gate = _gate(capsys, monkeypatch, *[str(fixtures / i) for i in inputs], *LINUX_MUSL)
+    assert set(gate) == {"refused"} and "--lockdown" in gate["refused"]
+
+
+def test_the_gate_refuses_a_poetry_lock_or_pylock_whose_settings_it_cant_see(capsys, fixtures, monkeypatch, tmp_path):
+    # --lockdown plans for a poetry.lock, but its settings live in poetry.toml, which the check doesn't apply: a gate
+    # there would pass every build, so the Action's input refuses it.
+    lock = _poetry_project(tmp_path, _poetry_package("native", "1.0", ["native-1.0.tar.gz"]))
+    _, gate = _gate(capsys, monkeypatch, lock, *LINUX_MUSL)
+    assert set(gate) == {"refused"} and "takes a project's uv.lock or a requirements file" in gate["refused"]
+    # pylock.toml too: its settings go on the install command.
+    _, gate = _gate(capsys, monkeypatch, str(fixtures / "pylockproj"), *LINUX_MUSL)
+    assert set(gate) == {"refused"} and "takes a project's uv.lock or a requirements file" in gate["refused"]
+
+
+def test_the_gate_names_each_refused_build_and_the_line_that_allows_it(capsys, monkeypatch, tmp_path):
+    lock = _uv_project(
+        tmp_path,
+        _app("native", "half", "nofiles", "wheelonly"),
+        _pkg("native", "1.0"),
+        _pkg("half", "1.0", wheels=[HALF]),
+        _pkg("nofiles", "1.0", sdist=False),
+        _pkg("wheelonly", "2.0", sdist=False, wheels=["wheelonly-2.0-py3-none-any.whl"]),
+    )
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text() + '\n[tool.uv]\nno-build = true\nno-binary-package = ["Zed_Pkg", "other"]\n',
+        encoding="utf-8",
+    )
+    code, gate = _gate(capsys, monkeypatch, lock, *LINUX_MUSL)
+    assert code == 1
+    assert gate["settings"] == {"installer": "uv", "file": "pyproject.toml", "table": "[tool.uv]", "no_build": True}
+    by_name = {b["name"]: b for b in gate["blocked"]}
+    assert sorted(by_name) == ["half", "native"]
+    assert by_name["native"]["builds_on"] == ["linux-x86_64", "musl-aarch64"] and by_name["native"]["allowed_exactly"]
+    # A wheel on linux-x86_64: listing it would make it build there too, so it isn't allowed, and --fix had no say.
+    assert by_name["half"]["builds_on"] == ["musl-aarch64"] and by_name["half"]["wheel_on"] == ["linux-x86_64"]
+    assert not by_name["half"]["allowed_exactly"] and by_name["half"]["fix"] is None
+    # No sdist and no wheel: missing with or without the settings, so no line lets it through.
+    assert gate["missing"] == [{"name": "nofiles", "version": "1.0", "on": ["linux-x86_64", "musl-aarch64"]}]
+    # The names already listed stay, as written and in their order.
+    assert gate["allow"] == ['no-binary-package = ["Zed_Pkg", "other", "native"]']
+    assert gate["unknown"] == []
+
+
+def test_the_gate_passes_when_the_settings_allow_every_build(capsys, monkeypatch, tmp_path):
+    lock = _uv_project(tmp_path, _app("native"), _pkg("native", "1.0"))
+    with open(tmp_path / "pyproject.toml", "a", encoding="utf-8") as f:
+        f.write('\n[tool.uv]\nno-build = true\nno-binary-package = ["native"]\n')
+    code, gate = _gate(capsys, monkeypatch, lock, *LINUX_MUSL)
+    assert code == 0
+    assert gate["blocked"] == gate["missing"] == [] and gate["allow"] == []
+
+
+@pytest.mark.parametrize(
+    "settings, named",
+    [
+        # no-build-package names it: no-binary-package wouldn't let it build (uv's BuildOptions), so no line.
+        ('no-build-package = ["native"]\n', True),
+        # no-binary set at all: uv ignores no-binary-package then.
+        ("no-build = true\nno-binary = false\n", False),
+    ],
+)
+def test_the_gate_writes_no_line_that_wouldnt_allow_the_build(capsys, monkeypatch, tmp_path, settings, named):
+    lock = _uv_project(tmp_path, _app("native"), _pkg("native", "1.0"))
+    with open(tmp_path / "pyproject.toml", "a", encoding="utf-8") as f:
+        f.write("\n[tool.uv]\n" + settings)
+    code, gate = _gate(capsys, monkeypatch, lock, *LINUX_MUSL)
+    assert code == 1 and gate["settings"]["no_build"] is False and gate["allow"] is None
+    assert [(b["name"], b["allowed_exactly"], b["named"]) for b in gate["blocked"]] == [("native", False, named)]
+
+
+def test_the_gate_for_requirements_adds_no_binary_lines(capsys, monkeypatch, fake_pypi, tmp_path):
+    reqs = tmp_path / "requirements.txt"
+    reqs.write_text("--only-binary :all:\nnowheels==0.9\n", encoding="utf-8")
+    monkeypatch.setenv(lockdown.ACTION_VARIABLE, "1")
+    code, out, _ = run(capsys, str(reqs), "-p", "3.13", "-t", "linux-x86_64", "--fail-on", "missing", "--json")
+    gate = json.loads(out)["lockdown_gate"]
+    assert code == 1
+    assert gate["settings"] == {"installer": "pip", "file": "requirements.txt", "table": None, "no_build": True}
+    assert [b["name"] for b in gate["blocked"]] == ["nowheels"] and gate["allow"] == ["--no-binary nowheels"]
+
+
+def test_the_gate_leaves_out_advisory_and_ignored_targets(capsys, monkeypatch, tmp_path):
+    lock = _uv_project(tmp_path, _app("native", "other"), _pkg("native", "1.0"), _pkg("other", "1.0"))
+    with open(tmp_path / "pyproject.toml", "a", encoding="utf-8") as f:
+        f.write("\n[tool.uv]\nno-build = true\n")
+    code, gate = _gate(capsys, monkeypatch, lock, *LINUX_MUSL, "--advisory", "musl-aarch64", "--ignore", "other")
+    assert code == 1
+    assert [(b["name"], b["builds_on"]) for b in gate["blocked"]] == [("native", ["linux-x86_64"])]
+
+
+def test_settings_in_force_compare_what_uv_and_pip_apply(tmp_path):
+    _uv_project(tmp_path, _app())
+    lock = tmp_path / "uv.lock"
+    pyproject = tmp_path / "pyproject.toml"
+    base = pyproject.read_text()
+    assert lockdown.settings_in_force(lock) == {
+        "installer": "uv",
+        "no-build": None,
+        "no-binary": None,
+        "no-build-package": [],
+        "no-binary-package": [],
+    }
+    pyproject.write_text(base + '\n[tool.uv]\nno-build = true\nno-binary-package = ["B_x", "a"]\n', encoding="utf-8")
+    on = lockdown.settings_in_force(lock)
+    assert on["no-build"] is True and on["no-binary-package"] == ["a", "b-x"]
+    # Another key, or another spelling of the same names, isn't a change to the build settings.
+    pyproject.write_text(
+        base + '\n[tool.uv]\nno-build = true\nno-binary-package = ["a", "b.x"]\nprerelease = "allow"\n',
+        encoding="utf-8",
+    )
+    assert lockdown.settings_in_force(lock) == on
+    reqs = tmp_path / "requirements.txt"
+    reqs.write_text("--only-binary :all:\n--no-binary nowheels\nnowheels==0.9\n", encoding="utf-8")
+    assert lockdown.settings_in_force(reqs) == {
+        "installer": "pip",
+        "only-binary": [":all:"],
+        "no-binary": ["nowheels"],
+    }
+    (tmp_path / "poetry.lock").write_text("", encoding="utf-8")
+    assert lockdown.settings_in_force(tmp_path / "poetry.lock") is None
+    pyproject.write_text(base + "\n[tool.uv]\nno-build = 1\n", encoding="utf-8")
+    assert lockdown.settings_in_force(lock) is None  # unreadable: never the same as the other side
+
+
+def test_diff_reports_each_sides_build_settings_only_for_the_action(capsys, monkeypatch, tmp_path):
+    from wheelgap.diff import main as diff_main
+
+    sides = []
+    for name, settings in (("old", ""), ("new", "\n[tool.uv]\nno-build = true\n")):
+        folder = tmp_path / name
+        folder.mkdir()
+        sides.append(_uv_project(folder, _app()))
+        with open(folder / "pyproject.toml", "a", encoding="utf-8") as f:
+            f.write(settings)
+    diff_main([*sides, *LINUX_MUSL, "--json"])
+    assert "build_settings" not in json.loads(capsys.readouterr().out)
+    monkeypatch.setenv(lockdown.ACTION_VARIABLE, "1")
+    diff_main([*sides, *LINUX_MUSL, "--json"])
+    found = json.loads(capsys.readouterr().out)["build_settings"]
+    assert found["old"]["no-build"] is None and found["new"]["no-build"] is True
+
+
 def _poetry_package(name, version, files=(), source=None):
     text = f'[[package]]\nname = "{name}"\nversion = "{version}"\ndescription = ""\noptional = false\n'
     text += 'python-versions = ">=3.9"\ngroups = ["main"]\n'

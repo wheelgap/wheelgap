@@ -361,6 +361,8 @@ def test_a_dry_run_writes_nothing_and_shows_the_issue(watch):
         ({"WHEELGAP_DRY_RUN": "1"}, "dry-run must be true or false"),
         ({"WHEELGAP_COMPARE_TO": "base"}, "watch can't be combined with compare-to"),
         ({"WHEELGAP_DIST": "dist"}, "watch can't be combined with dist"),
+        ({"WHEELGAP_LOCKDOWN": "true"}, "watch can't be combined with lockdown"),
+        ({"WHEELGAP_LOCKDOWN": "True"}, "watch can't be combined with lockdown"),
         ({"WHEELGAP_EVENT": "pull_request"}, "not on pull requests"),
         ({"WHEELGAP_EVENT": "pull_request_target"}, "not on pull requests"),
         ({"WHEELGAP_ARGS": f"{ARGS} --json"}, "args can't set --json"),
@@ -428,8 +430,15 @@ def test_an_apps_login_reads_only_its_own_issues(watch):
 def test_the_action_routes_watch_to_its_own_step():
     text = (ROOT / "action.yml").read_text(encoding="utf-8")
     assert "      if: inputs.watch != 'false' && inputs.watch != ''\n" in text
-    assert "      if: inputs.compare-to == '' && (inputs.watch == 'false' || inputs.watch == '')\n" in text
-    assert "      if: inputs.compare-to != '' && (inputs.watch == 'false' || inputs.watch == '')\n" in text
+    # The check and compare steps stand aside for watch (and watch refuses compare-to and lockdown).
+    assert (
+        "      if: inputs.compare-to == '' && (inputs.lockdown == 'false' || inputs.lockdown == '')"
+        " && (inputs.watch == 'false' || inputs.watch == '')\n"
+    ) in text
+    assert (
+        "      if: (inputs.compare-to != '' || (inputs.lockdown != 'false' && inputs.lockdown != ''))"
+        " && (inputs.watch == 'false' || inputs.watch == '')\n"
+    ) in text
     assert '      run: bash -eo pipefail "$GITHUB_ACTION_PATH/scripts/action_watch_step.sh"\n' in text
 
 
