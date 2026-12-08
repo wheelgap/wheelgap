@@ -120,6 +120,9 @@ wheelgap pixi.lock --environment test -p 3.13 -t linux-x86_64,macos-arm64
 # No lockfile? Check packages directly (latest version, or pin one)
 wheelgap psycopg2 uvloop numpy==2.3.4 -t windows,win-arm64
 
+# Someone else's project, straight from GitHub, at a branch, tag or commit (after 0.19.0)
+wheelgap gh:ray-project/ray -p 3.15
+
 # ...and everything they install too, with the path to each gap
 wheelgap mcp==2.3.0 --deps -t win-arm64 --explain
 

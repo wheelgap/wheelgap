@@ -9,6 +9,7 @@ wheelgap                          # the current directory: its lockfile, or what
 wheelgap uv.lock                  # one file
 wheelgap services/api services/worker   # the same for each directory
 wheelgap psycopg2 numpy==2.3.4    # package names, with or without a version
+wheelgap gh:ray-project/ray -p 3.15   # a public GitHub repository, without cloning it (after 0.19.0)
 ```
 
 | input | read without network? | dependency path in `--explain` |
@@ -763,6 +764,41 @@ doesn't read `[tool.uv.pip]` `exclude-newer` either): their packages are checked
 
 A file without a valid PyPI `upload_time_iso_8601` makes its package unknown rather than being assumed old enough.
 wheelgap reads upload times only from PyPI's JSON API, so under `--index-url` a package with a cutoff is unknown.
+
+## A GitHub repository
+
+**After 0.19.0.** `gh:OWNER/NAME` checks a public GitHub repository without cloning it, and `gh:OWNER/NAME@REF` the
+branch, tag or commit `REF`:
+
+```bash
+wheelgap gh:ray-project/ray -p 3.15
+wheelgap gh:OWNER/NAME@COMMIT -p 3.15 -t linux-x86_64,macos-arm64
+```
+
+wheelgap asks GitHub which commit the ref names (the default branch when there's no `@REF`), lists the repository's
+root at that commit, and downloads the files [`wheelgap DIR`](#which-file-is-read) reads there into a fresh temporary
+folder: the lockfiles, `pyproject.toml`, the requirements files `wheelgap DIR` reads under other names (with those in
+`requirements/`), and `uv.toml`, `pdm.toml`, `.python-version`, `setup.py` and `setup.cfg` beside them. It then
+checks that folder exactly as `wheelgap DIR` checks a checkout, and removes it. The
+[repo checker](https://wheelgap.github.io/tracker/check/) picks a repository's file by `wheelgap DIR`'s rules too.
+The Pythons and platforms come from `-p` and `-t`, else from the repository's `[tool.wheelgap]` and `.python-version`,
+as for a checkout; its CI files aren't read, so pass `-t` for the platforms it ships to. A note on stderr names the
+commit and the files, and `--json` has them under `github`:
+
+```json
+"github": {"repo": "OWNER/NAME", "ref": "main", "commit": "2812c0c25701604a52158dd5e278ad3b21bbf1dd", "files": ["pyproject.toml", "uv.lock"]}
+```
+
+- It sends no token, so only public repositories can be read. That's 3 or 4 requests to GitHub's API per check
+  (the repository, the commit, the root's file list, and `requirements/` when there is one), against GitHub's limit of
+  60 an hour for requests without a token; the files come from `raw.githubusercontent.com`.
+- The files are data: nothing in them runs. What the root alone can't answer for sure exits 2 with a message, never a
+  pass: no input at the root (one only a subfolder has), a file with nothing to check, a requirements file that
+  includes a file that wasn't downloaded (from another folder) or one outside the repository, a symlink, and a
+  `[tool.wheelgap]` that sets `index-url` or `pyodide-lock`. Clone the repository to check those.
+- It's checked on its own: no other input, and not with `--offline`, `--dist`, `--dockerfile`, `--from-log`,
+  `--suggest-targets`, `--list-targets` or `--write`.
+- A file or folder here named like it (`gh:acme`) is still read as that file or folder.
 
 ## Package names
 

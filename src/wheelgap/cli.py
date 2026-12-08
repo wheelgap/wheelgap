@@ -12,6 +12,7 @@ import platform
 import re
 import sys
 import sysconfig
+import tempfile
 import tomllib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -22,7 +23,7 @@ from packaging.markers import InvalidMarker, Marker
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name
 
-from . import __version__, cache, condaforge, fix, gapwheels, lockdown, origin, piwheels, pypi, pytorch, share
+from . import __version__, cache, condaforge, fix, gapwheels, ghrepo, lockdown, origin, piwheels, pypi, pytorch, share
 from . import cutoff as upload_cutoffs
 from . import notes as tracker
 from . import suggest as release_suggest
@@ -1211,6 +1212,7 @@ def report_json(
     from_log_notes: list[dict[str, str]] | None = None,
     lockdown_plan: dict[str, object] | None = None,
     tracker_urls: dict[int, str] | None = None,
+    github: dict[str, object] | None = None,
 ) -> str:
     multi_py = len({t.python for t in targets}) > 1
     gaps = [r for r in rows if not r.ok]
@@ -1355,6 +1357,10 @@ def report_json(
         report["from_log_notes"] = from_log_notes
     if lockdown_plan is not None:  # --lockdown: the settings, and what they allow or can't
         report["lockdown"] = lockdown_plan
+    if github is not None:  # gh:OWNER/NAME: the repository, the commit read and the files fetched from its root
+        report["github"] = github
+        for entry in directory_inputs or []:  # the folder was a temporary one, gone by now
+            entry["directory"] = f"gh:{github['repo']}@{github['commit']}"
     return json.dumps(report, indent=2)
 
 
@@ -2539,6 +2545,57 @@ def _main(argv: list[str], project: Path | None = None) -> int:
         argv = [*argv[1:], "--lockdown"]
     parser = make_parser()
     args = parser.parse_args(argv)
+    if any(ghrepo.is_spec(item) for item in args.inputs):
+        return github_run(parser, args, project)
+    return _check(parser, args, project)
+
+
+def github_run(parser: argparse.ArgumentParser, args: argparse.Namespace, project: Path | None) -> int:
+    """`wheelgap gh:OWNER/NAME[@REF]`: fetch the root files `wheelgap DIR` reads into a temporary folder (ghrepo.py),
+    check that folder as `wheelgap DIR` would, and remove it."""
+    spec = next(item for item in args.inputs if ghrepo.is_spec(item))
+    if len(args.inputs) > 1:
+        parser.error(f"{spec} is checked on its own: pass no other input with it")
+    given = [
+        flag
+        for flag, used in (
+            ("--offline", args.offline),
+            ("--dist", bool(args.dist)),
+            ("--dockerfile", args.dockerfile),
+            ("--from-log", args.from_log is not None),
+            ("--suggest-targets", args.suggest_targets is not None),
+            ("--list-targets", args.list_targets),
+            ("--write", args.write),
+        )
+        if used
+    ]
+    if given:
+        why = " (it sends no request, and gh: reads the repository from GitHub)" if given[0] == "--offline" else ""
+        parser.error(f"{spec} can't be used with {', '.join(given)}{why}")
+    try:
+        ghrepo.parse(spec)
+    except ghrepo.GitHubError as e:
+        parser.error(str(e))
+    with tempfile.TemporaryDirectory(prefix="wheelgap-gh-") as folder:
+        root = Path(folder) / "repo"
+        try:
+            fetched = ghrepo.fetch(spec, root)
+        except ghrepo.GitHubError as e:
+            print(f"wheelgap: error: {e}", file=sys.stderr)
+            return input_error_json(e) if args.json else 2
+        # Always said, --quiet or not: it is what the answer is about.
+        print(
+            f"wheelgap: note: {spec}: {fetched.repo} at commit {fetched.commit} ({fetched.ref}); "
+            f"fetched {', '.join(fetched.files)}",
+            file=sys.stderr,
+        )
+        args.inputs = [str(root)]
+        args.github = fetched.json()
+        with contextlib.redirect_stderr(ghrepo.Relabel(sys.stderr, root)):
+            return _check(parser, args, project)
+
+
+def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: Path | None) -> int:
     if args.json and args.markdown:
         parser.error("--json and --markdown can't be used together")
     if args.lockdown and args.markdown:
@@ -4133,6 +4190,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                     lockdown_plan, len({t.python for t in targets}) > 1, fix_cells, args.lockdown_format
                 ),
                 tracker_urls=tracker_urls,
+                github=getattr(args, "github", None),
             )
         )
         return code
