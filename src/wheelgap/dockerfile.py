@@ -240,6 +240,7 @@ class UnknownImageError(DockerfileError):
 
     line: int | None = None
     image: str | None = None
+    stage_line: int | None = None  # as ImageTarget.stage_line
 
 
 class HeredocSyntaxError(UnknownImageError):
@@ -273,6 +274,8 @@ class ImageTarget:
     python_patch: str | None = field(default=None, compare=False)
     # The image as the FROM names it, without a digest (python:3.9.1-slim), for notes that quote it.
     image: str | None = field(default=None, compare=False)
+    # With a --dockerfile-target stage: the line of that stage's FROM.
+    stage_line: int | None = field(default=None, compare=False)
 
     @property
     def python_spec(self) -> str:
@@ -1016,6 +1019,44 @@ def _split_from_as_written(args: str) -> str | None:
         return None
 
 
+def _target_froms(froms: list[tuple[int, str]], target: str) -> list[tuple[int, str]]:
+    """The FROM instructions up to and including the stage `docker build --target TARGET` builds, which then stands
+    in for the final stage: nothing after it is read. As BuildKit's findStateByName does (dockerfile2llb/convert.go
+    at commit cedaeca8850a2bb536bbd1db72419f3cf491bdb5), TARGET matches a stage's `AS name` case-insensitively, and
+    an unnamed stage can't be chosen. Names are read as written: BuildKit doesn't expand build arguments in them.
+    A name used by two stages is an error, since wheelgap can't be sure which one the build picks.
+    https://github.com/moby/buildkit/blob/cedaeca8850a2bb536bbd1db72419f3cf491bdb5/frontend/dockerfile/dockerfile2llb/convert.go
+    """
+    wanted = target.lower()
+    names: list[str] = []
+    matches: list[int] = []
+    unread: DockerfileError | None = None  # the first FROM whose name can't be read
+    for index, (_, args) in enumerate(froms):
+        try:
+            stage = _split_from(args)[2]
+        except DockerfileError as e:
+            unread = unread or e
+            continue
+        if stage is None:
+            continue
+        if stage == wanted:
+            matches.append(index)
+        if stage not in names:
+            names.append(stage)
+    if len(matches) > 1:
+        lines = " and ".join(str(froms[index][0]) for index in matches)
+        raise DockerfileError(
+            f"--dockerfile-target {target}: two stages are named {wanted} (lines {lines}), so which one the build "
+            "picks isn't certain; rename one"
+        )
+    if not matches:
+        if unread is not None:  # that FROM may be the stage asked for
+            raise unread
+        known = f"the stages are {', '.join(names)}" if names else "the Dockerfile has no named stages"
+        raise DockerfileError(f"--dockerfile-target {target}: no stage is named {wanted} ({known})")
+    return froms[: matches[0] + 1]
+
+
 def _stage_chain(froms: list[tuple[int, str]], global_args: _GlobalArgs) -> list[int]:
     """The FROM lines of the stages the final image is made of, the base stage first: the final stage, the stage it
     is built FROM, and so on back to the stage built FROM an image. A stage is found by its name as _final_from
@@ -1071,15 +1112,20 @@ def final_from(text: str) -> tuple[str, str | None, int]:
 
 
 def _final_from(
-    text: str, build_args: Mapping[str, str] | None = None, *, as_116: bool = False
+    text: str, build_args: Mapping[str, str] | None = None, *, as_116: bool = False, target: str | None = None
 ) -> tuple[str, str | None, int, dict[str, str], _GlobalArgs]:
     """final_from, plus the global ARG defaults that FROM used. Build arguments are expanded in every FROM, as
     Docker does, but one wheelgap can't expand is an error only in the FROM that names the final image: an
-    earlier stage built `--platform=$BUILDPLATFORM` doesn't change the image the last stage runs on."""
+    earlier stage built `--platform=$BUILDPLATFORM` doesn't change the image the last stage runs on. With `target`,
+    the stage of that name is the final one (_target_froms), and the FROM lines after it aren't read."""
     stages: dict[str, tuple[str, str | None, int, dict[str, str]]] = {}
     lines, global_args = _parse_froms(text, build_args, as_116=as_116)
     if not lines:
         raise DockerfileError("no FROM line found")
+    after: list[tuple[int, str]] = []  # the FROM lines after a `target` stage
+    if target is not None:
+        kept = _target_froms(lines, target)
+        lines, after = kept, lines[len(kept) :]
     errors: dict[int, UnknownImageError] = {}
 
     def split(number: int, args: str) -> tuple[str, str | None, str | None, dict[str, str]]:
@@ -1098,6 +1144,11 @@ def _final_from(
             used = base_used | used  # an ARG naming the stage changes the image too
         if stage:
             stages[stage] = (image, platform, number, used)
+    # BuildKit parses every stage and expands every FROM before it picks the target (toDispatchState in
+    # dockerfile2llb/convert.go), so a FROM after the target that it rejects (an invalid stage name, an unknown flag)
+    # still fails the build: the same errors as without `target`, though the image isn't read.
+    for number, args in after:
+        split(number, args)
     number, args = lines[-1]
     image, platform, _, used = split(number, args)
     if (base := stages.get(image)) is not None:
@@ -1211,19 +1262,25 @@ def parse_image(image: str, platform: str | None = None) -> ImageTarget:
     return ImageTarget(python, f"{family}-{arch}", glibc, musl, python_patch=patch, image=image)
 
 
-def read_dockerfile(path: Path, build_args: Mapping[str, str] | None = None) -> ImageTarget:
+def read_dockerfile(path: Path, build_args: Mapping[str, str] | None = None, target: str | None = None) -> ImageTarget:
     """The image of the Dockerfile's final stage. build_args are `--build-arg NAME=VALUE` values, read as Docker
     reads them: one replaces the default of the global ARG it names (or gives it a value), and one no global ARG
-    declares is left out of FROM (ImageTarget.undeclared_args)."""
+    declares is left out of FROM (ImageTarget.undeclared_args). `target` is a `docker build --target` stage name:
+    that stage is read as the final one, and ImageTarget.stage_line is its FROM line."""
     try:
         text = path.read_bytes().decode("utf-8-sig")
     except UnicodeDecodeError as e:
         byte = f"0x{e.object[e.start]:02x}"
         raise DockerfileError(f"{path}: not UTF-8 (byte {byte} at offset {e.start}), pass -p/-t instead") from None
     number = None
+
+    def stage_line() -> int | None:
+        """The FROM line of the `target` stage, once _final_from has found it."""
+        return None if target is None else _target_froms(_parse_froms(text, build_args)[0], target)[-1][0]
+
     try:
-        image, platform, number, used, global_args = _final_from(text, build_args)
-        target = parse_image(image, platform)
+        image, platform, number, used, global_args = _final_from(text, build_args, target=target)
+        found = parse_image(image, platform)
     except HeredocSyntaxError as e:  # raised before any FROM is chosen, so it names its own line
         located = HeredocSyntaxError(f"{path}:{e.line}: {e}")
         located.line = e.line
@@ -1231,7 +1288,7 @@ def read_dockerfile(path: Path, build_args: Mapping[str, str] | None = None) -> 
         # -p and -t stand in only for how the heredoc is read. Read the file again as docker/dockerfile 1.16 does,
         # for the final image's tag (the Alpine (musl) note) and an error in the image that reading names.
         try:
-            image, platform, number, _, _ = _final_from(text, build_args, as_116=True)
+            image, platform, number, _, _ = _final_from(text, build_args, as_116=True, target=target)
         except DockerfileError:
             # An unknown stage, or an error in reading the instructions (an unterminated heredoc): the old frontend
             # may read those lines another way (`RUN echo hi << EOF` under 1.4 has no heredoc), so the refusal stands.
@@ -1250,13 +1307,23 @@ def read_dockerfile(path: Path, build_args: Mapping[str, str] | None = None) -> 
         error = UnknownImageError(f"{path}: {e}")
         error.line = e.line if e.line is not None else number
         error.image = image if number is not None else None
+        try:
+            error.stage_line = stage_line()
+        except DockerfileError:
+            pass
         raise error from None
     except DockerfileError as e:
         where = f"{path}:{number}" if number is not None and str(e).startswith("FROM scratch") else path
         raise DockerfileError(f"{where}: {e}") from None
     given = frozenset(name for name in used if name in (build_args or {}))
     undeclared = tuple(name for name in build_args or {} if name not in global_args.declared)
-    return replace(target, build_args=tuple(used.items()), given_args=given, undeclared_args=undeclared)
+    return replace(
+        found,
+        build_args=tuple(used.items()),
+        given_args=given,
+        undeclared_args=undeclared,
+        stage_line=stage_line(),
+    )
 
 
 # --dockerfile-inputs: the requirements files the final stage installs, read from a strict subset of instructions
@@ -5212,8 +5279,12 @@ def dockerfile_requirements(
     report: InputsReport | None = None,
     pythons: Sequence[str] | None = None,
     line_files: dict[Path, tuple[Path, ...]] | None = None,
+    target: str | None = None,
 ) -> list[tuple[int, Path]]:
     """(line, requirements file) for each `pip install -r FILE` the RUN lines of the Dockerfile's final stage run.
+
+    `target` is a `docker build --target` stage name: that stage is read as the final one (_target_froms), and no
+    instruction after it is read, though the whole file is still parsed, as Docker parses it.
 
     The answer is the packages of the install lines wheelgap can read, not everything the image holds. FILE is
     followed back through the WORKDIR and COPY instructions before it to a file in the build context, taken to be the
@@ -5283,6 +5354,7 @@ def dockerfile_requirements(
             report=report,
             pythons=tuple(pythons) if pythons is not None else None,
             line_files=line_files,
+            target=target,
         )
     except DockerfileError as e:
         number, _, message = str(e).removeprefix("line ").partition(": ")
@@ -5334,6 +5406,7 @@ def _dockerfile_requirements(
     report: InputsReport | None = None,
     pythons: tuple[str, ...] | None = None,
     line_files: dict[Path, tuple[Path, ...]] | None = None,
+    target: str | None = None,
 ) -> list[tuple[int, Path]]:
     df_dir = dockerfile_dir if dockerfile_dir is not None else context
     try:
@@ -5367,6 +5440,10 @@ def _dockerfile_requirements(
                 )
     if not froms:
         raise DockerfileError("no FROM line found")
+    # Where each stage's instructions end: at the next FROM, the ones after a --dockerfile-target stage included.
+    from_lines = {number for number, _ in froms}
+    if target is not None:
+        froms = _target_froms(froms, target)
     final_line = froms[-1][0]
     image_read = True  # an official python image, whose own Python is in /usr/local/bin
     official = False  # the official python image: no WORKDIR of its own
@@ -5375,7 +5452,7 @@ def _dockerfile_requirements(
     image_python: str | None = None  # the final image's own Python, when its image is read
     try:
         # The errors plain --dockerfile gives for the FROM lines come first.
-        base_image, base_platform, _, _, _ = _final_from(text, build_args)
+        base_image, base_platform, _, _, _ = _final_from(text, build_args, target=target)
         try:
             final_image = parse_image(base_image, base_platform)
             image_python = final_image.python_spec
@@ -5386,7 +5463,6 @@ def _dockerfile_requirements(
     except UnknownImageError:
         image_read = False  # the caller has -p/-t for an image wheelgap can't read (it raised this error otherwise)
     chain = _stage_chain(froms, global_args)
-    from_lines = {number for number, _ in froms}
     starts = {number: index for index, (number, _) in enumerate(instructions) if number in from_lines}
     ends = sorted(starts.values())
     # The instructions of each stage of the chain, the base stage first, with a None where a stage starts.
@@ -6658,9 +6734,9 @@ def _dockerfile_requirements(
             where = ", ".join(str(line) for line, _ in report.copied)
             unseen = f" (it copies files from another stage or image, which may hold some: line {where})"
         stages = "" if len(chain) == 1 else f", like the {len(chain) - 1} it builds on,"
+        stage = "the final stage" if target is None else f"stage {target.lower()}"
         raise DockerfileError(
-            f"the final stage (line {final_line}){stages} has no `RUN pip install` that --dockerfile-inputs can read"
-            + unseen
+            f"{stage} (line {final_line}){stages} has no `RUN pip install` that --dockerfile-inputs can read" + unseen
         )
     if constraints is not None:
         constraints.update(used_constraints)

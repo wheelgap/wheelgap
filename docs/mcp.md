@@ -248,6 +248,7 @@ leaving the argument out. Other inputs (requirements files, `Pipfile.lock`, `pyl
 | `path` | string | the Dockerfile's folder | Absolute path or `file://` URI of the lockfile or project directory. Not with `inputs: true`. |
 | `inputs` | boolean | `false` | Check the requirements files the Dockerfile's final stage installs with `RUN pip install -r FILE`, instead of a lockfile, as `--dockerfile-inputs` does. |
 | `context` | string | the Dockerfile's folder | With `inputs: true`, absolute path or `file://` URI of the folder the build context starts from, as `--dockerfile-context DIR` (for `docker build -f docker/Dockerfile .`, the folder that `.` is). |
+| `target` | string | the last stage | The stage the build builds, as `docker build --target STAGE` (or `target:` in a compose file) names it, as `--dockerfile-target STAGE`: that stage is read instead of the last one, and nothing after it is. The result's `image` then has its `stage`. |
 | `build_args` | object (string values) | `{}` | The build's `--build-arg` values, e.g. {'PYTHON_VERSION': '3.13'}: each replaces the default of the global ARG it names, as in docker build. |
 | `targets` | array of strings | the image's platform | Platforms to check instead of the image's, e.g. ['linux/arm64'] (with an Alpine image, Docker platforms mean musl). |
 | `fix` | boolean | `false` | Also return `gap_wheels`: the gaps a wheel on wheelgap's [gap wheel index](https://wheelgap.github.io/wheels/) fills, as `--fix` does. One request to wheelgap.github.io that names no package. Also each gap's `fix` (a newer release with the wheel first), with one pypi.org request per gap package from PyPI. See [Gap wheels](#gap-wheels-fix). |
@@ -525,6 +526,133 @@ server instead, put it under `mcpServers` in `~/.gemini/settings.json` (or a pro
 ```
 
 Docs: [Gemini CLI extensions](https://geminicli.com/docs/extensions/).
+
+## Zed
+
+Open **Settings** > **AI** > **MCP Servers**, click **Add Server** and choose
+**Add Local Server**, or run `zed: open settings file` and add `wheelgap` under
+`context_servers` (keep any servers already there):
+
+```json
+{
+  "context_servers": {
+    "wheelgap": {
+      "command": "uvx",
+      "args": ["--from", "wheelgap", "wheelgap-mcp"],
+      "env": {}
+    }
+  }
+}
+```
+
+Back in **Settings** > **AI** > **MCP Servers**, the dot next to `wheelgap`
+turns green ("Server is active") once it has started. Docs:
+[Zed MCP](https://zed.dev/docs/ai/mcp).
+
+## Windsurf (Devin Desktop)
+
+Windsurf is now called Devin Desktop. Its MCP servers live in
+`~/.config/devin/mcp_config.json` (`%APPDATA%\devin\mcp_config.json` on Windows)
+for every project, or in `.devin/mcp_config.json` in a project to share them with
+your team:
+
+```json
+{
+  "mcpServers": {
+    "wheelgap": {
+      "command": "uvx",
+      "args": ["--from", "wheelgap", "wheelgap-mcp"]
+    }
+  }
+}
+```
+
+Then open **Customize** > **MCPs** in the Agents window and refresh the
+**This computer** list to see `wheelgap`. Docs:
+[Devin Desktop MCP](https://docs.devin.ai/desktop/cascade/mcp) and its
+[config format](https://docs.devin.ai/cli/extensibility/mcp/configuration).
+
+## Cline
+
+In the Cline extension, click the **MCP Servers** icon at the top of the Cline
+panel, open the **Configure** tab and click **Configure MCP Servers**. That
+opens `cline_mcp_settings.json`; add `wheelgap` under `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "wheelgap": {
+      "command": "uvx",
+      "args": ["--from", "wheelgap", "wheelgap-mcp"],
+      "disabled": false
+    }
+  }
+}
+```
+
+With the Cline CLI, one command does it (its file is
+`~/.cline/data/settings/cline_mcp_settings.json`, or whatever
+`CLINE_MCP_SETTINGS_PATH` names):
+
+```bash
+cline mcp add wheelgap --yes -- uvx --from wheelgap wheelgap-mcp
+```
+
+`cline mcp` then lists the configured servers and whether each is enabled. Docs:
+[Cline MCP configuration](https://docs.cline.bot/mcp/configuring-mcp-servers).
+
+## JetBrains AI Assistant and Junie
+
+**AI Assistant:** open **Settings** > **Tools** > **AI Assistant** > **Model
+Context Protocol (MCP)**, click **Add**, choose **STDIO** and paste:
+
+```json
+{
+  "mcpServers": {
+    "wheelgap": {
+      "command": "uvx",
+      "args": ["--from", "wheelgap", "wheelgap-mcp"]
+    }
+  }
+}
+```
+
+Choose whether it's for every project or only this one, click **OK**, then
+**Apply** to start it. The **Status** column shows whether it connected, and
+clicking the status icon lists its tools.
+
+**Junie:** put the same JSON in `.junie/mcp/mcp.json` at the project root to
+share it with your team, or in `~/.junie/mcp/mcp.json` to have it in every
+project. Run `/mcp` in Junie: `wheelgap` should show as **Active**, and
+`/mcp wheelgap` lists its tools.
+
+Docs: [AI Assistant MCP](https://www.jetbrains.com/help/ai-assistant/mcp.html)
+and [Junie MCP](https://junie.jetbrains.com/docs/junie-cli-mcp-configuration.html).
+
+## Amp
+
+```bash
+amp mcp add wheelgap -- uvx --from wheelgap wheelgap-mcp
+```
+
+Or add it under `amp.mcpServers` in `~/.config/amp/settings.json` (every
+project) or `.amp/settings.json` (this project):
+
+```json
+{
+  "amp.mcpServers": {
+    "wheelgap": {
+      "command": "uvx",
+      "args": ["--from", "wheelgap", "wheelgap-mcp"]
+    }
+  }
+}
+```
+
+Amp won't run a server from a project's `.amp/settings.json` until you approve
+it: the CLI asks the first time, `amp mcp doctor` shows `awaiting approval`
+until then, and `amp mcp approve wheelgap` approves it. Docs:
+[Amp MCP](https://ampcode.com/docs/customize/mcp).
 
 ## Try it
 
