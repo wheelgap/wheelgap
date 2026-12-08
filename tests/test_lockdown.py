@@ -8,6 +8,7 @@ import os
 import stat
 import tomllib
 from codecs import BOM_UTF8
+from pathlib import Path
 
 import pytest
 from conftest import FAKE_INDEX
@@ -281,7 +282,14 @@ def test_requirements_without_their_dependencies_are_incomplete(capsys, fake_pyp
     "inputs,text,uv_settings,message",
     [
         (["uvproj/uv.lock", "uvproj/uv.lock"], None, None, "writes the settings for one input, not 2"),
-        (["poetryproj"], None, None, "for a project's uv.lock or a requirements file, not poetry.lock"),
+        (
+            ["pipenvproj"],
+            None,
+            None,
+            "a pylock.toml or a requirements file, not Pipfile.lock: what its installer can be told to refuse",
+        ),
+        (["pixiproj"], None, None, "not pixi.lock: what its installer can be told to refuse at install time"),
+        (["pdmproj"], None, None, "not pdm.lock: what its installer can be told to refuse at install time"),
         ([], "--only-binary :all:\nfixme==1.0\n", None, "it has --only-binary or --no-binary lines"),
         # Turned off explicitly, or naming only a package not in the lock: still settings the new keys would clash with.
         ([], None, "[tool.uv]\nno-build = false\n", "pyproject.toml sets no-build"),
@@ -1059,3 +1067,211 @@ def test_write_requirements_checks_what_pip_reads_before_replacing(
     assert code == 2 and not out and "--write can't safely edit this requirements file" in err
     assert reqs.read_bytes() == b"fastlib==2.0.0\npurewheel==3.1\n"
     assert set(tmp_path.iterdir()) == paths
+
+
+def _poetry_package(name, version, files=(), source=None):
+    text = f'[[package]]\nname = "{name}"\nversion = "{version}"\ndescription = ""\noptional = false\n'
+    text += 'python-versions = ">=3.9"\ngroups = ["main"]\n'
+    text += "files = [" + ", ".join(f'{{file = "{f}", hash = "sha256:00"}}' for f in files) + "]\n"
+    if source:
+        text += f"\n[package.source]\n{source}\n"
+    return text + "\n"
+
+
+def _poetry_project(tmp_path, *packages, poetry_toml=None):
+    (tmp_path / "poetry.lock").write_text(
+        '[metadata]\nlock-version = "2.1"\npython-versions = ">=3.9"\ncontent-hash = "00"\n\n' + "".join(packages),
+        encoding="utf-8",
+    )
+    if poetry_toml is not None:
+        (tmp_path / "poetry.toml").write_text(poetry_toml, encoding="utf-8")
+    return str(tmp_path / "poetry.lock")
+
+
+POETRY_LOCK = (
+    _poetry_package("SdistOnly", "1.0", ["SdistOnly-1.0.tar.gz"]),
+    _poetry_package("haswheel", "2.0", ["haswheel-2.0-py3-none-any.whl", "haswheel-2.0.tar.gz"]),
+    _poetry_package("localdir", "0.1", source='type = "directory"\nurl = "../localdir"'),
+    _poetry_package("gitdep", "0.1", source='type = "git"\nurl = "https://github.com/example/gitdep"'),
+    _poetry_package(
+        "urlwheel", "1.0", source='type = "url"\nurl = "https://example.com/urlwheel-1.0-py3-none-any.whl"'
+    ),
+)
+INTO_POETRY_TOML = (
+    "add these keys to the [installer] table in poetry.toml beside the lock (start the table if there isn't one; "
+)
+
+
+def test_poetry_lock_gets_poetry_toml_keys(capsys, tmp_path):
+    # Poetry 2.5.2 skips an sdist under only-binary = [":all:"] unless no-binary names the package (2.2.0 on), and
+    # builds directory, git, file and url packages whatever they say.
+    lock = _poetry_project(tmp_path, *POETRY_LOCK)
+    code, out, _ = run(capsys, "lockdown", lock, *LINUX_WIN, "--offline")
+    assert code == 0
+    assert INTO_POETRY_TOML + "Poetry 2.2.0 or later):\n\n" in out
+    # Poetry compares the list's names as written against canonical ones, so they're written canonical.
+    assert _settings(out) == 'only-binary = [":all:"]\nno-binary = ["sdistonly"]'
+    assert "  SdistOnly 1.0  builds on every target → allowed below\n" in out
+    assert "haswheel" not in out and "urlwheel" not in out
+    assert (
+        "Poetry builds a git, path or URL dependency whatever these keys say, so it isn't listed: localdir, gitdep."
+        in out
+    )
+    assert "Poetry 2.0 and 2.1 let only-binary's :all: win over a name in no-binary" in out
+    assert "POETRY_INSTALLER_ONLY_BINARY and POETRY_INSTALLER_NO_BINARY, where they're set" in out
+    assert "with its global settings, not poetry.toml's" in out
+    assert "wheelgap doesn't read poetry.toml's installer settings, so `wheelgap --fail-on missing` can't be" in out
+    assert "is the gate" not in out
+
+
+def test_poetry_lock_package_from_another_index_with_no_files_is_unknown(capsys, tmp_path):
+    # A source that gave Poetry no hashes leaves `files = []`, so the package isn't looked up. It still comes from an
+    # index, so only-binary covers it: it isn't one Poetry builds whatever the keys say, and whether it builds is
+    # unknown.
+    private = _poetry_package(
+        "corp-internal", "1.0", source='type = "legacy"\nurl = "https://pypi.corp.example/simple"\nreference = "corp"'
+    )
+    lock = _poetry_project(tmp_path, POETRY_LOCK[1], private)
+    code, out, _ = run(capsys, "lockdown", lock, *LINUX_WIN, "--offline")
+    assert code == 1
+    assert "! Not complete: couldn't look up corp-internal, so wheelgap can't say whether it builds." in out
+    assert "whatever these keys say" not in out
+    code, out, _ = run(capsys, "lockdown", lock, *LINUX_WIN, "--offline", "--json")
+    plan = json.loads(out)["lockdown"]
+    assert (plan["unknown"], plan["direct"]) == (["corp-internal"], [])
+
+
+def test_poetry_lock_with_nothing_to_build(capsys, tmp_path):
+    lock = _poetry_project(tmp_path, POETRY_LOCK[1])
+    code, out, _ = run(capsys, "lockdown", lock, *LINUX_WIN, "--offline")
+    assert code == 0 and _settings(out) == 'only-binary = [":all:"]'
+    assert INTO_POETRY_TOML + "Poetry 2.0.0 or later):" in out
+    assert "Poetry 1.x has no only-binary." in out and "2.0 and 2.1" not in out
+
+
+def test_poetry_lock_json(capsys, tmp_path):
+    lock = _poetry_project(tmp_path, *POETRY_LOCK)
+    code, out, _ = run(capsys, "lockdown", lock, *LINUX_WIN, "--offline", "--json")
+    data = json.loads(out)
+    _assert_matches_output_schema(data)
+    plan = data["lockdown"]
+    assert code == 0 and (plan["installer"], plan["file"], plan["table"]) == ("poetry", "poetry.toml", "[installer]")
+    assert plan["settings"] == 'only-binary = [":all:"]\nno-binary = ["sdistonly"]\n' and "command" not in plan
+    assert plan["direct"] == [{"name": "localdir", "source": "directory"}, {"name": "gitdep", "source": "git"}]
+    assert plan["narrowed"] is False
+    # A group selection checks only some of the lock, and the plan says so.
+    (tmp_path / "pyproject.toml").write_text("[tool.poetry.group.dev.dependencies]\n", encoding="utf-8")
+    code, out, _ = run(capsys, "lockdown", lock, *LINUX_WIN, "--offline", "--json", "--no-dev")
+    assert code == 0 and json.loads(out)["lockdown"]["narrowed"] is True
+
+
+@pytest.mark.parametrize(
+    "poetry_toml,message",
+    [
+        ('[installer]\nno-binary = ["x"]\n', "poetry.toml sets installer.no-binary"),
+        ("[installer]\nonly-binary = false\n", "poetry.toml sets installer.only-binary"),
+        ("not toml [", "poetry.toml sets installer.no-binary, installer.only-binary"),
+    ],
+)
+def test_poetry_lock_with_binary_settings_is_refused(capsys, tmp_path, poetry_toml, message):
+    # The check doesn't apply poetry.toml's settings, so a plan over them would be wrong.
+    lock = _poetry_project(tmp_path, *POETRY_LOCK, poetry_toml=poetry_toml)
+    code, out, err = run(capsys, "lockdown", lock, *LINUX_WIN, "--offline")
+    assert code == 2 and out == "" and message in err
+
+
+def test_poetry_lock_with_other_poetry_toml_settings(capsys, tmp_path):
+    lock = _poetry_project(tmp_path, *POETRY_LOCK, poetry_toml="[virtualenvs]\nin-project = true\n")
+    assert run(capsys, "lockdown", lock, *LINUX_WIN, "--offline")[0] == 0
+
+
+def _pylock(tmp_path, *entries):
+    (tmp_path / "pylock.toml").write_text('lock-version = "1.0"\ncreated-by = "pip"\n\n' + "".join(entries))
+    return str(tmp_path / "pylock.toml")
+
+
+def _pylock_package(name, version, *, sdist=True, wheels=(), extra=""):
+    text = f'[[packages]]\nname = "{name}"\nversion = "{version}"\n{extra}'
+    if sdist:
+        text += f'sdist = {{ url = "https://files.example/{name}-{version}.tar.gz", hashes = {{ sha256 = "00" }} }}\n'
+    if wheels:
+        items = ", ".join(f'{{ url = "https://files.example/{w}", hashes = {{ sha256 = "00" }} }}' for w in wheels)
+        text += f"wheels = [{items}]\n"
+    return text + "\n"
+
+
+PYLOCK = (
+    _pylock_package("sdistonly", "1.0"),
+    _pylock_package("haswheel", "2.0", wheels=["haswheel-2.0-py3-none-any.whl"]),
+    '[[packages]]\nname = "localdir"\ndirectory = { path = "../localdir" }\n\n',
+    '[[packages]]\nname = "gitdep"\n'
+    'vcs = { type = "git", url = "https://github.com/example/gitdep", commit-id = "0" }\n\n',
+    '[[packages]]\nname = "sdistarchive"\narchive = { url = "https://files.example/sdistarchive-1.0.tar.gz" }\n\n',
+    '[[packages]]\nname = "wheelarchive"\narchive = { path = "dist/wheelarchive-1.0-py3-none-any.whl" }\n\n',
+)
+PYLOCK_COMMAND = (
+    "pip install -r pylock.toml --only-binary :all: --no-binary gitdep --no-binary localdir --no-binary sdistarchive "
+    "--no-binary sdistonly"
+)
+
+
+def test_pylock_gets_an_install_command(capsys, tmp_path):
+    # pip 26.3 builds a directory, vcs or sdist archive entry under --only-binary :all:; uv 0.13.13 only when
+    # --no-binary names it. Both refuse sdistonly unless named, and pip only reads the options in this order.
+    lock = _pylock(tmp_path, *PYLOCK)
+    code, out, _ = run(capsys, "lockdown", lock, *LINUX_WIN, "--offline")
+    assert code == 0
+    assert (
+        "install from the lock's folder with these options, --only-binary :all: first (pip 26.3 or later; uv pip "
+        f"install -r takes the same options in either order):\n\n  {PYLOCK_COMMAND}\n\n"
+    ) in out
+    assert "  gitdep         built from its vcs source → allowed below\n" in out
+    assert "haswheel" not in out and "wheelarchive" not in out
+    assert (
+        "and uv pip only when a --no-binary option names it, so these are listed: gitdep, localdir, sdistarchive."
+        in out
+    )
+    assert "wheelgap doesn't read an install command's options" in out and "is the gate" not in out
+
+
+def test_pylock_json(capsys, tmp_path):
+    lock = _pylock(tmp_path, *PYLOCK)
+    code, out, _ = run(capsys, "lockdown", lock, *LINUX_WIN, "--offline", "--json")
+    data = json.loads(out)
+    _assert_matches_output_schema(data)
+    plan = data["lockdown"]
+    assert code == 0 and (plan["installer"], plan["file"], plan["table"]) == ("pip", "pylock.toml", None)
+    assert plan["command"] == PYLOCK_COMMAND
+    assert plan["settings"].splitlines()[:2] == ["--only-binary :all:", "--no-binary gitdep"]
+    assert {"name": "localdir", "version": None, "source": "directory"} in plan["allowed"]
+
+
+def test_pylock_source_tree_sharing_a_name_with_an_index_package_with_wheels_is_split(capsys, tmp_path):
+    lock = _pylock(
+        tmp_path,
+        _pylock_package(
+            "shared", "2.0", wheels=["shared-2.0-py3-none-any.whl"], extra="marker = \"sys_platform == 'linux'\"\n"
+        ),
+        '[[packages]]\nname = "shared"\nmarker = "sys_platform == \'win32\'"\ndirectory = { path = "../shared" }\n\n',
+    )
+    code, out, _ = run(capsys, "lockdown", lock, *LINUX_WIN, "--offline")
+    assert code == 1
+    assert "built from its directory source, and the index's shared has wheels → --no-binary goes by name" in out
+    assert "--no-binary shared" not in out
+
+
+@pytest.mark.parametrize("flag", ["--write", "--lockdown-format=env"])
+@pytest.mark.parametrize("kind", ["poetry", "pylock"])
+def test_poetry_and_pylock_are_print_only(capsys, tmp_path, flag, kind):
+    lock = _poetry_project(tmp_path, *POETRY_LOCK) if kind == "poetry" else _pylock(tmp_path, *PYLOCK)
+    before = (tmp_path / Path(lock).name).read_bytes()
+    code, out, err = run(capsys, "lockdown", lock, *LINUX_WIN, *(["--offline"] if flag != "--write" else []), flag)
+    assert code == 2 and out == ""
+    where = "poetry.toml" if kind == "poetry" else "the install command"
+    assert (
+        "takes a uv.lock, not"
+        if flag != "--write"
+        else f"--write takes a project's uv.lock or a requirements file: add what lockdown prints to {where} yourself"
+    ) in err
+    assert sorted(p.name for p in tmp_path.iterdir()) == [Path(lock).name]
+    assert (tmp_path / Path(lock).name).read_bytes() == before
