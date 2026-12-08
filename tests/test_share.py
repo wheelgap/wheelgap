@@ -10,15 +10,20 @@ from pathlib import Path
 import pytest
 
 from wheelgap import pypi, share
-from wheelgap.cli import main
+from wheelgap.cli import main, share_repo
 
 ROOT = Path(__file__).resolve().parent.parent
 CHECKER = "https://wheelgap.github.io/tracker/check/"
+PUBLIC = {"private": False, "default_branch": "main"}
 PLATFORMS = "linux-x86_64,linux-aarch64,musl-x86_64,musl-aarch64,macos-arm64,macos-x86_64,win-amd64,win-arm64"
 
 
 def git(folder: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(folder), *args], check=True, capture_output=True)
+
+
+def commit(folder: Path, *args: str) -> None:
+    git(folder, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", *args)
 
 
 @pytest.fixture
@@ -39,14 +44,18 @@ def github(monkeypatch):
 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
-    """A copy of the uvproj fixture as a git checkout, with origin set to `remote` (or no remote when None)."""
+    """A copy of the uvproj fixture as a git checkout, committed and fetched as origin/main, with origin set to
+    `remote` (or no remote when None)."""
 
     def make(remote: str | None = "https://github.com/Owner/Name.git") -> Path:
         work = tmp_path / "work"
         shutil.copytree(ROOT / "tests" / "fixtures" / "uvproj", work)
         git(work, "init", "-q")
+        git(work, "add", "-A")
+        commit(work, "-qm", "c")
         if remote is not None:
             git(work, "remote", "add", "origin", remote)
+            git(work, "update-ref", "refs/remotes/origin/main", "HEAD")
         monkeypatch.chdir(work)
         return work
 
@@ -75,7 +84,7 @@ def test_github_repo_reads_github_remotes(remote, repo):
 
 def test_share_prints_the_checker_link_for_a_public_repo(project, github, capsys):
     calls, answers = github
-    answers["https://api.github.com/repos/Owner/Name"] = {"private": False}
+    answers["https://api.github.com/repos/Owner/Name"] = PUBLIC
     project()
     assert main(["--share", "--exit-zero", "-p", "next", "-t", "all"]) == 0
     out = capsys.readouterr()
@@ -86,7 +95,7 @@ def test_share_prints_the_checker_link_for_a_public_repo(project, github, capsys
 @pytest.mark.parametrize("output", ["--markdown", "--json"])
 def test_share_with_json_or_markdown_prints_the_link_on_stderr(project, github, capsys, output):
     calls, answers = github
-    answers["https://api.github.com/repos/Owner/Name"] = {"private": False}
+    answers["https://api.github.com/repos/Owner/Name"] = PUBLIC
     project()
     assert main(["--share", output, "--exit-zero", "-p", "3.13", "-t", "linux-x86_64"]) == 0
     out = capsys.readouterr()
@@ -140,10 +149,45 @@ def test_share_never_asks_github_with_offline(project, github, capsys):
 @pytest.mark.parametrize("args", [["--dist", "dist"], ["--glibc", "2.28"], ["diff", "uv.lock", "uv.lock"]])
 def test_share_has_no_link_for_what_the_checker_cannot_repeat(project, github, capsys, args):
     calls, answers = github
-    answers["https://api.github.com/repos/Owner/Name"] = {"private": False}
+    answers["https://api.github.com/repos/Owner/Name"] = PUBLIC
     project()
     main(["--share", "--exit-zero", *args])
     out = capsys.readouterr()
     assert CHECKER not in out.out
     assert "can't be repeated on the checker page" in out.err
     assert not any(url.startswith("https://api.github.com/") for url in calls)  # the run's own PyPI lookups are not it
+
+
+@pytest.mark.parametrize("change", ["edit", "unpushed"])
+def test_share_has_no_link_when_the_file_is_not_the_one_on_the_default_branch(project, github, capsys, change):
+    _, answers = github
+    answers["https://api.github.com/repos/Owner/Name"] = PUBLIC
+    work = project()
+    lock = work / "uv.lock"
+    lock.write_text(lock.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    if change == "unpushed":
+        commit(work, "-qam", "c2")
+    assert main(["--share", "--exit-zero", "-p", "3.13", "-t", "linux-x86_64"]) == 0
+    out = capsys.readouterr()
+    assert CHECKER not in out.out
+    assert "isn't the same as on origin/main" in out.err
+
+
+def test_share_has_no_link_with_a_mirror_index(project, github, monkeypatch):
+    calls, _ = github
+    project()
+    monkeypatch.setenv("WHEELGAP_INDEX_URL", "https://mirror.example/pypi")
+    repo, _, why = share_repo(["-p", "3.13"])
+    assert repo is None
+    assert "WHEELGAP_INDEX_URL is set" in why
+    assert calls == []
+
+
+@pytest.mark.parametrize("item", ["nowheels==0.9", "lockdown"])
+def test_share_never_asks_github_for_an_input_that_is_not_a_file_here(project, github, item):
+    calls, _ = github
+    project()
+    repo, _, why = share_repo(["-p", "3.13", item])
+    assert repo is None
+    assert "isn't a file or folder here" in why
+    assert calls == []

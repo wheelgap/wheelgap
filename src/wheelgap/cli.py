@@ -2442,7 +2442,7 @@ def share_run(argv: list[str], project: Path | None) -> int:
     GitHub is asked before the run, so a run that can't be shared is never repeated."""
     rest = [arg for arg in argv if arg != "--share"]
     page_args = [arg for arg in rest if arg not in SHARE_OUTPUT_FLAGS]
-    repo, why = share_repo(page_args)
+    repo, branch, why = share_repo(page_args)
     if repo is None:
         code = _main(rest, project)
         print(f"wheelgap: note: --share: no link: {why}", file=sys.stderr)
@@ -2457,36 +2457,50 @@ def share_run(argv: list[str], project: Path | None) -> int:
         code = _main(rest, project)
         report = _json_report(page_args, project)  # a second run, for its targets and file; its notes are not repeated
     url = share.share_url(page_args, report, repo) if report is not None else None
-    if url is None:
+    if url is None or report is None:
         why = "the checker page can't repeat this run (its targets, input file or args)"
+        print(f"wheelgap: note: --share: no link: {why}", file=sys.stderr)
+        return code
+    if not share.same_as_branch(page_args, report, repo, branch):
+        why = (
+            f"the file checked isn't the same as on origin/{branch} (GitHub's default branch, as last fetched), "
+            "which the checker reads; commit and push it, or git fetch"
+        )
         print(f"wheelgap: note: --share: no link: {why}", file=sys.stderr)
         return code
     print(url, file=sys.stderr if "--json" in rest or "--markdown" in rest else sys.stdout)
     return code
 
 
-def share_repo(page_args: list[str]) -> tuple[str | None, str]:
-    """The github.com repository of the run's input, when GitHub says it's public, or (None, why there is no link).
-    Asks GitHub once, unauthenticated; nothing else is sent."""
+def share_repo(page_args: list[str]) -> tuple[str | None, str, str]:
+    """The github.com repository of the run's input and its default branch, when GitHub says it's public, or
+    (None, "", why there is no link). Asks GitHub once, unauthenticated; nothing else is sent."""
     if "--offline" in page_args:
-        return None, "--offline sends no request, and the link needs GitHub's answer about the repository"
+        return None, "", "--offline sends no request, and the link needs GitHub's answer about the repository"
     item = share.the_input(page_args)
     if item is None or not share.config_ok(item):
-        return None, "this run can't be repeated on the checker page (--dist, --dockerfile, diff or another flag)"
+        return None, "", "this run can't be repeated on the checker page (--dist, --dockerfile, diff or another flag)"
+    if not Path(item).exists():
+        return None, "", f"{item} isn't a file or folder here, and the checker page reads a file in the repository"
+    if os.environ.get("WHEELGAP_INDEX_URL"):
+        return None, "", "WHEELGAP_INDEX_URL is set, and the checker page reads PyPI"
     folder = Path(item) if Path(item).is_dir() else Path(item).parent
     remote = share.git(folder.resolve(), "config", "--get", "remote.origin.url")
     if not remote:
-        return None, "the input's folder has no git remote named origin"
+        return None, "", "the input's folder has no git remote named origin"
     repo = share.github_repo(remote)
     if repo is None:
-        return None, "origin isn't a github.com repository"
+        return None, "", "origin isn't a github.com repository"
     try:
         info = pypi.fetch_json(f"https://api.github.com/repos/{repo}", timeout=5.0, attempts=1)
     except Exception:  # best effort: a failed lookup means no link, never a failed run
-        return None, f"GitHub didn't answer for {repo}"
+        return None, "", f"GitHub didn't answer for {repo}"
     if not isinstance(info, dict) or info.get("private") is not False:
-        return None, f"{repo} is private, or GitHub didn't say it's public"
-    return repo, ""
+        return None, "", f"{repo} is private, or GitHub didn't say it's public"
+    branch = info.get("default_branch")
+    if not isinstance(branch, str) or not branch or ":" in branch or branch.startswith("-"):
+        return None, "", f"GitHub didn't name {repo}'s default branch"
+    return repo, branch, ""
 
 
 def _json_report(page_args: list[str], project: Path | None) -> dict | None:
@@ -2495,7 +2509,7 @@ def _json_report(page_args: list[str], project: Path | None) -> dict | None:
     try:
         with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(io.StringIO()):
             _main([*page_args, "--json"], project)
-    except SystemExit:  # a flag the run's parser refuses with --json
+    except (SystemExit, Exception):  # a flag the run's parser refuses with --json, or a failed run: no link
         return None
     return _parse_report(buffer.getvalue())
 

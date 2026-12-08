@@ -156,6 +156,23 @@ def repo_path(file: Path, repo: str) -> str | None:
     return path
 
 
+def same_as_branch(argv, report: dict, repo: str, branch: str) -> bool:
+    """--share: the file the run read is the one on `branch` of origin as last fetched (refs/remotes/origin/BRANCH),
+    which the checker page reads for a link with no ref=. So an edit not committed, a commit not pushed, a file on
+    another branch only, or one git doesn't track gives no link. Compared as git stores them (git hash-object)."""
+    item = the_input(argv)
+    file = checked_file(item, report) if item is not None else None
+    lock = repo_path(file, repo) if file is not None else None
+    if file is None or lock is None:
+        return False
+    root = git(file.resolve().parent, "rev-parse", "--show-toplevel")
+    if not root:
+        return False
+    theirs = git(Path(root), "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}:{lock}")
+    ours = git(Path(root), "hash-object", "--", lock)
+    return bool(theirs) and theirs == ours
+
+
 def targets(report: dict) -> tuple[list[str], list[str]] | None:
     """The Pythons and platforms, when the page keeps them all and the run checked each Python on each platform."""
     if report.get("ignored") or report.get("ignored_targets") or report.get("advisory"):
