@@ -63,7 +63,7 @@ from . import suggest as release_suggest
 from .api import Result, check_package, check_packages, make_targets, running_python
 from .check import EXPLAIN_LIMIT, Status
 from .dockerfile import DockerfileError, read_dockerfile
-from .fix import BUILD_TOOLS_ONLY, build_json
+from .fix import build_clause, build_json
 from .install_log import FIND_LINKS, LATEST_NOTE, NO_FAILURE, OTHER_INDEX, LogError, failed_builds, ran_on_pypy
 from .pyodide import PyodideLockError, load_pyodide_lock
 from .sources import Package, Source, SourceError, load_directory
@@ -582,8 +582,10 @@ TOOLS: list[dict[str, Any]] = [
             "where it builds from source, what to install there to build it (distro, command such as 'apk add "
             "--no-cache build-base', packages, needs, and distro_python: what the distro's own Python needs as well), "
             "from the [build-system] requires of its sdist, downloaded from PyPI; only what those prove (a compiler, "
-            "CMake, Rust): these are build tools only, and libraries the package links against (e.g. libxml2 and "
-            "libxslt for lxml) aren't named, and absent targets have no answer. A log that can't be read with "
+            "CMake, Rust), plus a BLAS/LAPACK library for scipy, whose build docs name one (on RHEL or Amazon "
+            "Linux a note says it's needed but not named): these are build tools, and other libraries the "
+            "package links against (e.g. libxml2 and libxslt for lxml) aren't named, and absent targets have no "
+            "answer. A log that can't be read with "
             "certainty is an error, never a guess: one that "
             "names no failed build, one where which version failed isn't clear, or one that installed from "
             "another index than PyPI or with --find-links, unless the server's WHEELGAP_INDEX_URL points to that "
@@ -1604,11 +1606,14 @@ def _explain_install_failure(args: dict[str, Any]) -> dict[str, Any]:
             out.update(_way_out(way))
         if builds is not None:
             info = builds.get(id(r))
-            found = {t: build.system_packages(info, t) for t, s in r.statuses.items() if info and s is Status.SOURCE}
+            found = {
+                t: build.system_packages(info, t, r.name) for t, s in r.statuses.items() if info and s is Status.SOURCE
+            }
             out["build_packages"] = {t.label(True): build_json(p) for t, p in found.items() if p is not None}
+            for p in found.values():  # once per wording: scipy's names a BLAS/LAPACK library too
+                if p is not None and (note := f"build_packages: {build_clause(p)}") not in notes:
+                    notes.append(note)
         packages.append(out)
-        if out.get("build_packages") and BUILD_TOOLS_ONLY not in "".join(notes):
-            notes.append(f"build_packages: {BUILD_TOOLS_ONLY}")
         if not on_pypy and (fits := [t.label(True) for t, status in r.statuses.items() if status is Status.WHEEL]):
             # As --from-log's note: a wheel for a checked target means the install didn't run there.
             notes.append(

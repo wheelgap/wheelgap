@@ -160,6 +160,7 @@ examples:
   wheelgap psycopg2 uvloop -t win-amd64    check packages without a lockfile
   wheelgap requirements.txt --json         machine-readable output for CI
   wheelgap -t alpine-arm64 --explain       show which wheels were rejected, and why
+  wheelgap init                            set up [tool.wheelgap] and a pull request gate workflow
 """
 
 
@@ -2550,6 +2551,12 @@ def _main(argv: list[str], project: Path | None = None) -> int:
             "wheelgap: note: reading ./diff as an input; for the comparison, run python -m wheelgap.diff",
             file=sys.stderr,
         )
+    # `wheelgap init [DIR]`: the config and the CI workflow (init.py), the same way, unless a file or folder here is
+    # called init.
+    if argv[:1] == ["init"] and not Path("init").exists():
+        from .init import main as init_main
+
+        return init_main(argv[1:])
     # `wheelgap lockdown ...`: --lockdown, the same way, unless a file or folder here is called lockdown.
     if argv[:1] == ["lockdown"] and not Path("lockdown").exists():
         argv = [*argv[1:], "--lockdown"]
@@ -3686,7 +3693,7 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
     # --dockerfile-inputs: a requirements file that `RUN uv pip install` installs follows uv's rules, not pip's, as
     # a uv.lock checked with --online does just above: uv checks only the lower bound of a file's Requires-Python,
     # so it installs a pin pip refuses (uv 0.13.1 installs sktime==0.20.0, Requires-Python <3.12,>=3.8, on Python
-    # 3.13; pip finds no matching distribution). Every requirement in such a file is pinned (dockerfile_requirements).
+    # 3.13; pip finds no matching distribution). A range there is picked by uv's rule too (pypi._uv_range_pick).
     for source, needed in zip(sources, needed_by_source, strict=True):
         if source.path in uv_files or id(source) in uv_named:
             restore_uv_python_files(needed, pythons)

@@ -270,7 +270,12 @@ rpds-py 0.27.0 on musl-armv7l: ● source
   reads as plain.)
 - With `--fix`, a gap with no fix on a Linux target that builds from source also says which distro packages provide
   those needs (only a Rust toolchain, CMake, a C/C++ compiler and a Fortran compiler are mapped, and a Fortran
-  compiler comes with a C/C++ compiler, since f2py's wrappers are C; `--explain` isn't needed for this):
+  compiler comes with a C/C++ compiler, since f2py's wrappers are C; `--explain` isn't needed for this). scipy also
+  gets `a BLAS/LAPACK library`, which no file in its sdist proves (it picks the library from a Meson option) but its
+  [build docs](https://github.com/scipy/scipy/blob/1ee04f3df45797f4dd61d74dd55e2807df1324d9/doc/source/dev/building/system_level.rst)
+  name: `libopenblas-dev liblapack-dev pkg-config` on Debian or Ubuntu and `openblas-dev pkgconf` on Alpine. On RHEL
+  or Amazon Linux no package is named, because `openblas-devel` is in CodeReady Linux Builder (PowerTools on RHEL 8),
+  which a fresh image doesn't enable, and the line says so instead of the usual closing clause:
 
   ```text
   No fix yet:
@@ -290,8 +295,8 @@ rpds-py 0.27.0 on musl-armv7l: ● source
   target Python's own package, such as `python3.12-devel`, otherwise), which is named for a Rust build too, since
   one can compile C through cffi as well (cryptography does). A distro's
   Rust can be older than a crate needs, so a Rust build also names [rustup](https://rustup.rs). It's "at least": these
-  are build tools only, and a library the build links to (libxml2 and libxslt for lxml, BLAS, OpenSSL, libffi) isn't
-  in `[build-system]` and isn't named. Nor is the distro's own build of the package (`apk add py3-numpy`) suggested,
+  are build tools only (plus scipy's BLAS/LAPACK library), and any other library the build links to (libxml2 and
+  libxslt for lxml, OpenSSL, libffi) isn't in `[build-system]` and isn't named. Nor is the distro's own build of the package (`apk add py3-numpy`) suggested,
   since it installs for the distro's Python only. `--json --fix` gives the same as `build_packages` in the cell's
   [`fix`](#fix).
 - With `--json --explain --build-info`, each package gets `build_requires`: the same requirements, normalized

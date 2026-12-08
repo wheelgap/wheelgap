@@ -34,7 +34,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from . import cache, gapwheels, pypi
-from .build import RUST, BuildInfo, SystemPackages, system_packages
+from .build import BLAS, RUST, BuildInfo, SystemPackages, system_packages
 from .check import (
     ABI3_ON_FREETHREADED,
     Row,
@@ -605,7 +605,7 @@ def with_build(cells: list[Cell], build_info: dict[int, BuildInfo]) -> list[Cell
     for c in cells:
         info = build_info.get(id(c.row.package))
         if info is not None and _buildable(c):
-            c = replace(c, build=system_packages(info, c.target))
+            c = replace(c, build=system_packages(info, c.target, c.row.package.name))
         out.append(c)
     return out
 
@@ -2108,6 +2108,26 @@ def _none_line(name: str, pinned: str, cs: list[Cell], multi_py: bool, ask: str 
 BUILD_TOOLS_ONLY = (
     "these are build tools only: libraries the package links against (e.g. libxml2 and libxslt for lxml) aren't named"
 )
+# The same, for a line that names a BLAS/LAPACK library too (build.LINKS: scipy).
+BUILD_TOOLS_AND_BLAS = (
+    "these are build tools and a BLAS/LAPACK library: other libraries the package links against (e.g. libxml2 and "
+    "libxslt for lxml) aren't named"
+)
+
+# The same, where the package needs a BLAS/LAPACK library (scipy) but the distro has no command for it that works in a
+# fresh image (RHEL and Amazon Linux: openblas-devel is in CodeReady Linux Builder, PowerTools on RHEL 8).
+BUILD_TOOLS_BLAS_UNNAMED = (
+    "these are build tools only: it also needs a BLAS/LAPACK library, which isn't named here because openblas-devel "
+    "is in CodeReady Linux Builder (PowerTools on RHEL 8), which a fresh image doesn't enable; other libraries the "
+    "package links against (e.g. libxml2 and libxslt for lxml) aren't named either"
+)
+
+
+def build_clause(packages: SystemPackages) -> str:
+    """What a build_packages answer leaves out."""
+    if BLAS in packages.unnamed:
+        return BUILD_TOOLS_BLAS_UNNAMED
+    return BUILD_TOOLS_AND_BLAS if BLAS in packages.needs else BUILD_TOOLS_ONLY
 
 
 def build_text(packages: SystemPackages, labels: str, code: Callable[[str], str] = _plain) -> str:
@@ -2122,7 +2142,7 @@ def build_text(packages: SystemPackages, labels: str, code: Callable[[str], str]
         extra.append(f"and {' '.join(map(code, packages.distro_python))} with the distro's own Python")
     if RUST in packages.needs:
         extra.append("or rustup from https://rustup.rs where the distro's Rust is older than the package needs")
-    return text + (f" ({'; '.join(extra)})" if extra else "") + f"; {BUILD_TOOLS_ONLY}"
+    return text + (f" ({'; '.join(extra)})" if extra else "") + f"; {build_clause(packages)}"
 
 
 def _build_lines(cs: list[Cell], multi_py: bool, code: Callable[[str], str]) -> list[str]:
