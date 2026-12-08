@@ -344,9 +344,10 @@ def test_check_project_share_url_for_a_public_repo(checkout, gap_wheels):
         ("no_dev", {"no_dev": True}, False),
         ("pyodide", {"targets": ["pyodide"]}, False),
         ("patch", {"python": "3.13.1"}, False),
+        ("mirror", {}, False),
     ],
 )
-def test_check_lockfile_share_url_is_null_where_share_gives_no_link(checkout, case, arguments, asks):
+def test_check_lockfile_share_url_is_null_where_share_gives_no_link(checkout, monkeypatch, case, arguments, asks):
     """A private, local or non-repeatable check: null, in the cases `wheelgap --share` prints a note instead, and
     GitHub is asked only when its answer could give a link."""
     files = {"pyproject.toml": '[tool.wheelgap]\nglibc = "2.28"\n'} if case == "config" else None
@@ -354,6 +355,8 @@ def test_check_lockfile_share_url_is_null_where_share_gives_no_link(checkout, ca
         case, "git@github.com:Owner/Name.git"
     )
     folder = checkout(files, remote)
+    if case == "mirror":  # the page reads PyPI, so a run against a mirror isn't the check it would repeat
+        monkeypatch.setenv("WHEELGAP_INDEX_URL", "https://mirror.example.com/pypi")
     if case == "private":
         checkout.answers[GITHUB_API] = {"private": True, "default_branch": "main"}
     elif case == "no answer":
