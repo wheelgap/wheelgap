@@ -31,6 +31,8 @@ names the `no-binary-package` line (or pip's `--no-binary` lines) that would all
 there. A package with a wheel on some targets and a build on others can't be allowed exactly, since listing it would
 make it build everywhere, so it gets `--fix`'s way out instead (an upgrade, else a gap wheel).
 
+`lockdown` is new in wheelgap 0.20.0, so the workflow below pins that release; it works once 0.20.0 is out.
+
 ```yaml
 # .github/workflows/wheelgap-lockdown.yml
 name: wheelgap lockdown
@@ -45,15 +47,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: wheelgap/wheelgap@v0.19.0
+      - uses: wheelgap/wheelgap@v0.20.0
         with:
           args: uv.lock -p 3.13 -t linux-x86_64,linux-aarch64  # the lockfile first, then the targets you install on
           lockdown: true
           comment: true  # the plan, then any build the settings refuse, in one comment edited on later pushes
 ```
 
-- `args` starts with the lockfile: a project's `uv.lock`, or a requirements file. It can't set `--fail-on`,
-  `--exit-zero`, `--json`, `--markdown`, `--lockdown` or `--write`, which the Action sets itself.
+- `args` starts with the lockfile: a project's `uv.lock`, or a requirements file. A `poetry.lock` or `pylock.toml` is
+  refused, since the gate can't see their settings (`poetry.toml`, or the install command); run `wheelgap lockdown`
+  on them for the plan. `args` can't set `--fail-on`, `--exit-zero`, `--json`, `--markdown`, `--lockdown` or
+  `--write`, which the Action sets itself.
 - Without `comment: true`, drop `pull-requests: write`: the job summary has everything.
 - A package wheelgap couldn't look up fails the gate too, as it does with `--fail-on missing`.
 - `lockdown` can't be combined with `dist`.
