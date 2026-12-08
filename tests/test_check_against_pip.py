@@ -755,7 +755,10 @@ def test_classify_uv_range_rejects_bad_plans(returncode, stdout, stderr):
             2,
         ),
         (1, "0.20.1", None, "unknown", "connection timed out", "error", 2),
-        (2, "4.2.30", None, "unknown", "specifier explicitly names a pre-release", "expected refusal", 0),
+        # #643: wheelgap follows uv's final-release-first pick, so it's compared like any other.
+        (2, "4.2.30", "4.2.30", "wheel", None, "match", 0),
+        (2, "4.2.30", "5.0rc1", "wheel", None, "disagree", 1),
+        (2, "4.2.30", None, "unknown", "specifier explicitly names a pre-release", "error", 2),
         (
             3,
             "2.2.2",

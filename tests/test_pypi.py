@@ -22,13 +22,6 @@ from wheelgap.targets import Target
     [
         (
             "2.0rc1",
-            ">=1,<=2.0rc1",
-            {},
-            "specifier explicitly names a pre-release",
-            None,
-        ),
-        (
-            "2.0rc1",
             ">=1",
             {},
             None,
@@ -595,11 +588,104 @@ def test_uv_range_fallback_uses_uvs_requires_python_rule(fake_pypi, fake_simple,
     assert pip_row.results[aarch64] is Status.MISSING
 
 
+_DJANGO_LIKE = {
+    "4.2.30": [{"filename": "djangolike-4.2.30-py3-none-any.whl", "requires_python": ">=3.8"}],
+    "5.0a1": [{"filename": "djangolike-5.0a1-py3-none-any.whl", "requires_python": ">=3.10"}],
+    "5.0rc1": [{"filename": "djangolike-5.0rc1-py3-none-any.whl", "requires_python": ">=3.10"}],
+    "5.0": [{"filename": "djangolike-5.0-py3-none-any.whl", "requires_python": ">=3.10"}],
+    "5.0.1": [{"filename": "djangolike-5.0.1-py3-none-any.whl", "requires_python": ">=3.10"}],
+}
+
+
 @pytest.mark.parametrize("simple", [False, True])
-@pytest.mark.parametrize("spec", [">=1.0rc1", ">=0.9"])
-def test_uv_range_fallback_takes_prereleases_only_when_named(fake_pypi, fake_simple, monkeypatch, simple, spec):
-    # uv's default pre-release policy: 1.0rc1 is a fallback only for a range that names a pre-release; pip keeps it
-    # either way (it decides among the candidates that fit the target).
+@pytest.mark.parametrize(
+    ("spec", "pip_version", "uv_version"),
+    [
+        # #643: uv's default takes a final release first, even where the specifier names a pre-release. uv 0.13.10
+        # installs Django 4.2.30 for Django>=4.2,<=5.0rc1 on Python 3.11; pip installs 5.0rc1.
+        (">=4.2,<=5.0rc1", "5.0rc1", "4.2.30"),
+        # A pre-release only when the range allows no final release; both installers take 5.0rc1 here.
+        (">=5.0a1,<=5.0rc1", "5.0rc1", "5.0rc1"),
+        (">4.2.999,<5.0.1,!=5.0", "5.0rc1", "5.0rc1"),
+        (">=5.0a1", "5.0.1", "5.0.1"),
+    ],
+)
+def test_uv_range_takes_a_final_release_first(
+    fake_pypi, fake_simple, monkeypatch, simple, spec, pip_version, uv_version
+):
+    monkeypatch.setitem(FAKE_INDEX, "djangolike", _DJANGO_LIKE)
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+    pip_pkg = Package("djangolike", None, spec=spec)
+    uv_pkg = Package("djangolike", None, spec=spec, uv_resolution=True)
+
+    pypi.fill_all([pip_pkg, uv_pkg], python="3.11", **options)
+
+    assert pip_pkg.error is None and pip_pkg.version == pip_version
+    assert uv_pkg.error is None and uv_pkg.version == uv_version
+    assert uv_pkg.files == [f"djangolike-{uv_version}-py3-none-any.whl"]
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_uv_range_falls_back_to_older_prereleases_when_it_takes_one(fake_pypi, fake_simple, monkeypatch, simple):
+    # The pick is a pre-release, so an older pre-release is a fallback for a target the pick has no file for.
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvallpre",
+        {
+            "1.0b1": [{"filename": "uvallpre-1.0b1-py3-none-any.whl", "requires_python": None}],
+            "1.0rc1": [{"filename": "uvallpre-1.0rc1-cp313-cp313-manylinux_2_17_x86_64.whl", "requires_python": None}],
+        },
+    )
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+    uv_pkg = Package("uvallpre", None, uv_resolution=True)
+    aarch64 = Target(3, 13, False, "linux-aarch64")
+
+    pypi.fill_all([uv_pkg], python="3.13", **options)
+
+    assert uv_pkg.error is None and uv_pkg.version == "1.0rc1"
+    assert uv_pkg.older_files == ["uvallpre-1.0b1-py3-none-any.whl"]
+    (row,) = check([Source("uv", [uv_pkg])], [aarch64])
+    assert row.results[aarch64] is Status.UNKNOWN
+
+
+@pytest.mark.parametrize("simple", [False, True])
+@pytest.mark.parametrize(
+    ("final", "reason"),
+    [
+        # A final release uv can't take on this Python: whether uv then takes the pre-release isn't modelled.
+        (
+            {"filename": "uvprefall-1.0-py3-none-any.whl", "requires_python": ">=3.14"},
+            "a pre-release may be selected where a final release can't be installed",
+        ),
+        (
+            {"filename": "uvprefall-1.0-cp312-cp312-manylinux_2_17_x86_64.whl", "requires_python": None},
+            "a pre-release may be selected where a final release can't be installed",
+        ),
+    ],
+)
+def test_uv_range_refuses_a_prerelease_past_a_final_release_it_cant_take(
+    fake_pypi, fake_simple, monkeypatch, simple, final, reason
+):
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvprefall",
+        {"1.0": [final], "2.0rc1": [{"filename": "uvprefall-2.0rc1-py3-none-any.whl", "requires_python": None}]},
+    )
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+    uv_pkg = Package("uvprefall", None, spec=">=1", uv_resolution=True)
+
+    pypi.fill_all([uv_pkg], python="3.13", **options)
+
+    assert uv_pkg.error == f"uv pip install: uvprefall>=1: {reason}"
+    assert uv_pkg.version is None
+
+
+@pytest.mark.parametrize("simple", [False, True])
+@pytest.mark.parametrize("spec", [">=1.0rc1", ">=0.9", ""])
+def test_uv_range_fallback_takes_prereleases(fake_pypi, fake_simple, monkeypatch, simple, spec):
+    # uv's default pre-release policy falls back to a pre-release once every final release is rejected, whether or not
+    # the range names one: uv 0.13.13 installs 1.0rc1 for each of these on aarch64 (--python-platform
+    # aarch64-manylinux_2_28), where 2.0 has only an x86-64 wheel. pip keeps it too.
     monkeypatch.setitem(
         FAKE_INDEX,
         "uvfallpre",
@@ -608,24 +694,21 @@ def test_uv_range_fallback_takes_prereleases_only_when_named(fake_pypi, fake_sim
             "2.0": [{"filename": "uvfallpre-2.0-cp313-cp313-manylinux_2_17_x86_64.whl", "requires_python": None}],
         },
     )
-    uv_named = spec == ">=1.0rc1"
     aarch64 = Target(3, 13, False, "linux-aarch64")
     uv_pkg = Package("uvfallpre", None, spec=spec, uv_resolution=True)
     pip_pkg = Package("uvfallpre", None, spec=spec)
 
-    for pkg, takes_pre in ((uv_pkg, uv_named), (pip_pkg, True)):
-        assert pypi._fallback_prereleases(spec, None, pkg.uv_resolution) is takes_pre
-    if uv_named:
-        return  # a uv range naming a pre-release is refused before any fallback is looked at
+    for pkg in (uv_pkg, pip_pkg):
+        assert pypi._fallback_prereleases(None, pkg.uv_resolution) is True
+    assert pypi._fallback_prereleases(False, True) is True  # uv doesn't read a requirements file's --only-final
 
     options = {"simple_index": "https://private.example/simple"} if simple else {}
     pypi.fill_all([uv_pkg, pip_pkg], python="3.13", **options)
     assert uv_pkg.error is None and uv_pkg.version == pip_pkg.version == "2.0"
-    assert uv_pkg.older_files == []
-    assert pip_pkg.older_files == ["uvfallpre-1.0rc1-py3-none-any.whl"]
+    assert uv_pkg.older_files == pip_pkg.older_files == ["uvfallpre-1.0rc1-py3-none-any.whl"]
     uv_row, pip_row = check([Source("uv", [uv_pkg]), Source("pip", [pip_pkg])], [aarch64])
 
-    assert uv_row.results[aarch64] is Status.MISSING
+    assert uv_row.results[aarch64] is Status.UNKNOWN
     assert pip_row.results[aarch64] is Status.UNKNOWN
 
 

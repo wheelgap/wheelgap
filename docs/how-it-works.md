@@ -40,11 +40,16 @@ for each Python (a bare name resolves per Python there, as a range does). uv che
 for the Python at all (only wheels for other Pythons), which uv passes over too. The release uv picks is the one
 checked: `sktime>=0.1,<0.21` on Python 3.13 is answered for 0.20.1, whose `Requires-Python` is `>=3.8,<3.12`, as uv
 installs it, though pip would install 0.1.0. As for a `uv.lock`, the report says where pip would refuse a file uv
-takes (`pip_refuses` in `--json`). A requirement whose specifier names a pre-release or whose pick is a pre-release,
-one where pip's pick or a newer release in the range has an invalid or unsupported `Requires-Python`, and one whose
-pick has a file without a `Requires-Python` field in the index response are refused and reported `unknown` rather
-than guessed. The older releases that make a target `unknown` rather than `missing` (above) are the ones uv would
-take: their `Requires-Python` upper bound is ignored, and a pre-release counts only when the range names one.
+takes (`pip_refuses` in `--json`). Pre-releases are picked as uv's default (`if-necessary`) picks them: the newest
+final release the range allows, even where the specifier names a pre-release (uv 0.13.10 installs Django 4.2.30 for
+`Django>=4.2,<=5.0rc1`; pip installs 5.0rc1), and the newest pre-release only when the range allows no final release
+(`Django>=5.0a1,<=5.0rc1` is 5.0rc1 for both). A requirement where a final release the range allows can't be
+installed on the Python (its `Requires-Python`, or no file for that Python) while a pre-release can, one where pip's
+pick or a newer release in the range has an invalid or unsupported `Requires-Python`, and one whose pick has a file
+without a `Requires-Python` field in the index response are refused and reported `unknown` rather than guessed. The
+older releases that make a target `unknown` rather than `missing` (above) are the ones uv would take: their
+`Requires-Python` upper bound is ignored, and pre-releases count too, since uv falls back to one once every final
+release the range allows has no file for the target.
 
 Distinct resolutions appear as separate rows in text, Markdown and JSON, each with its selected version and only
 that Python's eligible files. Targets using another resolution show `–` (`n/a` in JSON). Identical resolutions share

@@ -101,6 +101,7 @@ def test_tools_list_has_valid_schemas():
         "check_project",
         "check_package",
         "check_lockfile",
+        "lockdown",
         "check_dockerfile",
         "check_dist",
         "diff_lockfiles",
@@ -856,6 +857,102 @@ def test_check_lockfile_reports_only_gaps(fake_pypi, fixtures):
         "nativeext": {"3.13 linux-x86_64": "source"},
         "puresdist": {"3.13 linux-x86_64": "source"},
     }
+
+
+def lockdown_json(capsys, *argv: str) -> dict:
+    """`wheelgap lockdown ARGV --json`'s plan, as the command line prints it."""
+    code = cli.main(["lockdown", *argv, "--json"])
+    assert code in (0, 1)
+    return json.loads(capsys.readouterr().out)["lockdown"]
+
+
+@pytest.mark.parametrize("offline", [True, None])
+def test_lockdown_returns_the_command_lines_plan(fake_pypi, gap_wheels, tmp_path, capsys, offline):
+    from test_lockdown import FASTLIB, _app, _pkg, _uv_project
+
+    # sdistonly builds everywhere (allowed); fastlib has a wheel on Linux only (split: the plan is incomplete).
+    lock = _uv_project(tmp_path, _app("sdistonly", "fastlib"), _pkg("sdistonly", "1.0"), FASTLIB)
+    args = {"python": "3.13", "targets": ["linux-x86_64", "win-amd64"]} | ({"offline": True} if offline else {})
+    (_, reply) = run(init(), call("lockdown", path=str(tmp_path), **args))
+    assert reply["result"]["isError"] is False
+    data = reply["result"]["structuredContent"]
+    # It turns the fix lookups on itself, as the command line does, unless offline.
+    assert gap_wheels.calls == (0 if offline else 1)
+    assert (data["split"][0]["fix"] is None) == bool(offline)
+    flags = ["-p", "3.13", "-t", "linux-x86_64,win-amd64", *(["--offline"] if offline else [])]
+    assert {k: v for k, v in data.items() if k not in ("path", "notes")} == lockdown_json(capsys, lock, *flags)
+    assert data["path"] == str(tmp_path.resolve())
+    assert data["complete"] is False
+    assert data["settings"] == 'no-build = true\nno-binary-package = ["sdistonly"]\n'
+    assert [b["name"] for b in data["split"]] == ["fastlib"]
+    assert not any("weren't checked" in note for note in data["notes"])  # the plan says what it doesn't cover
+
+
+def test_lockdown_never_writes(fake_pypi, tmp_path):
+    from test_lockdown import _app, _pkg, _uv_project
+
+    _uv_project(tmp_path, _app("sdistonly"), _pkg("sdistonly", "1.0"))
+    before = {f.name: f.read_bytes() for f in tmp_path.iterdir()}
+    (_, reply) = run(init(), call("lockdown", path=str(tmp_path / "uv.lock"), python="3.13", offline=True))
+    data = reply["result"]["structuredContent"]
+    assert data["complete"] is True
+    assert (data["file"], data["table"], data["shared"]) == ("pyproject.toml", "[tool.uv]", False)
+    assert {f.name: f.read_bytes() for f in tmp_path.iterdir()} == before
+
+
+def test_lockdown_requirements_file_and_format(fake_pypi, tmp_path):
+    from test_lockdown import _app, _pkg, _uv_project
+
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("nativeext==1.0\n", encoding="utf-8")
+    (tmp_path / "uv").mkdir()
+    lock = _uv_project(tmp_path / "uv", _app("sdistonly"), _pkg("sdistonly", "1.0"))
+    (_, plain, env, refused, bad) = run(
+        init(),
+        call("lockdown", path=str(requirements), python="3.13", targets=["linux-x86_64"]),
+        call("lockdown", 2, path=lock, python="3.13", offline=True, format="dockerfile"),
+        call("lockdown", 3, path=str(requirements), python="3.13", format="env"),
+        call("lockdown", 4, path=str(requirements), python="3.13", format="yaml"),
+    )
+    data = plain["result"]["structuredContent"]
+    assert data["installer"] == "pip" and data["file"] == "requirements.txt"
+    assert data["settings"].startswith("--only-binary :all:\n")
+    assert data["uncovered"] is not None  # only the file's own lines were checked: pass dependencies: true
+    assert data["complete"] is False
+    assert env["result"]["structuredContent"]["settings"] == 'ENV UV_NO_BUILD=1\nENV UV_NO_BINARY_PACKAGE="sdistonly"\n'
+    assert env["result"]["structuredContent"]["format"] == "dockerfile"
+    message = refused["result"]["content"][0]["text"]
+    assert refused["result"]["isError"] is True
+    assert message.startswith("format env writes uv's environment variables, so it takes a uv.lock")
+    assert "--lockdown" not in message
+    assert bad["result"]["isError"] is True and "'format' must be one of" in bad["result"]["content"][0]["text"]
+
+
+@pytest.mark.parametrize(
+    ("files", "arguments", "error"),
+    [
+        (
+            {"pyproject.toml": '[project]\nname = "app"\nversion = "0"\n[tool.uv]\nno-build = true\n'},
+            {},
+            "pyproject.toml sets no-build",
+        ),
+        ({}, {"fix": True}, "unknown argument(s): fix"),
+        ({}, {"environment": "default"}, "unknown argument(s): environment"),
+    ],
+)
+def test_lockdown_refusals(fake_pypi, tmp_path, files, arguments, error):
+    from test_lockdown import _app, _pkg, _uv_project
+
+    lock = _uv_project(tmp_path, _app("sdistonly"), _pkg("sdistonly", "1.0"))
+    for name, text in files.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    (_, reply) = run(init(), call("lockdown", path=lock, python="3.13", offline=True, **arguments))
+    assert reply["result"]["isError"] is True
+    message = reply["result"]["content"][0]["text"]
+    assert error in message
+    assert "--lockdown" not in message
+    if files:
+        assert "call check_lockfile to check the input as it is" in message
 
 
 @pytest.mark.usefixtures("index")

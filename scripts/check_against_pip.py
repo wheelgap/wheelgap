@@ -347,7 +347,8 @@ UV_RANGES = (
     UvRange("requests>=2.30,<3", "3.13", "linux-x86_64"),
     # uv ignores the Requires-Python upper bound of 0.20.1 (<3.12), where pip would take 0.1.0: checked as uv picks it.
     UvRange("sktime>=0.1,<0.21", "3.13", "linux-x86_64"),
-    UvRange("Django>=4.2,<=5.0rc1", "3.11", "linux-x86_64", "specifier explicitly names a pre-release"),
+    # uv takes a final release first (4.2.30) where the specifier names a pre-release that pip takes (5.0rc1).
+    UvRange("Django>=4.2,<=5.0rc1", "3.11", "linux-x86_64"),
     UvRange("torch>=2.2.2,<=2.3.0", "3.11", "macos-x86_64", "newest matching release has no file for this target"),
 )
 

@@ -4566,6 +4566,32 @@ def test_cli_dockerfile_inputs_uv_range_end_to_end(
         ) in capsys.readouterr().out
 
 
+def test_cli_dockerfile_inputs_uv_range_takes_a_final_release_first(tmp_path, capsys, fake_pypi, monkeypatch):
+    # #643: Django>=4.2,<=5.0rc1 installs 4.2.30 under uv 0.13.10 and 5.0rc1 under pip, on one image.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "djangolike",
+        {
+            "4.2.30": [{"filename": "djangolike-4.2.30-py3-none-any.whl", "requires_python": ">=3.8"}],
+            "5.0rc1": [{"filename": "djangolike-5.0rc1-py3-none-any.whl", "requires_python": ">=3.10"}],
+        },
+    )
+    path = _context(
+        tmp_path,
+        "FROM python:3.11\nWORKDIR /app\nCOPY uv.txt pip.txt ./\nRUN uv pip install --system -r uv.txt\n"
+        "RUN pip install -r pip.txt\n",
+        ["uv.txt", "pip.txt"],
+    )
+    for name in ("uv.txt", "pip.txt"):
+        (tmp_path / name).write_text("djangolike>=4.2,<=5.0rc1\n", encoding="utf-8")
+
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"]) == 0
+    packages = json.loads(capsys.readouterr().out)["packages"]
+    assert sorted((p["version"], p["error"]) for p in packages) == [("4.2.30", None), ("5.0rc1", None)]
+
+
 def test_cli_dockerfile_inputs_uv_bare_name_end_to_end(tmp_path, capsys, fake_pypi, monkeypatch):
     from conftest import FAKE_INDEX
 
