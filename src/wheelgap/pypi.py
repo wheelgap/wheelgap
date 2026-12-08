@@ -1501,8 +1501,9 @@ def _fill_simple_data(pkg: Package, data: dict, python: str | None) -> Package:
             }
             return pkg
 
+        uv_pick = None
         if pkg.uv_resolution:
-            refusal = _uv_range_refusal(pkg, grouped, "requires-python", python)
+            refusal, uv_pick = _uv_range_pick(pkg, grouped, "requires-python", python)
             if refusal is not None:
                 pkg.error = refusal
                 return pkg
@@ -1526,6 +1527,8 @@ def _fill_simple_data(pkg: Package, data: dict, python: str | None) -> Package:
             }
             live = allowed or live
         chosen = max(spec.filter(live, prereleases=pkg.prereleases), default=None)
+        if uv_pick is not None:  # uv's pick, which may be one pip refuses for its Requires-Python upper bound
+            chosen = Version(uv_pick[0])
         if chosen is None:
             final = " final" if pkg.prereleases is False else ""
             if pkg.spec:
@@ -1540,10 +1543,13 @@ def _fill_simple_data(pkg: Package, data: dict, python: str | None) -> Package:
                 pkg.error = "not on index"
             return pkg
         pkg.version, pkg.version_from_index = str(chosen), True
-        filtered = _filter_hashes(pkg, live[chosen])
+        filtered = _filter_hashes(pkg, uv_pick[1] if uv_pick is not None else live[chosen])
         if filtered is None:
             return pkg
-        pkg.files = [e["filename"] for e in filtered]
+        if uv_pick is not None:
+            _set_uv_pick_files(pkg, filtered, python, "requires-python")
+        else:
+            pkg.files = [e["filename"] for e in filtered]
 
         # The releases pip falls back to where the chosen one has no file for a target (#929): the others the range
         # allows, counting only files whose Requires-Python admits `python`, as pip does when it falls back. On a uv
@@ -1655,22 +1661,29 @@ def _no_file_for_python(entries: list[dict], python: str | None, no_binary: bool
     return True
 
 
-def _uv_range_refusal(
+def _uv_range_pick(
     pkg: Package,
     releases: object,
     python_key: str,
     python: str | None = None,
-) -> str | None:
-    """Refuse uv ranges unless pip and uv agree on the selected release and files."""
+) -> tuple[str | None, tuple[str, list[dict]] | None]:
+    """(why a uv range can't be read, or None; the release uv picks and its live files uv takes, or None). uv's pick
+    follows uv where its Requires-Python rule differs from pip's (only the lower bound counts, #643): sktime>=0.1,<0.21
+    on Python 3.13 is 0.20.1, whose Requires-Python is <3.12, where pip would install 0.1.0. The files pip refuses are
+    in the second list too; the caller marks them (Package.requires_python_rejected, then pip_refuses). Neither: no
+    release matches, which the caller reports as for pip."""
     prefix = f"uv pip install: {pkg.name}{pkg.spec or ''}: "
     # Hash restrictions can change which release the installer selects.
     # Until uv's hash-constrained resolution is modeled, refuse the range
     # rather than checking a potentially different release.
     if pkg.hashes or pkg.other_hashes:
-        return prefix + "hash-constrained uv range resolution is unsupported: hashes may change the selected release"
+        return (
+            prefix + "hash-constrained uv range resolution is unsupported: hashes may change the selected release",
+            None,
+        )
 
     if not isinstance(releases, dict):
-        return prefix + "cannot check the range without a complete release list"
+        return prefix + "cannot check the range without a complete release list", None
 
     constraint = SpecifierSet(pkg.spec or "")
 
@@ -1680,9 +1693,9 @@ def _uv_range_refusal(
         try:
             named = Version(clause.version.removesuffix(".*"))
         except InvalidVersion:
-            return prefix + "unsupported version specifier"
+            return prefix + "unsupported version specifier", None
         if named.is_prerelease:
-            return prefix + "specifier explicitly names a pre-release"
+            return prefix + "specifier explicitly names a pre-release", None
 
     pip_candidates: dict[Version, list[dict]] = {}
     uv_candidates: dict[Version, list[dict]] = {}
@@ -1690,6 +1703,7 @@ def _uv_range_refusal(
     # pip's pick, which uv could take instead.
     metadata_problems: dict[Version, str] = {}
     matching_prerelease = False
+    texts: dict[Version, str] = {}  # each release as the index writes its version
 
     for text, entries in releases.items():
         try:
@@ -1703,7 +1717,7 @@ def _uv_range_refusal(
         try:
             live = [entry for entry in _files(entries) if not _is_yanked(entry)]
         except ValueError:
-            return prefix + "incomplete release metadata"
+            return prefix + "incomplete release metadata", None
 
         if not live:
             continue
@@ -1733,6 +1747,7 @@ def _uv_range_refusal(
             pip_candidates.setdefault(version, []).extend(pip_files)
         if uv_files:
             uv_candidates.setdefault(version, []).extend(uv_files)
+            texts.setdefault(version, str(text))
 
     pip_selected = max(
         constraint.filter(pip_candidates, prereleases=pkg.prereleases),
@@ -1740,7 +1755,7 @@ def _uv_range_refusal(
     )
     for version in sorted(metadata_problems):
         if pip_selected is None or version >= pip_selected:
-            return prefix + f"{metadata_problems[version]} for {version}"
+            return prefix + f"{metadata_problems[version]} for {version}", None
 
     # uv passes over a release with no file this Python can install (only wheels for other Pythons) and takes the
     # next one, so such a release above pip's pick doesn't make the picks differ. pip's own pick is left to the
@@ -1754,42 +1769,32 @@ def _uv_range_refusal(
         uv_choices.pop(0)
     uv_selected = uv_choices[0] if uv_choices else None
 
-    if pip_selected != uv_selected:
-        if uv_selected is not None:
-            pip_answer = (
-                f"pip would install {pip_selected}"
-                if pip_selected is not None
-                else "pip would find no matching release"
-            )
-            return (
-                prefix
-                + f"Requires-Python: uv may install {pkg.name} {uv_selected}, "
-                + f"whose Requires-Python leaves out {python}; {pip_answer}"
-            )
-        return prefix + (f"uv would find no matching release; pip would install {pip_selected}")
-
     if uv_selected is None:
+        if pip_selected is not None:
+            return prefix + f"uv would find no matching release; pip would install {pip_selected}", None
         if matching_prerelease:
-            return prefix + "a pre-release may be selected; uv pre-release resolution is unsupported"
-        return None
+            return prefix + "a pre-release may be selected; uv pre-release resolution is unsupported", None
+        return None, None
 
     # Missing metadata on a selected distribution prevents us from
     # establishing whether the index response is complete
     # Explicit None is permitted and represents no declared restriction.
     if any(python_key not in entry for entry in uv_candidates[uv_selected]):
-        return prefix + f"missing Requires-Python metadata for selected release {uv_selected}"
+        return prefix + f"missing Requires-Python metadata for selected release {uv_selected}", None
 
-    pip_names = {entry["filename"] for entry in pip_candidates[uv_selected]}
-    uv_names = {entry["filename"] for entry in uv_candidates[uv_selected]}
+    return None, (texts[uv_selected], uv_candidates[uv_selected])
 
-    if pip_names != uv_names:
-        return (
-            prefix
-            + f"Requires-Python: pip and uv select {uv_selected}, but "
-            + f"uv admits additional files for Python {python}"
-        )
 
-    return None
+def _set_uv_pick_files(pkg: Package, entries: list[dict], python: str | None, python_key: str) -> None:
+    """The files of the release a uv range picked (_uv_range_pick): those pip takes for `python` in `files`, and the
+    others, which pip refuses for their Requires-Python upper bound, as rejected ones, as a pin's are. They are the
+    files sources.restore_uv_python_files gives back, listed in pip_refuses, as for a uv.lock checked with --online."""
+    pkg.files = [e["filename"] for e in entries if _supports_python(e, python, python_key)]
+    pkg.requires_python_rejected = {
+        e["filename"]: f"requires Python {e[python_key]}"
+        for e in entries
+        if not _supports_python(e, python, python_key)
+    }
 
 
 def _newest_matching(
@@ -2109,8 +2114,9 @@ def _fill_json_data(pkg: Package, data: dict, python: str | None, base: str) -> 
             if isinstance(info.get("home_page"), str):
                 pkg.home_page = info["home_page"]
 
+        uv_pick = None
         if not pinned and pkg.uv_resolution:
-            refusal = _uv_range_refusal(pkg, data.get("releases"), "requires_python", python)
+            refusal, uv_pick = _uv_range_pick(pkg, data.get("releases"), "requires_python", python)
             if refusal is not None:
                 pkg.error = refusal
                 return pkg
@@ -2119,7 +2125,9 @@ def _fill_json_data(pkg: Package, data: dict, python: str | None, base: str) -> 
         ):
             # A range (numpy>=1.26,<2): check the release an installer would pick, not the latest. So for a bare name
             # under --pre or --only-final, which change which release that is.
-            found = _newest_matching(data, pkg.spec or "", python, pkg.exclude_newer, pkg.hashes, pkg.prereleases)
+            found = uv_pick or _newest_matching(
+                data, pkg.spec or "", python, pkg.exclude_newer, pkg.hashes, pkg.prereleases
+            )
             if found is None:
                 final = " final" if pkg.prereleases is False else ""
                 pkg.error = (
@@ -2145,9 +2153,11 @@ def _fill_json_data(pkg: Package, data: dict, python: str | None, base: str) -> 
             if filtered is None:
                 pkg.found_on_pypi = base == DEFAULT_INDEX
                 return pkg
-            urls = filtered
-            names = [u["filename"] for u in urls if not u.get("yanked")]
-            pkg.files = names
+            live_urls = [u for u in filtered if not u.get("yanked")]
+            if uv_pick is not None:
+                _set_uv_pick_files(pkg, live_urls, python, "requires_python")
+            else:
+                pkg.files = [u["filename"] for u in live_urls]
         elif pinned:
             listed = _files(data.get("urls", []))
             urls = before_cutoff(listed, pkg.exclude_newer)

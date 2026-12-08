@@ -34,16 +34,17 @@ and no sdist, or only one `--only-binary` forbids) shows `unknown`, not `missing
 range that has one (see [differences](differences.md#version-ranges)). When no other release the range allows has a file
 pip would take there, or for a pin, it shows `missing`.
 
-Under a `RUN uv pip install` line read with `--dockerfile-inputs`, a range or a bare name is answered by uv's rule as
-well as pip's, for each Python (a bare name resolves per Python there, as a range does). uv checks only the lower
-bound of `Requires-Python`, so it can take a newer release that pip skips for its upper bound, unless that release
-has no file for the Python at all (only wheels for other Pythons), which uv passes over too. Only a release both
-installers pick is checked. When the picks may differ, the requirement is refused and reported `unknown`, naming both
-releases; so is one whose specifier names a pre-release or whose pick is a pre-release, one where pip's pick or a
-newer release in the range has an invalid or unsupported `Requires-Python`, and one whose pick has a file without a
-`Requires-Python` field in the index response: these are refused rather than guessed. The older releases that make a
-target `unknown` rather than `missing` (above) are the ones uv would take: their `Requires-Python` upper bound is
-ignored, and a pre-release counts only when the range names one.
+Under a `RUN uv pip install` line read with `--dockerfile-inputs`, a range or a bare name is answered by uv's rule,
+for each Python (a bare name resolves per Python there, as a range does). uv checks only the lower bound of
+`Requires-Python`, so it can take a newer release that pip skips for its upper bound, unless that release has no file
+for the Python at all (only wheels for other Pythons), which uv passes over too. The release uv picks is the one
+checked: `sktime>=0.1,<0.21` on Python 3.13 is answered for 0.20.1, whose `Requires-Python` is `>=3.8,<3.12`, as uv
+installs it, though pip would install 0.1.0. As for a `uv.lock`, the report says where pip would refuse a file uv
+takes (`pip_refuses` in `--json`). A requirement whose specifier names a pre-release or whose pick is a pre-release,
+one where pip's pick or a newer release in the range has an invalid or unsupported `Requires-Python`, and one whose
+pick has a file without a `Requires-Python` field in the index response are refused and reported `unknown` rather
+than guessed. The older releases that make a target `unknown` rather than `missing` (above) are the ones uv would
+take: their `Requires-Python` upper bound is ignored, and a pre-release counts only when the range names one.
 
 Distinct resolutions appear as separate rows in text, Markdown and JSON, each with its selected version and only
 that Python's eligible files. Targets using another resolution show `–` (`n/a` in JSON). Identical resolutions share
