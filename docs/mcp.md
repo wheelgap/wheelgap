@@ -43,7 +43,7 @@ the command line. `list_targets` and `suggest_targets` contact nothing. Like whe
   targets return `ok: null` and `passes: null`, not a compatibility verdict:
   so do several Dockerfiles, one that isn't at the root, a Dockerfile that
   can't be read, and CI files that can't be read when CI supplies an axis.
-  Otherwise the answer is the same as `check_lockfile` with `fix: true`;
+  Otherwise the answer is the same as `check_lockfile` with `fix: true`, `share_url` included;
   offline projects keep offline mode and omit network-dependent fixes.
   Confirm CI and Docker image defaults match the intended deployment.
   This checks the selected project input, not every Dockerfile install.
@@ -65,7 +65,13 @@ the command line. `list_targets` and `suggest_targets` contact nothing. Like whe
   (the path to it on each gap target) and `direct` (the direct dependencies
   behind it). It's refused where `--deps` is: lockfiles, offline, and another
   index. With `fix: true` it also returns the [gap wheels](#gap-wheels-fix) that fill
-  its gaps, as `--fix` does (`check_dockerfile` takes it too).
+  its gaps, as `--fix` does (`check_dockerfile` takes it too). `share_url` is the
+  [repo checker](https://wheelgap.github.io/tracker/check/) link that reruns the same check, as
+  [`--share`](cli.md#share) prints it, for a public github.com repository whose checked file is the same as on its
+  default branch, and `null` whenever `--share` would print no link (a private or non-GitHub repository, a local
+  change, or a check the page can't repeat, such as one with `glibc`, `extras` or `offline`). Finding out asks
+  `api.github.com` once, without a token, and only when the check could be shared. The tool descriptions tell the
+  agent to offer the link to the user, never to post it itself.
 - `check_dockerfile`: the answer of
   `wheelgap PATH --dockerfile DOCKERFILE --json` (`PATH` defaults to the
   Dockerfile's folder), plus the `image` it read (`python`, `platform`,
