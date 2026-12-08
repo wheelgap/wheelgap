@@ -226,7 +226,7 @@ def test_gh_refuses_an_include_outside_the_repository(github, tmp_path, capsys, 
     # An absolute -r path that exists on this machine: it's read by nobody's checkout of the repository.
     outside = tmp_path / "outside.txt"
     outside.write_text("purewheel==3.1\n", encoding="utf-8")
-    github.add("acme/app", {"requirements.txt": f"-r {outside}\n".encode()})
+    github.add("acme/app", {"requirements.txt": f"-r {outside.as_posix()}\n".encode()})
 
     assert cli.main(["gh:acme/app", "-p", "3.13", "-t", "linux-x86_64"]) == 2
 

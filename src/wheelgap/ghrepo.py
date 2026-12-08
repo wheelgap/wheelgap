@@ -16,6 +16,7 @@ lookups somewhere else. Nothing in the files runs. No token is sent, so only pub
 from __future__ import annotations
 
 import re
+import sys
 import tomllib
 import urllib.error
 from dataclasses import dataclass, field
@@ -58,7 +59,8 @@ class Fetched:
 
 def is_spec(item: str) -> bool:
     """`gh:...`, unless a file or folder here has that name (then it's that input, as `./gh:...` would be)."""
-    return item.startswith(PREFIX) and not Path(item).exists()
+    # A Windows file name can't hold ':' (and Windows would read gh:acme/.. as the current folder).
+    return item.startswith(PREFIX) and (sys.platform == "win32" or not Path(item).exists())
 
 
 def parse(spec: str) -> tuple[str, str | None]:
