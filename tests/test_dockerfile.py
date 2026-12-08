@@ -4499,7 +4499,7 @@ _UV_RUN = "FROM python:3.13\nWORKDIR /app\nCOPY {} ./\nRUN uv pip install --syst
     "requires_python, expected_code",
     [
         (None, 0),
-        (">=3.8,<3.12", 1),
+        (">=3.8,<3.12", 0),
     ],
 )
 def test_cli_dockerfile_inputs_uv_range_end_to_end(
@@ -4548,15 +4548,22 @@ def test_cli_dockerfile_inputs_uv_range_end_to_end(
     package = json.loads(captured.out)["packages"][0]
     assert package["name"] == "uvclirange"
 
+    assert package["version"] == "2.0"
+    assert package["error"] is None
+    assert package["results"] == {"linux-x86_64": "wheel"}
     if requires_python is None:
-        assert package["version"] == "2.0"
-        assert package["error"] is None
-        assert package["results"] == {"linux-x86_64": "wheel"}
+        assert "pip_refuses" not in package
+        assert "pip would refuse" not in captured.err
     else:
-        assert package["results"] == {"linux-x86_64": "unknown"}
-        assert "uv may install uvclirange 2.0" in package["error"]
-        assert "pip would install 1.0" in package["error"]
-        assert "Requires-Python" in package["error"]
+        # #643: uv takes 2.0, ignoring its Requires-Python upper bound, where pip would take 1.0. The answer is uv's,
+        # and says pip refuses that release, as for a pin.
+        assert package["pip_refuses"] == {"uvclirange-2.0-py3-none-any.whl": "requires Python >=3.8,<3.12"}
+        assert "note: 1 package is checked as uv installs it, though pip would refuse it" in captured.err
+        assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--no-cache", "--explain"]) == 0
+        assert (
+            "uvclirange 2.0 on linux-x86_64: checked as uv installs it (uv checks the Requires-Python lower bound); "
+            "pip refuses it: requires Python >=3.8,<3.12"
+        ) in capsys.readouterr().out
 
 
 def test_cli_dockerfile_inputs_uv_bare_name_end_to_end(tmp_path, capsys, fake_pypi, monkeypatch):

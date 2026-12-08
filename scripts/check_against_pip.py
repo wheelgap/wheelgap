@@ -345,7 +345,8 @@ class UvRange:
 
 UV_RANGES = (
     UvRange("requests>=2.30,<3", "3.13", "linux-x86_64"),
-    UvRange("sktime>=0.1,<0.21", "3.13", "linux-x86_64", "Requires-Python:"),
+    # uv ignores the Requires-Python upper bound of 0.20.1 (<3.12), where pip would take 0.1.0: checked as uv picks it.
+    UvRange("sktime>=0.1,<0.21", "3.13", "linux-x86_64"),
     UvRange("Django>=4.2,<=5.0rc1", "3.11", "linux-x86_64", "specifier explicitly names a pre-release"),
     UvRange("torch>=2.2.2,<=2.3.0", "3.11", "macos-x86_64", "newest matching release has no file for this target"),
 )
@@ -356,15 +357,6 @@ UV_RANGE_NO_WHEELS = re.compile(
     r"\s*cause: Because .+ (?:has|have) (?:no usable wheels|"
     r"no wheels with a matching (?:Python ABI|Python implementation|platform) tag)"
 )
-
-
-def requires_python_claim(reason: str) -> tuple[str | None, str] | None:
-    """The package and version a Requires-Python refusal says uv selects (no package in the second wording)."""
-    if found := re.search(r"Requires-Python: uv may install (\S+) (\S+), whose", reason):
-        return found[1], found[2]
-    if found := re.search(r"Requires-Python: pip and uv select (\S+), but", reason):
-        return None, found[1]
-    return None
 
 
 def classify_uv_range(requirement: str, returncode: int, stdout: str, stderr: str) -> str | None:
@@ -482,20 +474,7 @@ def check_uv_range(case: UvRange) -> dict[str, str | None]:
                 outcome["reason"] = f"uv found no solution; wheelgap: {reason or 'unknown without a reason'}"
             elif case.refusal and reason and case.refusal in reason:
                 agrees = True
-
-                if case.refusal == "Requires-Python:":
-                    # Verify the package and version named in the refusal.
-                    claim = requires_python_claim(reason)
-                    try:
-                        agrees = (
-                            claim is not None
-                            and (claim[0] is None or _key(claim[0]) == _key(Requirement(case.requirement).name))
-                            and Version(claim[1]) == Version(selected)
-                        )
-                    except InvalidVersion:
-                        agrees = False
-
-                elif case.refusal == "newest matching release has no file for this target":
+                if case.refusal == "newest matching release has no file for this target":
                     # uv must actually select an older release.
                     agrees = version is not None and Version(selected) < Version(version)
 
