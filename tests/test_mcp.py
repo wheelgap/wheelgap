@@ -262,6 +262,127 @@ def test_check_project_unreadable_ci_is_not_a_verdict(fake_pypi, gap_wheels, tmp
     assert fake_pypi == []
 
 
+CHECKER = "https://wheelgap.github.io/tracker/check/"
+GITHUB_API = "https://api.github.com/repos/Owner/Name"
+
+
+@pytest.fixture
+def checkout(tmp_path, fixtures, fake_pypi, monkeypatch):
+    """A git checkout of the uvproj fixture (plus FILES), committed and fetched as origin/main, with origin at REMOTE
+    (none when None). `asked` lists the GitHub API URLs looked up; `answers` maps them to GitHub's JSON."""
+    from test_share import commit, git
+
+    from wheelgap import pypi
+
+    asked: list[str] = []
+    answers: dict[str, object] = {GITHUB_API: {"private": False, "default_branch": "main"}}
+    fake = pypi.fetch_json  # fake_pypi's, for everything else
+
+    def fetch_json(url, *args, **kwargs):
+        if url.startswith("https://api.github.com/"):
+            asked.append(url)
+            if isinstance(answers[url], Exception):
+                raise answers[url]
+            return answers[url]
+        return fake(url, *args, **kwargs)
+
+    monkeypatch.setattr(pypi, "fetch_json", fetch_json)
+
+    def make(files: dict[str, str] | None = None, remote: str | None = "git@github.com:Owner/Name.git") -> Path:
+        work = project_lockfile(tmp_path, fixtures)
+        for name, text in (files or {}).items():
+            (work / name).write_text(text, encoding="utf-8")
+        git(work, "init", "-q")
+        git(work, "add", "-A")
+        commit(work, "-qm", "c")
+        if remote is not None:
+            git(work, "remote", "add", "origin", remote)
+            git(work, "update-ref", "refs/remotes/origin/main", "HEAD")
+        return work
+
+    make.asked = asked  # type: ignore[attr-defined]
+    make.answers = answers  # type: ignore[attr-defined]
+    return make
+
+
+def share_url(*calls: dict) -> list:
+    replies = run(init(), *calls)[1:]
+    return [reply["result"]["structuredContent"]["share_url"] for reply in replies]
+
+
+def test_check_lockfile_share_url_for_a_public_repo(checkout):
+    folder = checkout()
+    link = f"{CHECKER}?repo=Owner/Name&lock=uv.lock&py=3.13&t=linux-x86_64"
+    assert share_url(
+        call("check_lockfile", path=str(folder), python="3.13", targets=["linux-x86_64"]),
+        call("check_lockfile", 2, path=str(folder / "uv.lock"), python="3.13", targets=["linux/amd64"], fix=True),
+    ) == [link, link]
+    assert checkout.asked == [GITHUB_API, GITHUB_API]
+
+
+def test_check_project_share_url_for_a_public_repo(checkout, gap_wheels):
+    config = '[tool.wheelgap]\npython = ["3.13", "3.14"]\ntargets = ["linux-x86_64", "win-arm64"]\n'
+    folder = checkout({"pyproject.toml": config})
+    (_, reply) = run(init(), call("check_project", path=str(folder)))
+    data = reply["result"]["structuredContent"]
+    assert data["share_url"] == f"{CHECKER}?repo=Owner/Name&lock=uv.lock&py=3.13,3.14&t=linux-x86_64,win-arm64"
+    assert gap_wheels.calls == 1  # check_project's fix: true doesn't stop the link, as with --share --fix
+    assert checkout.asked == [GITHUB_API]
+
+
+@pytest.mark.parametrize(
+    ("case", "arguments", "asks"),
+    [
+        ("private", {}, True),
+        ("no answer", {}, True),
+        ("edited", {}, True),
+        ("unpushed", {}, True),
+        ("no remote", {}, False),
+        ("gitlab", {}, False),
+        ("config", {}, False),
+        ("offline", {"offline": True}, False),
+        ("glibc", {"glibc": "2.28"}, False),
+        ("no_dev", {"no_dev": True}, False),
+        ("pyodide", {"targets": ["pyodide"]}, False),
+        ("patch", {"python": "3.13.1"}, False),
+        ("mirror", {}, False),
+    ],
+)
+def test_check_lockfile_share_url_is_null_where_share_gives_no_link(checkout, monkeypatch, case, arguments, asks):
+    """A private, local or non-repeatable check: null, in the cases `wheelgap --share` prints a note instead, and
+    GitHub is asked only when its answer could give a link."""
+    files = {"pyproject.toml": '[tool.wheelgap]\nglibc = "2.28"\n'} if case == "config" else None
+    remote = {"no remote": None, "gitlab": "https://gitlab.com/Owner/Name.git"}.get(
+        case, "git@github.com:Owner/Name.git"
+    )
+    folder = checkout(files, remote)
+    if case == "mirror":  # the page reads PyPI, so a run against a mirror isn't the check it would repeat
+        monkeypatch.setenv("WHEELGAP_INDEX_URL", "https://mirror.example.com/pypi")
+    if case == "private":
+        checkout.answers[GITHUB_API] = {"private": True, "default_branch": "main"}
+    elif case == "no answer":
+        checkout.answers[GITHUB_API] = OSError("rate limited")
+    elif case in ("edited", "unpushed"):
+        lock = folder / "uv.lock"
+        lock.write_text(lock.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        if case == "unpushed":
+            from test_share import commit
+
+            commit(folder, "-qam", "c2")
+    target = {"python": "3.13", "targets": ["linux-x86_64"]} | arguments
+    (result,) = share_url(call("check_lockfile", path=str(folder), **target))
+    assert result is None
+    assert checkout.asked == ([GITHUB_API] if asks else [])
+
+
+def test_check_project_share_url_is_null_without_a_verdict(checkout):
+    folder = checkout({"pyproject.toml": '[tool.wheelgap]\npython = "3.13"\n'})
+    (_, reply) = run(init(), call("check_project", path=str(folder)))
+    data = reply["result"]["structuredContent"]
+    assert data["ok"] is None and data["share_url"] is None
+    assert checkout.asked == []
+
+
 @pytest.mark.parametrize("setting", ['glibc = "2.39"', 'distro = "ubuntu-24.04"'])
 def test_check_project_image_libc_beats_config(tmp_path, fixtures, monkeypatch, setting):
     # As with --dockerfile: the image's glibc is what its pip accepts, whatever [tool.wheelgap] says.
@@ -3557,6 +3678,34 @@ def test_explain_install_failure_build_packages_fortran(fake_pypi, fake_files, t
             "distro_python": ["python3.13-devel"],
         },
     }
+
+
+def test_explain_install_failure_build_packages_blas(fake_pypi, fake_files, tmp_path, monkeypatch):
+    # As for scipy, whose build docs name OpenBLAS and LAPACK: the note says a library is named too, where it is.
+    from wheelgap import build
+
+    monkeypatch.setitem(build.LINKS, "nowheels", build.BLAS)
+    pyproject = b'[build-system]\nrequires = ["meson-python"]\nbuild-backend = "mesonpy"\n'
+    path = tmp_path / "nowheels-0.9.tar.gz"
+    with tarfile.open(path, "w:gz") as tar:
+        entry = tarfile.TarInfo("nowheels-0.9/pyproject.toml")
+        entry.size = len(pyproject)
+        tar.addfile(entry, io.BytesIO(pyproject))
+    fake_files.files["nowheels-0.9.tar.gz"] = path.read_bytes()
+    result = explain_failure(
+        log=install_log("uv-ansi.log"), python="3.13", targets=["musl-armv7l", "linux-x86_64"], build_info=True
+    )["structuredContent"]
+    (pkg,) = result["packages"]
+    assert {label: p["command"] for label, p in pkg["build_packages"].items()} == {
+        "3.13 musl-armv7l": "apk add --no-cache build-base openblas-dev pkgconf",
+        "3.13 linux-x86_64": "apt-get update && apt-get install -y build-essential libopenblas-dev liblapack-dev "
+        "pkg-config",
+    }
+    assert pkg["build_packages"]["3.13 musl-armv7l"]["needs"] == ["a C/C++ compiler", "a BLAS/LAPACK library"]
+    assert [note for note in result["notes"] if note.startswith("build_packages")] == [
+        "build_packages: these are build tools and a BLAS/LAPACK library: other libraries the package links against "
+        "(e.g. libxml2 and libxslt for lxml) aren't named"
+    ]
 
 
 def test_explain_install_failure_build_packages_says_why_another_index_gives_none(fake_pypi, fake_files, monkeypatch):

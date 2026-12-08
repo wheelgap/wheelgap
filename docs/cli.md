@@ -4,6 +4,7 @@
 wheelgap [OPTIONS] [INPUT ...]
 wheelgap diff [-p VER] [-t PLATFORM] [--glibc X.Y] [--musl X.Y] [--distro NAME] [--macos X.Y] [--dockerfile PATH] [--json] [--deps] [--fix] OLD NEW
 wheelgap mcp            (or wheelgap-mcp)
+wheelgap init [DIR] [-p VER] [-t PLATFORM] [--yes | --dry-run]
 ```
 
 `INPUT` is a lockfile, a requirements file, a `pyproject.toml`, a script with a `# /// script` block (PEP 723), a
@@ -15,6 +16,47 @@ can be repeated; `-p`, `-t`, `--ignore` and `--advisory` also take comma-separat
 
 `wheelgap --help` lists the flags of the version you run. This page describes `main`; flags marked **after 0.19.0**
 aren't in a release yet.
+
+## `wheelgap init` {#init}
+
+**After 0.19.0.** `wheelgap init [DIR]` sets up the [pull request gate](ci.md#pr-gate) in one command. In the
+repository's root (`DIR`, default: the current directory), it finds the file `wheelgap DIR` reads, the platforms and
+Pythons as [`--suggest-targets`](#suggest-targets) does, and the `.python-version` beside that file, then shows what
+it would write and asks before writing it:
+
+```console
+$ uvx wheelgap init
+Found uv.lock. Pythons from .python-version and CI: 3.12, 3.13. Platforms from CI: linux-x86_64, macos-arm64.
+...
+Write this? [y/N] y
+
+Wrote .github/workflows/wheelgap.yml (fails a pull request that adds a wheel gap).
+Wrote [tool.wheelgap] to pyproject.toml.
+```
+
+- It adds a `[tool.wheelgap]` table with `python` and `targets` (and `glibc`, `musl` or `macos` when every source of
+  those platforms names the same one) at the end of the `pyproject.toml` beside that file, as text: the rest of the
+  file stays byte for byte. `python` is left out when it would only repeat `.python-version`, so a pull request that
+  bumps that file is still checked on the new Python. With no `pyproject.toml` there (a requirements file on its
+  own), `-t` and `-p` go in the workflow's `args` instead, and no `pyproject.toml` is created.
+- It creates `.github/workflows/wheelgap.yml`: the [GitHub Action](ci.md#github-action) with `compare-to: base`
+  and `comment: true`, pinned to the Action release that matches the wheelgap it runs.
+- With a `.gitlab-ci.yml` it prints a [GitLab CI](ci.md#gitlab-ci) job to paste instead of editing that file, and
+  with no `.github` folder beside it, it writes no GitHub workflow.
+- `-p` and `-t` take the place of the Pythons and platforms it found. With no platform in your workflows,
+  `.gitlab-ci.yml` or Dockerfiles, or no Python in `.python-version` or your workflows, it stops and asks for
+  `-t` or `-p`: it doesn't guess.
+- `--dry-run` only prints the plan. `--yes` (`-y`) writes without asking; with no terminal to ask, nothing is written
+  without it.
+- It never changes what is already there. A `pyproject.toml` that already has `[tool.wheelgap]`, an existing
+  `.github/workflows/wheelgap.yml`, or another workflow that already runs the wheelgap Action stops it before anything
+  is written, and so does a `pyproject.toml` that a table added at its end would read differently. So does a folder that
+  isn't a git repository's root, and a requirements file that includes others with `-r` or `-c`, which
+  `compare-to` can't read from git.
+
+It exits 0 when it wrote the files (or with `--dry-run`, or when you answer no), and 2 when it stopped. A file or
+folder named `init` in the current directory is still checked as an input: `wheelgap ./init` or `wheelgap init` both
+read it.
 
 ## Targets
 
@@ -876,7 +918,8 @@ With `--explain`, also say what each `source` build needs (`build needs: at leas
 a root `meson.build` or `CMakeLists.txt` requires Fortran. With `--fix`, also say which
 distro packages to install to build a gap with no fix on a Linux target (`apk add --no-cache build-base` on Alpine,
 `apt-get update && apt-get install -y build-essential` on Debian or Ubuntu, `dnf install -y gcc gcc-c++ make` on RHEL
-or Amazon Linux, read from a glibc 2.28 or 2.34 floor, adding `gfortran` or `gcc-gfortran`, with the C compiler's packages, when Fortran is required);
+or Amazon Linux, read from a glibc 2.28 or 2.34 floor, adding `gfortran` or `gcc-gfortran`, with the C compiler's packages, when Fortran is required,
+and for scipy, whose build docs name one, a BLAS/LAPACK library on Alpine, Debian and Ubuntu);
 only those gaps' sdists are read then.
 When the sdist it read has no compiled-language files and builds with a plain backend, the table marks its `source`
 cells `source*` (with a footnote under the table, in `--markdown` too), the summary says how many of the packages that
@@ -1082,6 +1125,26 @@ the targets you check, and so which packages to let through:
   either order. pip's `--only-binary` covers only what it finds on an index, so pip still builds a requirement given
   by path, URL or `-e` (unless it's a wheel); uv pip refuses to build a path or URL one (not an editable one) unless a
   `--no-binary` line names it. `--lockdown` lists those requirements; what they install in turn isn't checked.
+- For one poetry.lock: `only-binary = [":all:"]`, with `no-binary` naming each package that still has to build, in
+  the `[installer]` table of the project's `poetry.toml` (where `poetry config --local installer.only-binary :all:`
+  writes). This needs Poetry 2.2.0 or later when a package is listed: from 2.2.0 a name in `no-binary` wins over
+  `:all:` ([#10278](https://github.com/python-poetry/poetry/pull/10278)), while 2.0 and 2.1 refuse both files of a
+  listed package, and Poetry 1.x has no `only-binary`. Poetry applies these only to packages from an index: it
+  builds a git, path, file or URL dependency whatever they say, so those are named but not listed. It installs what a
+  build needs with its global settings, not `poetry.toml`'s, and `POETRY_INSTALLER_ONLY_BINARY` /
+  `POETRY_INSTALLER_NO_BINARY` take the place of the file's keys where they're set
+  ([configuration](https://python-poetry.org/docs/configuration/#installerno-binary)). Checked with Poetry 2.5.2.
+- For one pylock.toml: the same `--only-binary :all:` and `--no-binary NAME` options, on the install command, since
+  the lock holds no options: `pip install -r pylock.toml --only-binary :all: --no-binary NAME`, in that order. pip
+  reads a pylock.toml from 26.1, and takes `--no-binary` with it from 26.3 (before, it fetched the sdist from the
+  index instead of the lock's, or failed). `uv pip install -r pylock.toml` takes the same options in either order.
+  pip builds a `directory`, `vcs` or non-wheel `archive` entry whatever `--only-binary` says, and uv pip refuses to
+  unless `--no-binary` names it, so those are listed. Checked with pip 26.3 and uv 0.13.13.
+
+wheelgap reads neither `poetry.toml`'s installer settings nor an install command's options, so for these two
+`--lockdown` only prints the plan (no `--write`, no `--lockdown-format`), and `--fail-on missing` can't be the gate
+below: run `wheelgap lockdown` again when the lock changes. A Pipfile.lock, pdm.lock or pixi.lock is refused: what
+pipenv, PDM and pixi can be told to refuse at install time hasn't been checked yet.
 
 The settings are **complete** (exit code 0) when they cover every build on the targets checked. They aren't (exit
 code 1, or 0 with [`--exit-zero`](#exit-zero)) when:
@@ -1089,8 +1152,8 @@ code 1, or 0 with [`--exit-zero`](#exit-zero)) when:
 - a package has a wheel on some targets and builds on others. Listing it would make it build everywhere, needing a
   compiler where a wheel works today, so it's named with [`--fix`](#fix)'s way out (an upgrade, or a gap wheel) and
   the settings refuse it until it has a wheel;
-- a uv.lock's git, path or URL entry shares its name with an index package that has wheels: uv's settings go by name,
-  so none lets only that one build;
+- a uv.lock's git, path or URL entry (or a pylock.toml's directory, vcs or archive entry) shares its name with an
+  index package that has wheels: the settings go by name, so none lets only that one build;
 - a package couldn't be looked up;
 - a requirements file was checked without what it installs in turn: run with [`--deps`](#deps), or on a file with a
   `--hash` for every requirement, which pip installs nothing beyond. A path, URL or `-e` requirement's own
@@ -1098,7 +1161,7 @@ code 1, or 0 with [`--exit-zero`](#exit-zero)) when:
 
 The settings hold for the targets checked, at the glibc, musl and macOS versions checked: a package may need a build
 on another platform or Python, or on an older glibc, where its wheel doesn't fit. Check every target you install on.
-For a uv.lock, wheelgap checks every extra and group unless `--extra`, `--group`, `--no-dev` or `--only-group`
+For a uv.lock or a poetry.lock, wheelgap checks every extra and group unless `--extra`, `--group`, `--no-dev` or `--only-group`
 narrows it, and then says the settings cover only those. A package let through still builds, and what its build
 needs (setuptools, cmake, ...) then installs only from wheels: wheelgap doesn't check that.
 
@@ -1107,9 +1170,10 @@ index package that would need a build shows as `missing`. So `wheelgap --fail-on
 in `[tool.wheelgap]`), in CI or its [GitHub Action](ci.md), fails when a change adds one. wheelgap doesn't check git,
 path or URL dependencies, which uv refuses to build unless they're listed.
 
-It refuses, with exit code 2 and before any lookup, more than one input, any input but a project's uv.lock or a
-requirements file, and an input whose settings already restrict builds (any `no-build`, `no-binary`,
-`no-build-package` or `no-binary-package` key, even one set to false, or `--only-binary` / `--no-binary` lines):
+It refuses, with exit code 2 and before any lookup, more than one input, any input but a project's uv.lock, a
+poetry.lock, a pylock.toml or a requirements file, and an input whose settings already restrict builds (any
+`no-build`, `no-binary`, `no-build-package` or `no-binary-package` key, even one set to false, `--only-binary` /
+`--no-binary` lines, or `installer.no-binary` / `installer.only-binary` in the `poetry.toml` beside a poetry.lock):
 remove those to plan again. It turns on `--fix` unless the run is offline, has text and `--json` output (the
 `lockdown` key) but not `--markdown` or `--print-gap-wheel-snippet`, counts an [`--ignore`](#ignore)d package, which
 still installs, and doesn't use `--fail-on` or `--quiet`.
@@ -1117,6 +1181,8 @@ still installs, and doesn't use `--fail-on` or `--quiet`.
 ```console
 wheelgap lockdown uv.lock -p 3.13 -t linux-x86_64,linux-aarch64,win-amd64
 wheelgap lockdown requirements.txt -p 3.12 --distro alpine --deps
+wheelgap lockdown poetry.lock -p 3.13 -t linux-x86_64,linux-aarch64
+wheelgap lockdown pylock.toml -p 3.13 -t linux-x86_64,win-amd64
 ```
 
 ### `--write` (with `--lockdown`) {#lockdown-write}
@@ -1301,8 +1367,10 @@ committed, a commit not pushed or a file only on another branch gives no link. N
 repository, a folder without a remote, a remote that isn't on github.com, an input that isn't a file or folder (a
 package name), a `WHEELGAP_INDEX_URL` mirror, or a run the checker can't repeat (`--dist`, `--dockerfile`, `diff`,
 `--glibc` and other flags it has no setting for, or a pinned patch such as `-p 3.13.1`, since the page checks
-minor versions). A note on stderr says why. The link goes to stdout, or to stderr with
-`--json` or `--markdown`. It is never built with `--offline`, and package names are never sent.
+minor versions). A note on stderr says why. `--fix`, `--json`, `--markdown` and `--exit-zero` change only what's
+printed, so they don't stop the link. The link goes to stdout, or to stderr with
+`--json` or `--markdown`. It is never built with `--offline`, and package names are never sent. The MCP server's
+`check_project` and `check_lockfile` return the same link as `share_url`.
 
 ### `--list-targets` {#list-targets}
 
