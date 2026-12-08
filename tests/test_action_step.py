@@ -591,6 +591,172 @@ def test_summary_false_skips_the_summary_but_not_the_output(run):
     assert r["code"] == 1 and r["summary"] == "" and r["output"].startswith("report=")
 
 
+# lockdown: true (#922), run by the same step, with and without compare-to.
+LOCKDOWN = {"WHEELGAP_COMPARE_TO": "", "WHEELGAP_LOCKDOWN": "true"}
+LOCKDOWN_MARK = "<!-- wheelgap-lockdown lockfile=uv.lock -->"
+PYPROJECT = '[project]\nname = "app"\nversion = "0.1.0"\nrequires-python = ">=3.13"\n'
+
+
+def build_settings(work, uv=None):
+    """The project's pyproject.toml beside the fixture lock, with these [tool.uv] lines, or none."""
+    (work / "pyproject.toml").write_text(PYPROJECT + (f"\n[tool.uv]\n{uv}" if uv else ""), encoding="utf-8")
+
+
+def commit_settings(work, uv=None):
+    build_settings(work, uv)
+    git(work, "add", "pyproject.toml")
+    git(work, "commit", "-qm", "settings")
+    return git(work, "rev-parse", "HEAD")
+
+
+def errors(log):
+    return [line for line in log.splitlines() if line.startswith("::error")]
+
+
+def test_lockdown_without_build_settings_shows_the_plan_and_passes(run):
+    build_settings(run.work)
+    r = run(**LOCKDOWN)
+    assert r["code"] == 0, r["log"]
+    assert r["summary"].startswith("### wheelgap lockdown\n")
+    assert "It has no build settings yet, so nothing fails" in r["summary"]
+    text = html.unescape(r["summary"])
+    assert "add these keys to the <code>[tool.uv]</code> table in <code>pyproject.toml</code>" in text
+    assert '<pre>no-build = true\nno-binary-package = ["nativeext"]</pre>' in text
+    # armlib builds only on musl-aarch64: listing it would build it on linux-x86_64 too.
+    assert "<b>Not complete:</b> <code>armlib</code> has a wheel on some targets" in r["summary"]
+    assert r["output"].startswith("report=") and r["gh"] == [] and errors(r["log"]) == []
+
+
+def test_lockdown_posts_the_plan_though_it_passes(run):
+    build_settings(run.work)
+    r = run(**LOCKDOWN, WHEELGAP_COMMENT="true")
+    assert r["code"] == 0 and writes(r) == ["api -X POST repos/o/r/issues/7/comments"]
+    assert r["body"] == f"{LOCKDOWN_MARK}\n{r['summary']}"
+    # Its own comment, never the compare-to one for the same lockfile.
+    r = run(**LOCKDOWN, WHEELGAP_COMMENT="true", GH_COMMENTS=json.dumps([mine(3, MARK), mine(4, LOCKDOWN_MARK)]))
+    assert writes(r) == ["api -X PATCH repos/o/r/issues/comments/4"]
+
+
+def test_lockdown_fails_a_build_the_settings_refuse_and_names_the_line(run):
+    build_settings(run.work, 'no-build = true\nno-binary-package = ["other"]\n')
+    r = run(**LOCKDOWN, WHEELGAP_COMMENT="true")
+    assert r["code"] == 1, r["log"]
+    text = html.unescape(r["summary"])
+    assert "Builds are off (<code>no-build = true</code> in <code>pyproject.toml</code>). 2 packages need" in text
+    assert "<td><code>nativeext</code></td><td><code>0.3</code></td>" in text
+    # The names already listed stay.
+    assert '<pre>no-binary-package = ["other", "nativeext"]</pre>' in text
+    assert "it has a wheel on <code>linux-x86_64</code>, so allowing it would make it build there too" in text
+    assert errors(r["log"]) == [
+        "::error file=uv.lock,title=armlib%3A blocked by lockdown::armlib needs a build the settings refuse on "
+        "musl-aarch64. The job summary says what to do.",
+        "::error file=uv.lock,title=nativeext%3A blocked by lockdown::nativeext needs a build the settings refuse "
+        "on linux-x86_64, musl-aarch64. The job summary says what to do.",
+    ]
+    assert writes(r) == ["api -X POST repos/o/r/issues/7/comments"]
+    assert r["body"] == f"{LOCKDOWN_MARK}\n{r['summary']}"
+
+
+def test_lockdown_gives_the_way_out_for_a_package_it_cant_allow(run):
+    build_settings(run.work, 'no-build = true\nno-binary-package = ["nativeext"]\n')
+    r = run(**LOCKDOWN, WHEELGAP_FIX="true", STUB_RELEASES="1")
+    assert r["code"] == 1, r["log"]
+    assert "so allowing it would make it build there too: upgrade to <code>1&#46;6&#46;0</code>" in r["summary"]
+    assert "<pre>" not in r["summary"]  # nothing it could list
+
+
+def test_lockdown_passes_when_the_settings_allow_every_build(run):
+    build_settings(run.work, 'no-build = true\nno-binary-package = ["nativeext"]\n')
+    r = run(**LOCKDOWN, WHEELGAP_ARGS="uv.lock -p 3.13 -t linux-x86_64", WHEELGAP_COMMENT="true")
+    assert r["code"] == 0, r["log"]
+    assert "and every package installs as they allow." in r["summary"]
+    assert writes(r) == []  # nothing to say on a new pull request
+    r = run(
+        **LOCKDOWN,
+        WHEELGAP_ARGS="uv.lock -p 3.13 -t linux-x86_64",
+        WHEELGAP_COMMENT="true",
+        GH_COMMENTS=json.dumps([mine(4, LOCKDOWN_MARK)]),
+    )
+    assert writes(r) == ["api -X PATCH repos/o/r/issues/comments/4"]
+
+
+@pytest.mark.parametrize(
+    "overrides, says",
+    [
+        ({"WHEELGAP_LOCKDOWN": "yes"}, "lockdown must be true or false"),
+        ({"WHEELGAP_DIST": "dist"}, "dist can't be combined with lockdown"),
+        ({"WHEELGAP_ARGS": f"{ARGS} --fail-on source"}, "args can't set --fail-on"),
+        ({"WHEELGAP_ARGS": f"{ARGS} --exit"}, "args can't set --fail-on"),
+        ({"WHEELGAP_ARGS": f"{ARGS} --lockdown-format=env"}, "args can't set --fail-on"),
+        ({"WHEELGAP_ARGS": "-p 3.13 uv.lock"}, "args must start with the lockfile's path"),
+        ({"WHEELGAP_ARGS": "nope.lock -p 3.13"}, "and that file must exist"),
+    ],
+)
+def test_lockdown_refusals(run, overrides, says):
+    r = run(**(LOCKDOWN | overrides))
+    assert r["code"] == 2
+    assert r["log"].startswith("::error::wheelgap: ") and says in r["log"].splitlines()[0]
+    assert r["summary"] == "" and r["gh"] == []
+
+
+def test_lockdown_refuses_an_input_it_cant_plan_for(run):
+    shutil.copy(ROOT / "tests" / "fixtures" / "poetryproj" / "poetry.lock", run.work / "poetry.lock")
+    r = run(**LOCKDOWN, WHEELGAP_ARGS="poetry.lock -p 3.13 -t linux-x86_64")
+    assert r["code"] == 2
+    assert "The check couldn&#39;t run" in r["summary"] and "plan for this input" in r["summary"]
+
+
+def test_lockdown_with_compare_to_excuses_an_existing_build_while_the_settings_stay(run):
+    # nativeext needs a build no-build refuses, on the base too: not this change's doing.
+    sha = commit_settings(run.work, "no-build = true\n")
+    r = run(WHEELGAP_LOCKDOWN="true", WHEELGAP_COMPARE_TO=sha)
+    assert r["code"] == 0, r["log"]
+    assert "Nothing got worse." in r["summary"] and "#### Lockdown" in r["summary"]
+    assert "The build settings are the same as on the base" in r["summary"]
+    assert errors(r["log"]) == []
+
+
+def test_lockdown_with_compare_to_checks_every_build_when_the_settings_change(run):
+    sha = commit_settings(run.work, "no-build = true\n")
+    build_settings(run.work, 'no-build = true\nno-binary-package = ["other"]\n')
+    r = run(
+        WHEELGAP_LOCKDOWN="true",
+        WHEELGAP_COMPARE_TO=sha,
+        WHEELGAP_COMMENT="true",
+        GH_COMMENTS=json.dumps([mine(9, MARK)]),
+    )
+    assert r["code"] == 1, r["log"]
+    assert "Nothing got worse." in r["summary"] and "<b>This change edits the build settings</b>" in r["summary"]
+    assert '<pre>no-binary-package = ["other", "nativeext"]</pre>' in html.unescape(r["summary"])
+    assert len(errors(r["log"])) == 2
+    assert writes(r) == ["api -X PATCH repos/o/r/issues/comments/9"]
+    assert "Resolved" not in r["body"]
+
+
+def test_lockdown_with_compare_to_turning_builds_on_fails_the_builds_it_leaves_out(run):
+    sha = commit_settings(run.work)
+    build_settings(run.work, 'no-build = true\nno-binary-package = ["nativeext"]\n')
+    r = run(WHEELGAP_LOCKDOWN="true", WHEELGAP_COMPARE_TO=sha)
+    # armlib's musl-aarch64 build was a build on the base, and is refused now.
+    assert r["code"] == 1, r["log"]
+    assert "1 package got worse." in r["summary"] and "<b>This change edits the build settings</b>" in r["summary"]
+
+
+def test_lockdown_with_compare_to_adds_the_plan(run):
+    sha = commit_settings(run.work)
+    r = run(WHEELGAP_LOCKDOWN="true", WHEELGAP_COMPARE_TO=sha, WHEELGAP_COMMENT="true")
+    assert r["code"] == 0, r["log"]
+    assert "Nothing got worse." in r["summary"] and "has no build settings yet" in r["summary"]
+    assert writes(r) == ["api -X POST repos/o/r/issues/7/comments"] and r["body"].startswith(MARK)
+
+
+def test_the_action_routes_lockdown_to_the_compare_step():
+    text = (ROOT / "action.yml").read_text(encoding="utf-8")
+    assert "      if: inputs.compare-to == '' && (inputs.lockdown == 'false' || inputs.lockdown == '')\n" in text
+    assert "      if: inputs.compare-to != '' || (inputs.lockdown != 'false' && inputs.lockdown != '')\n" in text
+    assert "        WHEELGAP_LOCKDOWN: ${{ inputs.lockdown }}\n" in text
+
+
 def run_step_script() -> str:
     """The first step's script: the lockfile or --dist check."""
     return (ROOT / "scripts" / "action_check_step.sh").read_text(encoding="utf-8")

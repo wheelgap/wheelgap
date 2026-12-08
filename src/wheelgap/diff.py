@@ -53,7 +53,7 @@ from pathlib import Path
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import InvalidName, canonicalize_name
 
-from . import __version__, fix, gapwheels, github, origin, suggest
+from . import __version__, fix, gapwheels, github, lockdown, origin, suggest
 from .api import Result, _check_lockfile, check_packages, explain_issues_urls, make_targets, running_python
 from .check import (
     CELL,
@@ -1416,6 +1416,7 @@ def _main(argv: list[str] | None, prog: str) -> int:
                 )
             )
         return 2
+    build_settings: dict[str, dict[str, object] | None] | None = None
     try:
         # As in the main command, before any lookup: a /simple URL there would make every package `unknown`.
         _check_index_url()
@@ -1436,6 +1437,12 @@ def _main(argv: list[str] | None, prog: str) -> int:
                     read.append((read_git_ref(*ref, Path(tmp)) if ref is not None else path, ref))
                 for (path, _), label in zip(read, (args.old, args.new), strict=True):
                     _input_index_url(path, label)  # before any lookup, for either side
+                if os.environ.get(lockdown.ACTION_VARIABLE) == "1":
+                    # The Action's lockdown input: whether the change edits the build settings (each side's own).
+                    build_settings = {
+                        side: lockdown.settings_in_force(Path(path))
+                        for side, (path, _) in zip(("old", "new"), read, strict=True)
+                    }
             # The old side's own Python, read now so it can stand in for an unpinned new side's when markers are
             # matched below, as it does when the targets are made.
             old_set = project_python(read[0][0]) if read and not args.python else SideSetting()
@@ -1667,7 +1674,10 @@ def _main(argv: list[str] | None, prog: str) -> int:
                 add_comment_suggestions(report, rows, sources, targets)
             except Exception:
                 pass  # An optional lookup must not change the comparison's report or exit code.
-        print(json_report(report, targets, fixes))
+        text = json_report(report, targets, fixes)
+        if build_settings is not None:
+            text = json.dumps({**json.loads(text), "build_settings": build_settings}, indent=2)
+        print(text)
     else:
         if report.interpreter is not None:
             print(interpreter_line(report.interpreter))

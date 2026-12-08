@@ -38,14 +38,15 @@ inputs:
   comment:
     description: >
       With compare-to, also post a pull request comment when something got worse, and update it on later runs
-      (true or false). Needs the pull-requests write permission, and is refused on pull_request_target and
-      workflow_run events; see the README.
+      (true or false); with lockdown, also when there's a plan to show. Needs the pull-requests write permission, and
+      is refused on pull_request_target and workflow_run events; see the README.
     required: false
     default: "false"
   fix:
     description: >
       With compare-to, say how to fix each gap that got worse, in the job summary and the comment, as --fix does: an
       upgrade to a newer official release first, else an unofficial gap wheel, else none and why (true or false).
+      With lockdown, the same for a package the build settings can't allow without losing a wheel elsewhere.
       It looks the gap packages up on PyPI (only those positively from PyPI) and reads wheelgap's gap wheel list;
       it never changes the result.
     required: false
@@ -62,6 +63,16 @@ inputs:
       updated. Leave it empty for the default token (github-actions[bot]) or a personal token (its user).
     required: false
     default: ""
+  lockdown:
+    description: >
+      Keep source builds off (true or false). While the project has no build settings, the job summary (and with
+      comment: true, a pull request comment) shows the plan wheelgap lockdown prints, and nothing fails. Once its
+      no-build settings are in, the step is the gate: it fails when a package needs a build the settings refuse, and
+      says which line would allow it. args must start with the lockfile (a uv.lock or a requirements file). With
+      compare-to, only what the change adds or makes worse fails, as usual, unless the change edits the build
+      settings: then every build is checked against the new ones. It can't be combined with dist.
+    required: false
+    default: "false"
   dist:
     description: >
       A folder with the wheels and sdist about to be uploaded (e.g. "dist", after `uv build` or
@@ -73,19 +84,19 @@ inputs:
 
 outputs:
   report:
-    description: With compare-to, the path of the Markdown report that went to the job summary.
+    description: With compare-to or lockdown, the path of the Markdown report that went to the job summary.
     value: ${{ steps.compare.outputs.report }}
   comment:
     description: >
-      With compare-to, the path of the pull request comment's Markdown body: what comment: true posts or edits,
-      written whether or not it does.
+      With compare-to or lockdown, the path of the pull request comment's Markdown body: what comment: true posts or
+      edits, written whether or not it does.
     value: ${{ steps.compare.outputs.comment }}
 
 runs:
   using: composite
   steps:
     - name: Run wheelgap
-      if: inputs.compare-to == ''
+      if: inputs.compare-to == '' && (inputs.lockdown == 'false' || inputs.lockdown == '')
       shell: bash
       env:
         WHEELGAP_ARGS: ${{ inputs.args }}
@@ -102,13 +113,14 @@ runs:
 
     - name: Compare with the base
       id: compare
-      if: inputs.compare-to != ''
+      if: inputs.compare-to != '' || (inputs.lockdown != 'false' && inputs.lockdown != '')
       shell: bash
       env:
         WHEELGAP_ARGS: ${{ inputs.args }}
         WHEELGAP_DIST: ${{ inputs.dist }}
         WHEELGAP_SUMMARY: ${{ inputs.summary }}
         WHEELGAP_COMPARE_TO: ${{ inputs.compare-to }}
+        WHEELGAP_LOCKDOWN: ${{ inputs.lockdown }}
         WHEELGAP_COMMENT: ${{ inputs.comment }}
         WHEELGAP_FIX: ${{ inputs.fix }}
         WHEELGAP_TOKEN: ${{ inputs.comment == 'true' && inputs.github-token || '' }}

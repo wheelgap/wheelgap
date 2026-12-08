@@ -22,6 +22,48 @@ Packages explicitly allowed to build still show as `source` and pass this gate. 
 [GitHub Action](#github-action), put the same thing in `args` (`uv.lock -t linux-x86_64 --fail-on missing`)
 and leave out `compare-to`, so any `missing` package fails, not only a new one.
 
+### With the Action's `lockdown` input {#lockdown}
+
+`lockdown: true` does both halves in one workflow. While the project has no build settings, the run's summary page
+shows the plan `wheelgap lockdown` prints (with `comment: true`, so does a pull request comment), and nothing fails.
+Once the settings are in, the same step is the gate: it fails when a package needs a build the settings refuse, and
+names the `no-binary-package` line (or pip's `--no-binary` lines) that would allow it, keeping the names already
+there. A package with a wheel on some targets and a build on others can't be allowed exactly, since listing it would
+make it build everywhere, so it gets `--fix`'s way out instead (an upgrade, else a gap wheel).
+
+```yaml
+# .github/workflows/wheelgap-lockdown.yml
+name: wheelgap lockdown
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write  # for the comment only
+jobs:
+  lockdown:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: wheelgap/wheelgap@v0.19.0
+        with:
+          args: uv.lock -p 3.13 -t linux-x86_64,linux-aarch64  # the lockfile first, then the targets you install on
+          lockdown: true
+          comment: true  # the plan, then any build the settings refuse, in one comment edited on later pushes
+```
+
+- `args` starts with the lockfile: a project's `uv.lock`, or a requirements file. It can't set `--fail-on`,
+  `--exit-zero`, `--json`, `--markdown`, `--lockdown` or `--write`, which the Action sets itself.
+- Without `comment: true`, drop `pull-requests: write`: the job summary has everything.
+- A package wheelgap couldn't look up fails the gate too, as it does with `--fail-on missing`.
+- `lockdown` can't be combined with `dist`.
+
+With [`compare-to`](#compare-to) as well, a pull request fails only on a build it adds or a package it makes worse,
+as usual, while the build settings stay the same. A pull request that changes them (turns on `no-build`, or edits
+`no-binary-package`) is checked differently: every build the lockfile needs is checked against its new settings,
+since that's the change that makes an existing build start failing. Each side's settings are read from its own
+`pyproject.toml` or `uv.toml` beside the lockfile; settings the base reads from a parent folder count as a change.
+
 ## GitHub Action
 
 Copy this workflow as it is; it works in public and private repositories:
