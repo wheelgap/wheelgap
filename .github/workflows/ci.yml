@@ -63,6 +63,21 @@ jobs:
       - run: uv run --group dev ruff format --check --diff .
       - run: uv run --group dev mypy
 
+  poetry-plugin:
+    # integrations/poetry: `poetry wheelgap` against real Poetry 2 and this checkout's wheelgap, offline.
+    name: Poetry plugin
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: integrations/poetry
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv run --python 3.13 pytest -v
+
   uv-flags:
     # --dockerfile-inputs' table of uv flags (_UV_FLAGS) against a real uv, offline, in about a minute. The uv is
     # pinned, so a new uv release can't fail an unrelated PR: the weekly uv flags workflow checks the latest one.
