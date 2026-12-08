@@ -203,7 +203,12 @@ def test_gh_reads_the_repos_tool_wheelgap(github, capsys):
         ({"backend/uv.lock": UV_LOCK}, "gh: reads only the root"),
         ({"requirements.txt": b"# nothing yet\n"}, "has nothing to check"),
         ({"pyproject.toml": b'[project]\nname = "app"\nversion = "1"\n'}, "has nothing to check"),
-        ({"requirements.txt": b"-r ../../../../etc/hosts\n"}, "isn't there: clone the repository instead"),
+        ({"requirements.txt": b"-r ../../../../etc/hosts\n"}, "outside the repository, which gh: never reads"),
+        ({"requirements.txt": b"--requirement=/etc/hosts\n"}, "outside the repository, which gh: never reads"),
+        ({"requirements.txt": b"purewheel==3.1 \\\n  -c/etc/hosts\n"}, "outside the repository"),
+        ({"requirements.txt": b"--constr ../x.txt\n"}, "outside the repository"),
+        ({"requirements.txt": b"-r ${HOME}/reqs.txt\n"}, "outside the repository"),
+        ({"requirements.txt": b"-r https://example.com/reqs.txt\n"}, "outside the repository"),
         ({"requirements.txt": b"-r deps/base.txt\n", "deps/base.txt": b"purewheel==3.1\n"}, "isn't there"),
         ({"uv.lock": ("symlink", b"locks/uv.lock")}, "uv.lock in acme/app at aaaaaaaaaaaa is a symlink"),
         (

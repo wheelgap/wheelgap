@@ -221,8 +221,47 @@ class Relabel:
         return getattr(self._stream, name)
 
 
+_INCLUDE_LONG = ("--requirement", "--constraint")
+
+
+def _include_values(text: str) -> list[str]:
+    """The files a requirements file's -r and -c lines name (and --requirement, --constraint, their `=` forms and the
+    abbreviations pip's optparse takes), read loosely: anything that may be one is listed, so it can be checked
+    before the file is parsed."""
+    values = []
+    for line in text.replace("\\\r\n", " ").replace("\\\n", " ").splitlines():
+        words = line.split("#", 1)[0].split() if not line.lstrip().startswith("#") else []
+        for index, word in enumerate(words):
+            nxt = words[index + 1] if index + 1 < len(words) else ""
+            name, eq, attached = word.partition("=")
+            if word in ("-r", "-c"):
+                values.append(nxt)
+            elif word.startswith(("-r", "-c")) and not word.startswith("--"):
+                values.append(word[2:].removeprefix("="))
+            elif word.startswith("--") and len(name) >= 3 and any(long.startswith(name) for long in _INCLUDE_LONG):
+                values.append(attached if eq else nxt)
+    return values
+
+
+def _outside_include(root: Path) -> str | None:
+    """A -r or -c in a fetched requirements file that points outside the fetched folder, at a URL or through an
+    environment variable, before anything reads it: the error for a file that can't be parsed would quote it."""
+    resolved = root.resolve()
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or not (path.suffix in REQUIREMENTS_SUFFIXES or path.name == "requirements.lock"):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for value in _include_values(text):
+            target = (path.parent / value.strip("\"'")).resolve() if value else path
+            if "://" in value or "$" in value or not target.is_relative_to(resolved):
+                return f"{path.relative_to(root).as_posix()} includes {value or 'a file'} with -r or -c"
+    return None
+
+
 def verify(root: Path, at: str) -> None:
     """Refuse what the fetched root can't answer for sure, before anything is looked up."""
+    if (include := _outside_include(root)) is not None:
+        raise GitHubError(f"{at}: {include}, outside the repository, which gh: never reads")
     try:
         source = load_directory(root)
     except SourceError as e:
