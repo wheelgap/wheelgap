@@ -365,6 +365,10 @@ def test_a_dry_run_writes_nothing_and_shows_the_issue(watch):
         ({"WHEELGAP_EVENT": "pull_request_target"}, "not on pull requests"),
         ({"WHEELGAP_ARGS": f"{ARGS} --json"}, "args can't set --json"),
         ({"WHEELGAP_ARGS": f"{ARGS} --exit-zero"}, "args can't set --json"),
+        ({"WHEELGAP_ARGS": f"{ARGS} --fa=missing"}, "args can't set --json"),  # an abbreviation of --fail-on
+        ({"WHEELGAP_ARGS": f"{ARGS} --exi"}, "args can't set --json"),
+        ({"WHEELGAP_ARGS": f"{ARGS} --mar"}, "args can't set --json"),
+        ({"WHEELGAP_ARGS": f"{ARGS} --lockdown-format env"}, "args can't set --json"),
         ({"WHEELGAP_ARGS": "-p 3.13 uv.lock"}, "args must start with the lockfile's path"),
         ({"WHEELGAP_ARGS": "nope.lock"}, "and that file must exist"),
         ({"WHEELGAP_COMMENT_AUTHOR": "my app"}, "comment-author must be a GitHub login"),
@@ -388,6 +392,31 @@ def test_refusals(watch, overrides, says):
 def test_a_failed_request_fails_the_step(watch, overrides, says):
     r = watch(**overrides)
     assert r["code"] == 2 and f"::error::wheelgap: {says}" in r["log"]
+
+
+def test_an_option_that_only_starts_like_a_refused_one_is_passed_on(watch):
+    r = watch(WHEELGAP_ARGS=f"{ARGS} --distro alpine")  # not --dist
+    assert r["code"] == 0, r["log"]
+    assert writes(r) == ["api -X POST repos/o/r/issues"]
+
+
+def test_an_open_issue_stays_as_it_is_while_its_gaps_cant_be_looked_up():
+    listed = {"armlib|musl-aarch64": {"fix": upgrade()}, "other|linux-x86_64": {"fix": upgrade()}}
+    existing = issue(7, body=f"{MARK}\n{aw.state_line(listed)}\nold")
+    data = report(
+        package(),
+        package("other", "1.0", {"linux-x86_64": {"kind": "none", "reason": "not_looked_up"}}),
+    )
+    current = aw.fixed_gaps(data)
+    assert list(current) == ["armlib|musl-aarch64"]
+    assert aw.decide(current, existing, aw.unsure_gaps(data)) == "none"
+    # Nor closed when the lookup failed for all of them (the status is unknown).
+    data = report(package(fixes={}, results={"musl-aarch64": "unknown"}), package("other", "1.0", {}))
+    assert aw.decide(aw.fixed_gaps(data), existing, aw.unsure_gaps(data)) == "none"
+    # A gap that's really gone still edits or closes it.
+    data = report(package(), package("other", "1.0", {}))
+    assert aw.decide(aw.fixed_gaps(data), existing, aw.unsure_gaps(data)) == "edit"
+    assert aw.decide({}, existing, set()) == "close"
 
 
 def test_an_apps_login_reads_only_its_own_issues(watch):

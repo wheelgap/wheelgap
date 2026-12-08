@@ -27,12 +27,16 @@ author=$WHEELGAP_COMMENT_AUTHOR
   || fail "comment-author must be a GitHub login, such as my-app[bot]"
 [[ "${GITHUB_REPOSITORY:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "GITHUB_REPOSITORY isn't owner/name"
 set -- $WHEELGAP_ARGS
-# The Action adds --fix, --json and --exit-zero itself; these would change what the report says.
+# The Action adds --fix, --json and --exit-zero itself; these would change what the report says. argparse also takes
+# any unambiguous abbreviation (--fa for --fail-on), so an option that starts one of these names is refused too, but
+# not one that only shares a start with it (--distro).
 for arg in "$@"; do
-  case "$arg" in
-    --js* | --mark* | --lock* | --wri* | --dis* | --exit* | --fail*)
-      fail "with watch: true, args can't set --json, --markdown, --lockdown, --write, --dist, --exit-zero or --fail-on" ;;
-  esac
+  opt=${arg%%=*}
+  [[ "$opt" == --?* ]] || continue
+  for name in --json --markdown --lockdown --lockdown-format --write --write-constraints --dist --exit-zero --fail-on; do
+    [[ "$name" == "$opt"* ]] \
+      && fail "with watch: true, args can't set --json, --markdown, --lockdown, --write, --dist, --exit-zero or --fail-on"
+  done
 done
 lockfile=${1:-}
 case "$lockfile" in

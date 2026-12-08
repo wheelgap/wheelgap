@@ -20,6 +20,8 @@ the standard library and that file, never wheelgap.
 - No gap has a fix: an open issue is closed (its body says so), else nothing. Some do: no issue, so one is opened; an
   open issue is edited when the set changed; a closed one is reopened only when a gap has a fix it didn't have when the
   issue was closed, so a person's closing stands until there's something new.
+- A gap the open issue lists that this run couldn't answer for (its releases weren't looked up, or its status is
+  `unknown`) leaves the issue as it is: a lookup that failed once mustn't close it, or drop a fix that's still there.
 - Each row carries the evidence for its fix, never a date: the release's files on PyPI, or the gap wheel's download
   URL and its sha256.
 """
@@ -112,6 +114,19 @@ def fixed_gaps(data: dict) -> dict[str, dict]:
     return out
 
 
+def unsure_gaps(data: dict) -> set[str]:
+    """Keys this run can't answer for: a gap whose releases weren't looked up, or a target whose status is unknown."""
+    out: set[str] = set()
+    for pkg in data["packages"]:
+        for target, fix in pkg["fix"].items():
+            if isinstance(fix, dict) and fix.get("kind") == "none" and fix.get("reason") == "not_looked_up":
+                out.add(gap_key(pkg["name"], str(target)))
+        for target, status in pkg["results"].items():
+            if status == "unknown":
+                out.add(gap_key(pkg["name"], str(target)))
+    return out
+
+
 def read_state(body: object) -> dict[str, str]:
     """The last run's gaps with a fix, from the issue's state marker; {} for anything but what this file wrote."""
     if not isinstance(body, str) or not (found := STATE.search(body)):
@@ -146,13 +161,15 @@ def pick(listing: list, login: str, lockfile: str) -> dict | None:
     return None
 
 
-def decide(current: dict[str, dict], issue: dict | None) -> str:
-    """What to do with the issue: create, edit, reopen, close or none."""
+def decide(current: dict[str, dict], issue: dict | None, unsure: set[str] | frozenset[str] = frozenset()) -> str:
+    """What to do with the issue: create, edit, reopen, close or none. `unsure`: keys this run can't answer for."""
     now = {key: fix_summary(entry["fix"]) for key, entry in current.items()}
     if issue is None:
         return "create" if now else "none"
     before = read_state(issue.get("body"))
     if issue["state"] == "open":
+        if (set(before) - set(now)) & unsure:
+            return "none"  # a gap it lists couldn't be looked up this time: keep it, rather than say it's gone
         if not now:
             return "close"
         return "edit" if now != before else "none"
@@ -166,7 +183,7 @@ def evidence(entry: dict) -> str:
     if fix.get("kind") == "upgrade":
         name, version = ac.plain(entry["name"], re.compile(ac.NAME)), ac.plain(fix.get("version"))
         if name and version:
-            url = f"https://pypi.org/project/{quote(normalise(name))}/{quote(version)}/#files"
+            url = f"https://pypi.org/project/{quote(normalise(name), safe='')}/{quote(version, safe='')}/#files"
             text = f"{ac.esc(name)} {ac.esc(version)}&#39;s files on PyPI"
             out = f'<a href="{url}">{text}</a>'
         else:
@@ -264,7 +281,8 @@ def run(args: argparse.Namespace) -> int:
     with open(args.issues, encoding="utf-8") as f:
         issue = pick(ac.comments(f.read()), args.login, args.lockfile)
     current = fixed_gaps(data)
-    action = decide(current, issue)
+    unsure = unsure_gaps(data)
+    action = decide(current, issue, unsure)
     previous = read_state(issue.get("body")) if issue is not None else {}
     text = body(current, previous, args.lockfile, head[:7])
     if len(text) > ac.MAX_COMMENT:
@@ -286,6 +304,12 @@ def run(args: argparse.Namespace) -> int:
         "",
         f"<p>{'Dry run: ' if args.dry_run else ''}{found}, so this run {said}.</p>",
     ]
+    if issue is not None and action == "none" and (set(read_state(issue.get("body"))) - set(current)) & unsure:
+        summary += [
+            "",
+            "<p>Some gaps the issue lists couldn&#39;t be looked up this time (the log says why), so it&#39;s left as "
+            "it is until a run can.</p>",
+        ]
     if action != "none" or args.dry_run:
         summary += ["", "<details><summary>The issue</summary>", "", text.split("\n", 2)[2], "", "</details>"]
     with open(args.markdown, "w", encoding="utf-8") as f:
