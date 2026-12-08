@@ -111,6 +111,9 @@ class Package:
     sdist_sha256: str | None = None
     # This run found the package on pypi.org's JSON API (pypi.fill), so its name is public there.
     found_on_pypi: bool = False
+    # Every file the lock records is a URL on PyPI's file host that names this release (pdm.lock with `static_urls`),
+    # so the release is PyPI's and its name public there, whichever index listed it (pypi_file_urls).
+    pypi_files: bool = False
     # `files` are only some of the release's files (pixi.lock records the one it picked per platform), so the
     # package is looked up on its index anyway, and skipped as a private index if it can't be.
     partial_files: bool = False
@@ -1862,8 +1865,48 @@ def _add_once(pkgs: list[Package], seen: dict[tuple[str, str | None], Package], 
             first.skip = "private index"  # pinned to two indexes: no single lookup is safe for both
     if first.locked_requires_python != pkg.locked_requires_python:
         first.locked_requires_python = None  # conflicting entries can't establish a release-wide restriction
+    first.pypi_files = first.pypi_files and pkg.pypi_files  # both entries must place the release on PyPI
     if first.markers is not None:
         first.markers = None if pkg.markers is None else first.markers + pkg.markers
+
+
+PYPI_FILES = "files.pythonhosted.org"
+
+
+def pypi_file_urls(entries: object, pkg: Package) -> bool:
+    """Whether a lock's file entries are all `url`s on PyPI's file host (https, port 443) whose file names are this
+    release's wheels or sdists: what `pdm lock --static-urls` writes for a package from PyPI. PyPI never reuses a
+    file name and only takes a project's own, so those files are PyPI's and so is the name, even when a proxy index
+    listed them. Anything else, including PDM's default `file` entries (names only), says nothing: False."""
+    if not (isinstance(entries, list) and entries and pkg.version):
+        return False
+    try:
+        version = Version(pkg.version)
+    except InvalidVersion:
+        return False
+    for entry in entries:
+        url = entry.get("url") if isinstance(entry, dict) else None
+        if not isinstance(url, str) or not url.isascii() or not url.isprintable() or " " in url:
+            return False
+        try:
+            parts = urlparse(url)
+            if parts.scheme != "https" or parts.hostname != PYPI_FILES or parts.port not in (None, 443):
+                return False
+        except ValueError:  # a malformed port or host
+            return False
+        if parts.username is not None or parts.password is not None or parts.query or parts.params:
+            return False
+        name = unquote(posixpath.basename(parts.path))
+        try:
+            if name.endswith(".whl"):
+                found, found_version, _, _ = parse_wheel_filename(name)
+            else:
+                found, found_version = parse_sdist_filename(name)
+        except (InvalidWheelFilename, InvalidSdistFilename, InvalidVersion):
+            return False
+        if found != pkg.key or found_version != version:
+            return False
+    return True
 
 
 def parse_pdm_lock(path: Path) -> Source:
@@ -1906,6 +1949,7 @@ def parse_pdm_lock(path: Path) -> Source:
                             break
             if entries is not None:
                 pkg.files = [f for f in (_filename(e, path.name, pkg.name) for e in entries) if f]
+                pkg.pypi_files = pypi_file_urls(entries, pkg)
             # Not in either place: leave files as None so the PyPI lookup fills them in.
         requires = p.get("requires_python")
         # Only with inherit_metadata, which records each package's marker (see Package.locked_requires_python).

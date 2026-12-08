@@ -1439,6 +1439,23 @@ def test_check_dockerfile_build_args_replace_the_defaults(fake_pypi, tmp_path, f
     assert all("-p/-t" not in note and "default of ARG" not in note for note in data["notes"])
 
 
+def test_check_dockerfile_target_reads_that_stage(fake_pypi, tmp_path, fixtures):
+    # #888: as --dockerfile-target, the stage docker build --target builds, and nothing after it.
+    text = "FROM python:3.13-alpine AS runtime\nFROM python:3.12-slim AS test\nFROM bse\n"
+    dockerfile = dockerfile_project(tmp_path, fixtures, text)
+    (_, reply) = run(init(), call("check_dockerfile", dockerfile=str(dockerfile), target="Runtime"))
+    data = reply["result"]["structuredContent"]
+    assert data["image"]["stage"] == "runtime"
+    assert data["image"]["platform"] == "musl-x86_64"
+    assert data["targets"] == ["3.13 musl-x86_64"]
+    (_, reply) = run(init(), call("check_dockerfile", dockerfile=str(dockerfile), target="prod"))
+    assert reply["result"]["isError"]
+    assert "no stage is named prod (the stages are runtime, test)" in reply["result"]["content"][0]["text"]
+    (_, reply) = run(init(), call("check_dockerfile", dockerfile=str(dockerfile), target=" "))
+    assert reply["result"]["isError"]
+    assert "'target' is empty" in reply["result"]["content"][0]["text"]
+
+
 def test_check_dockerfile_build_args_must_be_strings(tmp_path, fixtures):
     dockerfile = dockerfile_project(tmp_path, fixtures, "FROM python:3.13-slim\n")
     (_, reply) = run(init(), call("check_dockerfile", dockerfile=str(dockerfile), build_args={"PY": 3}))
