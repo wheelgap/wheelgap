@@ -1122,8 +1122,10 @@ def _final_from(
     lines, global_args = _parse_froms(text, build_args, as_116=as_116)
     if not lines:
         raise DockerfileError("no FROM line found")
+    after: list[tuple[int, str]] = []  # the FROM lines after a `target` stage
     if target is not None:
-        lines = _target_froms(lines, target)
+        kept = _target_froms(lines, target)
+        lines, after = kept, lines[len(kept) :]
     errors: dict[int, UnknownImageError] = {}
 
     def split(number: int, args: str) -> tuple[str, str | None, str | None, dict[str, str]]:
@@ -1142,6 +1144,11 @@ def _final_from(
             used = base_used | used  # an ARG naming the stage changes the image too
         if stage:
             stages[stage] = (image, platform, number, used)
+    # BuildKit parses every stage and expands every FROM before it picks the target (toDispatchState in
+    # dockerfile2llb/convert.go), so a FROM after the target that it rejects (an invalid stage name, an unknown flag)
+    # still fails the build: the same errors as without `target`, though the image isn't read.
+    for number, args in after:
+        split(number, args)
     number, args = lines[-1]
     image, platform, _, used = split(number, args)
     if (base := stages.get(image)) is not None:

@@ -102,11 +102,11 @@ RUN pip install -r requirements-dev.txt
 
 `wheelgap --dockerfile Dockerfile --dockerfile-target runtime --dockerfile-inputs` checks `requirements.txt` only.
 Nothing after the chosen stage is read: not its `FROM` lines, nor its `RUN` or `COPY` lines. The whole file is still
-parsed, as Docker parses it, so a syntax error after the stage (an unterminated heredoc) is still an error. As in
-BuildKit, `STAGE` matches an `AS` name in any case, and an unnamed stage can't be chosen. A name that isn't a stage is
-an error that lists the stages there are, and so is a name two stages share. A note on stderr
-(`Dockerfile: checked stage runtime (line 1)`) and `--json`'s [`dockerfile_stage`](output.md#json) say which stage was
-read.
+parsed, as Docker parses it, so a syntax error after the stage (an unterminated heredoc, a `FROM` with an invalid
+stage name) is still an error. As in BuildKit, `STAGE` matches an `AS` name in any case, and an unnamed stage can't be
+chosen. A name that isn't a stage is an error that lists the stages there are, and so is a name two stages share. A
+note on stderr (`Dockerfile: checked stage runtime (line 1)`) and `--json`'s [`dockerfile_stage`](output.md#json) say
+which stage was read.
 
 ### `--dockerfile-inputs` {#dockerfile-inputs}
 

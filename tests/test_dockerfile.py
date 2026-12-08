@@ -670,6 +670,26 @@ def test_dockerfile_target_still_parses_the_whole_file(tmp_path, after):
         dockerfile_requirements(path, target="runtime")
 
 
+@pytest.mark.parametrize(
+    ("after", "error"),
+    [
+        ("FROM python:3.12 AS 1bad\n", "invalid stage name '1bad'"),
+        ("FROM --foo=bar python:3.12\n", "unknown flag '--foo=bar'"),
+        ("FROM --platform python:3.12\n", "--platform needs a value"),
+        ("FROM python:3.12 AS a b\n", "expected 'IMAGE' or 'IMAGE AS NAME'"),
+    ],
+)
+def test_dockerfile_target_still_rejects_a_bad_from_after_it(tmp_path, after, error):
+    # BuildKit parses every FROM before it picks the --target stage, so one it rejects after the stage fails the
+    # build too, as it does without --dockerfile-target.
+    path = _context(tmp_path, "FROM python:3.13-slim AS runtime\nCOPY requirements.txt .\n" + _INSTALL + after)
+    for target in ("runtime", None):
+        with pytest.raises(DockerfileError, match=re.escape(error)):
+            read_dockerfile(path, target=target)
+        with pytest.raises(DockerfileError, match=re.escape(error)):
+            dockerfile_requirements(path, target=target)
+
+
 _HEREDOC_LIKE_LINES = [
     "RUN echo $((1<<SHIFT))",
     'RUN python -c "print(1<<n)"',
