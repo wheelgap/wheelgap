@@ -1569,7 +1569,7 @@ def _fill_simple_data(pkg: Package, data: dict, python: str | None) -> Package:
             for v, es in grouped.items()
             if v != chosen and (names := [e["filename"] for e in es if fallback(e)])
         }
-        keep_pre = _fallback_prereleases(pkg.spec or "", pkg.prereleases, pkg.uv_resolution, str(chosen))
+        keep_pre = _fallback_prereleases(pkg.prereleases, pkg.uv_resolution)
         pkg.older_files = [f for v in spec.filter(others, prereleases=keep_pre) for f in others[v]]
     except (ValueError, TypeError, KeyError, AttributeError):  # InvalidVersion is a ValueError
         pkg.error = "unexpected response from the index"
@@ -1874,8 +1874,8 @@ def _other_matching_files(
     """The live files (not yanked, uploaded before the cutoff, Requires-Python admitting `python`) of every release
     other than `chosen` that `spec` allows, as pip filters them: where `chosen` has no file for a target, pip installs
     the newest of these that has one (#929). None without the release list, so nobody claims there's no fallback.
-    With `uv`, as uv filters them: only the lower bound of Requires-Python counts, and pre-releases only when the
-    requirement names one. For a hash-constrained range, only a file carrying a listed hash proves a fallback."""
+    With `uv`, as uv filters them: only the lower bound of Requires-Python counts, and pre-releases always count
+    (_fallback_prereleases). For a hash-constrained range, only a file carrying a listed hash proves a fallback."""
     releases = data.get("releases")
     if not isinstance(releases, dict):
         return None
@@ -1897,34 +1897,18 @@ def _other_matching_files(
         ]
         if live:
             usable[version] = [e["filename"] for e in live]
-    keep_pre = _fallback_prereleases(spec, prereleases, uv, chosen)
+    keep_pre = _fallback_prereleases(prereleases, uv)
     return [f for v in constraint.filter(usable, prereleases=keep_pre) for f in usable[v]]
 
 
-def _fallback_prereleases(spec: str, prereleases: bool | None, uv: bool, chosen: str | None = None) -> bool:
+def _fallback_prereleases(prereleases: bool | None, uv: bool) -> bool:
     """Whether a range's fallback releases include pre-releases. pip decides on pre-releases among the candidates that
     fit the target, which the list can't know: keep them unless the requirement rules them out, since an extra one can
-    only turn `missing` into `unknown`. uv's default policy takes a pre-release only when the range allows no final
-    release: without a pre-release `chosen`, or one the requirement names (whose final releases may not fit the
-    target, which isn't modelled), leave them out."""
-    if uv and prereleases is None and chosen is not None and _is_prerelease(chosen):
-        return True
-    if uv and prereleases is None:
-        for clause in SpecifierSet(spec):
-            try:
-                if Version(clause.version.removesuffix(".*")).is_prerelease:
-                    return True
-            except InvalidVersion:
-                continue
-        return False
-    return prereleases is not False
-
-
-def _is_prerelease(version: str) -> bool:
-    try:
-        return Version(version).is_prerelease
-    except InvalidVersion:
-        return True  # can't tell: keep them, which can only turn `missing` into `unknown`
+    only turn `missing` into `unknown`. uv's default policy (if-necessary) falls back to a pre-release once every final
+    release the range allows is rejected, as one with no file for the target is, whether or not the range names one:
+    uv 0.13.13 installs 1.0rc1 for `>=0.9` on aarch64 where 2.0 has only an x86-64 wheel. It doesn't read a
+    requirements file's pre-release option either, so for uv they are always kept."""
+    return uv or prereleases is not False
 
 
 def _in_spec(version: str, spec: str) -> bool:
