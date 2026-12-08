@@ -145,6 +145,9 @@ wheelgap --dockerfile Dockerfile --dockerfile-inputs
 # ...built with `docker build -f docker/Dockerfile .`? Name the build context too
 wheelgap --dockerfile docker/Dockerfile --dockerfile-inputs --dockerfile-context .
 
+# ...built with `docker build --target runtime`? Read that stage instead of the last one
+wheelgap --dockerfile Dockerfile --dockerfile-target runtime --dockerfile-inputs
+
 # Machine-readable, for scripts and CI
 wheelgap --json > wheelgap.json
 
@@ -289,7 +292,7 @@ wheelgap ships a **`check-wheels` skill** that teaches coding agents to run it, 
 claude mcp add wheelgap -- uvx --from wheelgap wheelgap-mcp
 ```
 
-The [MCP setup guide](https://github.com/wheelgap/wheelgap/blob/main/docs/mcp.md) has the tools and a copy-paste snippet for Claude Code, Cursor, VS Code, Codex, Claude Desktop, Goose and Gemini CLI.
+The [MCP setup guide](https://github.com/wheelgap/wheelgap/blob/main/docs/mcp.md) has the tools and a copy-paste snippet for Claude Code, Cursor, VS Code, Codex, Claude Desktop, Goose, Gemini CLI, Zed, Windsurf, Cline, JetBrains AI Assistant and Junie, and Amp.
 
 <!-- mcp-name: io.github.wheelgap/wheelgap -->
 

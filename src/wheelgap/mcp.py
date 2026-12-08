@@ -451,6 +451,12 @@ TOOLS: list[dict[str, Any]] = [
                     "starts from, as --dockerfile-context DIR (for `docker build -f docker/Dockerfile .`, the folder "
                     "that `.` is). Default: the Dockerfile's folder.",
                 },
+                "target": {
+                    "type": "string",
+                    "description": "The stage the build builds, as `docker build --target STAGE` (or `target:` in a "
+                    "compose file) names it, as --dockerfile-target STAGE: that stage is read instead of the last "
+                    "one, and nothing after it is. Default: the last stage.",
+                },
                 "build_args": {
                     "type": "object",
                     "additionalProperties": {"type": "string"},
@@ -1030,6 +1036,10 @@ def _check_dockerfile(args: dict[str, Any]) -> dict[str, Any]:
     # An empty context must not quietly fall back to the Dockerfile's folder, where another requirements.txt may sit.
     if raw_context is not None and not raw_context.strip():
         raise ToolError("'context' is empty: pass the build context's folder")
+    stage = _string(args, "target")
+    # An empty target must not quietly mean the last stage.
+    if stage is not None and not stage.strip():
+        raise ToolError("'target' is empty: pass the stage name, as docker build --target takes it")
     dockerfile = _existing(_string(args, "dockerfile", required=True) or "")
     if dockerfile.is_dir():
         raise ToolError(f"{args['dockerfile']}: is a directory (pass the Dockerfile itself)")
@@ -1044,13 +1054,15 @@ def _check_dockerfile(args: dict[str, Any]) -> dict[str, Any]:
     if bad := [k for k in build_args if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k, re.ASCII)]:
         raise ToolError(f"'build_args' has a key that isn't an ARG name: {bad[0]!r}")
     try:
-        image = read_dockerfile(dockerfile, build_args)
+        image = read_dockerfile(dockerfile, build_args, stage)
     except DockerfileError as e:  # wheelgap's message; its CLI advice, where it gives some, translated
         raise ToolError(_translate_cli_message(str(e))) from e
     except OSError as e:  # a Dockerfile that can't be read
         raise ToolError(f"{args['dockerfile']}: {e.strerror or e}") from e
     argv = ["--json", f"--dockerfile={dockerfile}"]
     argv += [f"--build-arg={name}={value}" for name, value in build_args.items()]
+    if stage is not None:
+        argv.append(f"--dockerfile-target={stage}")
     argv += [f"--target={p}" for p in _platforms(args)]
     if fix:
         argv.append("--fix")
@@ -1074,6 +1086,7 @@ def _check_dockerfile(args: dict[str, Any]) -> dict[str, Any]:
         "glibc": image.glibc,
         "musl": image.musl,
         "build_args": dict(image.build_args),
+        **({"stage": stage.lower()} if stage is not None else {}),
     }
     return out
 
@@ -1323,6 +1336,7 @@ _CLI_ADVICE = {
     "--build-arg": "build_args",
     "--dockerfile-inputs": "the inputs argument",
     "--dockerfile-context": "the context argument",
+    "--dockerfile-target": "the target argument",
     "--dist": "check_dist",
     "--ignore": "ignore in [tool.wheelgap]",
     "(--index-url, or index-url in [tool.wheelgap])": "(index-url in [tool.wheelgap])",
