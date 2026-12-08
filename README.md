@@ -145,6 +145,9 @@ wheelgap --dockerfile Dockerfile --dockerfile-inputs
 # ...built with `docker build -f docker/Dockerfile .`? Name the build context too
 wheelgap --dockerfile docker/Dockerfile --dockerfile-inputs --dockerfile-context .
 
+# ...built with `docker build --target runtime`? Read that stage instead of the last one
+wheelgap --dockerfile Dockerfile --dockerfile-target runtime --dockerfile-inputs
+
 # Machine-readable, for scripts and CI
 wheelgap --json > wheelgap.json
 
