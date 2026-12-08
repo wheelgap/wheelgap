@@ -688,6 +688,9 @@ def test_lockdown_passes_when_the_settings_allow_every_build(run):
         ({"WHEELGAP_ARGS": f"{ARGS} --fail-on source"}, "args can't set --fail-on"),
         ({"WHEELGAP_ARGS": f"{ARGS} --exit"}, "args can't set --fail-on"),
         ({"WHEELGAP_ARGS": f"{ARGS} --lockdown-format=env"}, "args can't set --fail-on"),
+        ({"WHEELGAP_ARGS": f"{ARGS} --fa=source"}, "args can't set --fail-on"),  # argparse reads it as --fail-on
+        ({"WHEELGAP_ARGS": f"{ARGS} --exi"}, "args can't set --fail-on"),
+        ({"WHEELGAP_ARGS": f"{ARGS} --mar"}, "args can't set --fail-on"),
         ({"WHEELGAP_ARGS": "-p 3.13 uv.lock"}, "args must start with the lockfile's path"),
         ({"WHEELGAP_ARGS": "nope.lock -p 3.13"}, "and that file must exist"),
     ],

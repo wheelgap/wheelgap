@@ -42,13 +42,16 @@ case "$WHEELGAP_EVENT" in
 esac
 set -- $WHEELGAP_ARGS
 if [ "$lockdown" = true ]; then
-  # The Action runs the gate with --fail-on missing and --json, and the plan with --lockdown: an abbreviation of
-  # any of these (or of --exit-zero, --markdown or --write) would change what they report.
+  # The Action runs the gate with --fail-on missing and --json, and the plan with --lockdown: these (or --exit-zero,
+  # --markdown or --write) in args would change what they report. argparse also takes any unambiguous abbreviation
+  # (--fa for --fail-on), so an option that starts one of these names is refused too.
   for arg in "$@"; do
-    case "$arg" in
-      --fail* | --exit* | --js* | --mark* | --lock* | --wri*)
-        fail "with lockdown: true, args can't set --fail-on, --exit-zero, --json, --markdown, --lockdown or --write" ;;
-    esac
+    opt=${arg%%=*}
+    [[ "$opt" == --?* ]] || continue
+    for name in --fail-on --exit-zero --json --markdown --lockdown --lockdown-format --write --write-constraints; do
+      [[ "$name" == "$opt"* ]] \
+        && fail "with lockdown: true, args can't set --fail-on, --exit-zero, --json, --markdown, --lockdown or --write"
+    done
   done
 fi
 lockfile=${1:-}
