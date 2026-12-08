@@ -30,6 +30,7 @@ RUST = "a Rust toolchain"
 CMAKE = "CMake and a C/C++ compiler"
 COMPILER = "a C/C++ compiler"
 FORTRAN = "a Fortran compiler"
+BLAS = "a BLAS/LAPACK library"
 NEEDS = {
     "maturin": RUST,
     "setuptools-rust": RUST,
@@ -268,18 +269,31 @@ def needs_for(info: BuildInfo, targets: list[Target]) -> list[str]:
     return [need for need in (RUST, CMAKE, COMPILER, FORTRAN) if need in found]
 
 
+# Libraries a build links against, for the packages whose own build docs name them: no file in the sdist proves these,
+# since scipy picks its BLAS and LAPACK from a Meson option when it configures (`dependency(blas_name)` in
+# scipy/meson.build, `blas`/`lapack` default `openblas`), and a build that finds none stops there. scipy's docs list
+# libopenblas-dev liblapack-dev pkg-config (Debian or Ubuntu) and openblas-devel lapack-devel pkgconfig (Fedora):
+# https://github.com/scipy/scipy/blob/1ee04f3df45797f4dd61d74dd55e2807df1324d9/doc/source/dev/building/system_level.rst
+# numpy isn't here: its `allow-noblas` option defaults to true (1.26 on), so it builds without one.
+LINKS = {"scipy": BLAS}
+
+
 @dataclass(frozen=True)
 class SystemPackages:
     """--fix, for a gap with no fix on a Linux target: the distro packages that provide what the sdist's build
-    requirements and root build files prove the build needs (describe's needs: RUST, CMAKE, COMPILER, FORTRAN).
-    Only what's proven, so "at least": a library the build links to (BLAS, OpenSSL) isn't named."""
+    requirements and root build files prove the build needs (describe's needs: RUST, CMAKE, COMPILER, FORTRAN), and
+    BLAS for a package LINKS names. Only what's proven, so "at least": any other library the build links to (OpenSSL,
+    libxml2) isn't named."""
 
     distro: str  # "Alpine" (musl), "RHEL or Amazon Linux" (their glibc floors) or "Debian or Ubuntu" (other glibc)
     command: str  # "apk add --no-cache build-base": it runs as it stands in a fresh image
     packages: tuple[str, ...]
-    needs: tuple[str, ...]  # RUST, CMAKE, COMPILER, FORTRAN, in that order
+    needs: tuple[str, ...]  # RUST, CMAKE, COMPILER, FORTRAN, BLAS, in that order
     # Also needed with the distro's own Python (not with the python:* images, which have the headers): Python.h
     distro_python: tuple[str, ...] = ()
+    # A library LINKS names for the package that this distro has no fresh-image command for (BLAS on RHEL), so the
+    # line can say it's needed but not named, rather than leave it out unsaid.
+    unnamed: tuple[str, ...] = ()
 
 
 # glibc floors read as RHEL 8 / RHEL 9 and their rebuilds (Rocky, Alma) or Amazon Linux 2023 (dnf), rather than Debian
@@ -302,6 +316,8 @@ _SYSTEM: dict[str, tuple[str, str, dict[str, tuple[str, ...]], tuple[str, ...]]]
             CMAKE: ("cmake", "build-base"),
             RUST: ("cargo",),
             FORTRAN: ("gfortran",),
+            # OpenBLAS with its LAPACK (community/openblas, every arch), and pkgconf for Meson to find it
+            BLAS: ("openblas-dev", "pkgconf"),
         },
         PYTHON_HEADERS,
     ),
@@ -313,6 +329,8 @@ _SYSTEM: dict[str, tuple[str, str, dict[str, tuple[str, ...]], tuple[str, ...]]]
             CMAKE: ("cmake", "gcc", "gcc-c++", "make"),
             RUST: ("cargo",),
             FORTRAN: ("gcc-gfortran",),
+            # No BLAS: openblas-devel and lapack-devel are in CodeReady Linux Builder (PowerTools on RHEL 8), which a
+            # fresh image doesn't enable, so `dnf install -y` alone would fail.
         },
         ("python3-devel",),
     ),
@@ -324,6 +342,7 @@ _SYSTEM: dict[str, tuple[str, str, dict[str, tuple[str, ...]], tuple[str, ...]]]
             CMAKE: ("cmake", "build-essential"),
             RUST: ("cargo",),
             FORTRAN: ("gfortran",),
+            BLAS: ("libopenblas-dev", "liblapack-dev", "pkg-config"),
         },
         PYTHON_HEADERS,
     ),
@@ -340,9 +359,10 @@ def _dnf_python_headers(target: Target) -> str:
     return f"python{target.major}.{target.minor}-devel"
 
 
-def system_packages(info: BuildInfo, target: Target) -> SystemPackages | None:
-    """What to install on `target`'s distro to build the release from source, or None: not a Linux target, or no
-    requirement (whose marker holds on the target) proves a need. A pure backend proves none."""
+def system_packages(info: BuildInfo, target: Target, name: str = "") -> SystemPackages | None:
+    """What to install on `target`'s distro to build the release of package `name` from source, or None: not a Linux
+    target, or no requirement (whose marker holds on the target) proves a need. A pure backend proves none. A library
+    LINKS names for the package is added where the distro has a command for it that works in a fresh image."""
     if target.platform.startswith("musl-"):
         family = "musl"
     elif target.platform.startswith("linux-"):
@@ -353,7 +373,12 @@ def system_packages(info: BuildInfo, target: Target) -> SystemPackages | None:
     found = {NEEDS.get(canonicalize_name(r.name)) for r in requires_for(info, [target])}
     if info.fortran:  # and a C compiler: f2py's wrappers are C, and Alpine's gfortran doesn't bring musl-dev
         found |= {FORTRAN} if CMAKE in found else {FORTRAN, COMPILER}
-    needs = tuple(need for need in (RUST, CMAKE, COMPILER, FORTRAN) if need in found)
+    unnamed: tuple[str, ...] = ()
+    if (link := LINKS.get(canonicalize_name(name))) in by_need:
+        found.add(link)
+    elif link is not None:
+        unnamed = (link,)
+    needs = tuple(need for need in (RUST, CMAKE, COMPILER, FORTRAN, BLAS) if need in found)
     if not needs:
         return None
     packages = tuple(dict.fromkeys(p for need in needs for p in by_need[need]))
@@ -361,7 +386,7 @@ def system_packages(info: BuildInfo, target: Target) -> SystemPackages | None:
         distro_python = (_dnf_python_headers(target),)
     # Always the headers: a Rust build can compile C through cffi as well (cryptography requires maturin and cffi,
     # and its install docs list python3-dev / python3-devel), and which ones don't isn't proven. Extra for PyO3 alone.
-    return SystemPackages(distro, f"{command} {' '.join(packages)}", packages, needs, distro_python)
+    return SystemPackages(distro, f"{command} {' '.join(packages)}", packages, needs, distro_python, unnamed)
 
 
 def _sdist(pkg: Package) -> str | None:

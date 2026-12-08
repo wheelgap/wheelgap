@@ -3462,6 +3462,34 @@ def test_explain_install_failure_build_packages_fortran(fake_pypi, fake_files, t
     }
 
 
+def test_explain_install_failure_build_packages_blas(fake_pypi, fake_files, tmp_path, monkeypatch):
+    # As for scipy, whose build docs name OpenBLAS and LAPACK: the note says a library is named too, where it is.
+    from wheelgap import build
+
+    monkeypatch.setitem(build.LINKS, "nowheels", build.BLAS)
+    pyproject = b'[build-system]\nrequires = ["meson-python"]\nbuild-backend = "mesonpy"\n'
+    path = tmp_path / "nowheels-0.9.tar.gz"
+    with tarfile.open(path, "w:gz") as tar:
+        entry = tarfile.TarInfo("nowheels-0.9/pyproject.toml")
+        entry.size = len(pyproject)
+        tar.addfile(entry, io.BytesIO(pyproject))
+    fake_files.files["nowheels-0.9.tar.gz"] = path.read_bytes()
+    result = explain_failure(
+        log=install_log("uv-ansi.log"), python="3.13", targets=["musl-armv7l", "linux-x86_64"], build_info=True
+    )["structuredContent"]
+    (pkg,) = result["packages"]
+    assert {label: p["command"] for label, p in pkg["build_packages"].items()} == {
+        "3.13 musl-armv7l": "apk add --no-cache build-base openblas-dev pkgconf",
+        "3.13 linux-x86_64": "apt-get update && apt-get install -y build-essential libopenblas-dev liblapack-dev "
+        "pkg-config",
+    }
+    assert pkg["build_packages"]["3.13 musl-armv7l"]["needs"] == ["a C/C++ compiler", "a BLAS/LAPACK library"]
+    assert [note for note in result["notes"] if note.startswith("build_packages")] == [
+        "build_packages: these are build tools and a BLAS/LAPACK library: other libraries the package links against "
+        "(e.g. libxml2 and libxslt for lxml) aren't named"
+    ]
+
+
 def test_explain_install_failure_build_packages_says_why_another_index_gives_none(fake_pypi, fake_files, monkeypatch):
     # A mirror may hold private names whose PyPI namesake is another package: no sdist is read, and a note says so
     # instead of an empty build_packages with no reason.
