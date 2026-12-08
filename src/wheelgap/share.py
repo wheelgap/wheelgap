@@ -177,6 +177,9 @@ def targets(report: dict) -> tuple[list[str], list[str]] | None:
     """The Pythons and platforms, when the page keeps them all and the run checked each Python on each platform."""
     if report.get("ignored") or report.get("ignored_targets") or report.get("advisory"):
         return None
+    # A pinned patch (-p 3.13.1, .python-version): the page checks the minor version only.
+    if any(isinstance(t, dict) and t.get("python_patch") for t in report.get("targets") or []):
+        return None
     pairs = [(t.get("python"), t.get("platform")) for t in report.get("targets") or []]
     pythons = list(dict.fromkeys(p for p, _ in pairs))
     platforms = list(dict.fromkeys(t for _, t in pairs))

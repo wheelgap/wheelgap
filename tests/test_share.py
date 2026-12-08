@@ -191,3 +191,10 @@ def test_share_never_asks_github_for_an_input_that_is_not_a_file_here(project, g
     assert repo is None
     assert "isn't a file or folder here" in why
     assert calls == []
+
+
+def test_no_link_for_a_pinned_python_patch():
+    report = {"sources": ["uv.lock"], "targets": [{"python": "3.13", "platform": "linux-x86_64"}]}
+    assert share.targets(report) == (["3.13"], ["linux-x86_64"])
+    report["targets"][0]["python_patch"] = "3.13.1"
+    assert share.targets(report) is None  # the page checks 3.13 only

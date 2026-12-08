@@ -1275,7 +1275,8 @@ file from that branch, so the file checked must be the same as on `origin/BRANCH
 committed, a commit not pushed or a file only on another branch gives no link. Nothing is printed for a private
 repository, a folder without a remote, a remote that isn't on github.com, an input that isn't a file or folder (a
 package name), a `WHEELGAP_INDEX_URL` mirror, or a run the checker can't repeat (`--dist`, `--dockerfile`, `diff`,
-`--glibc` and other flags it has no setting for). A note on stderr says why. The link goes to stdout, or to stderr with
+`--glibc` and other flags it has no setting for, or a pinned patch such as `-p 3.13.1`, since the page checks
+minor versions). A note on stderr says why. The link goes to stdout, or to stderr with
 `--json` or `--markdown`. It is never built with `--offline`, and package names are never sent.
 
 ### `--list-targets` {#list-targets}
