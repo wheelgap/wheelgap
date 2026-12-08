@@ -1,15 +1,17 @@
 ---
-description: Is your project ready for Python 3.15? Why pip install fails on a new Python, and one command that finds every package without a cp315 wheel.
+description: Is your project ready for Python 3.15? Why pip install fails on a new Python, and one command that finds every package with no wheel for Python 3.15.
 ---
 
 # Is my project ready for Python 3.15?
 
-Installs usually break on a new Python for one reason: a package you depend on
-has no wheel that works on 3.15 yet (a `cp315` one, or a stable-ABI `abi3`
-one). pip and uv then fall back to the source
-distribution and build it on your machine, which needs a compiler and the
-library's headers, and stops with pip's "Failed building wheel" when either is
-missing. If there's no source distribution at all, the install fails outright.
+Installs usually break on a new Python because a package you depend on has no
+wheel that works there yet: no `cp315` wheel, and no pure-Python or
+stable-ABI (`abi3`) one to fall back on. pip and uv then build it from the
+source distribution on your machine, which needs a compiler (and a Rust
+toolchain for Rust extensions) and the library's headers, and on a brand-new
+Python often fails anyway until the package itself is updated for it. That's
+pip's "Failed building wheel". If there's no source distribution at all, or
+every release caps `Requires-Python` below 3.15, the install fails outright.
 
 One command answers the question for your own lockfile, at the platforms you
 actually ship:
@@ -27,7 +29,7 @@ No lockfile to hand? The [checker](https://wheelgap.github.io/tracker/check/?py=
 runs the same check on a public GitHub repo in your browser, with Python 3.15
 already selected. To see how well-known projects are doing, the
 [Python 3.15 projects page](https://wheelgap.github.io/tracker/python-3.15/)
-lists them with today's results.
+lists them with the date they were last checked.
 
 ## A real result
 
