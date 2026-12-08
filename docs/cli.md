@@ -84,6 +84,30 @@ A `FROM` that Docker itself rejects stays an error, and so does `FROM scratch` (
 a `COPY` brings), and, with `--dockerfile-inputs`, a `FROM ${NAME}` wheelgap can't expand in a Dockerfile with named
 stages before it, since it may name one of them: pass its value with [`--build-arg`](#build-arg).
 
+### `--dockerfile-target` {#dockerfile-target}
+
+`--dockerfile-target STAGE` (with `--dockerfile`): read the stage `docker build --target STAGE` builds (or `target:`
+in a compose file or a `docker/build-push-action` step) instead of the last one, for the image and, with
+[`--dockerfile-inputs`](#dockerfile-inputs), for what it installs.
+
+```dockerfile
+FROM python:3.13-slim AS runtime
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+FROM runtime AS test
+COPY requirements-dev.txt .
+RUN pip install -r requirements-dev.txt
+```
+
+`wheelgap --dockerfile Dockerfile --dockerfile-target runtime --dockerfile-inputs` checks `requirements.txt` only.
+Nothing after the chosen stage is read: not its `FROM` lines, nor its `RUN` or `COPY` lines. The whole file is still
+parsed, as Docker parses it, so a syntax error after the stage (an unterminated heredoc, a `FROM` with an invalid
+stage name) is still an error. As in BuildKit, `STAGE` matches an `AS` name in any case, and an unnamed stage can't be
+chosen. A name that isn't a stage is an error that lists the stages there are, and so is a name two stages share. A
+note on stderr (`Dockerfile: checked stage runtime (line 1)`) and `--json`'s [`dockerfile_stage`](output.md#json) say
+which stage was read.
+
 ### `--dockerfile-inputs` {#dockerfile-inputs}
 
 `--dockerfile-inputs` (new in 0.14.0; with `--dockerfile`, and no `INPUT`): check the requirements files the
