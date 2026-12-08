@@ -14,6 +14,23 @@ Building an sdist runs the package's own build code on the machine that installs
   covers what pip finds on an index: pip still builds a requirement given by path, URL or `-e`. uv pip refuses to
   build a path or URL requirement under it (not an editable one) unless --no-binary names it.
 
+- Poetry (a poetry.lock): `installer.only-binary = [":all:"]` in the project's poetry.toml, with each package that
+  must still build in `installer.no-binary`. A name in no-binary wins over only-binary's `:all:` from Poetry 2.2.0
+  on (python-poetry/poetry#10278; 2.0 and 2.1 refuse both files of a listed package, and 1.x has no only-binary).
+  Poetry applies them only to packages from an index (Chooser.choose_for): it builds git, directory, file and url
+  packages whatever they say (Executor._install), and installs what a build needs with its global settings, not
+  poetry.toml's (IsolatedEnv.install uses Config.create()). POETRY_INSTALLER_ONLY_BINARY and
+  POETRY_INSTALLER_NO_BINARY override the file. Checked with Poetry 2.5.2: with only-binary alone it skips an
+  sdist-only package's sdist and stops; with the name in no-binary too it builds that one, and it builds a directory
+  dependency either way.
+- pylock.toml: the same `--only-binary :all:` and `--no-binary NAME` as pip options, on the install command, since
+  the lock holds no options. pip reads `-r pylock.toml` from 26.1 and takes `--no-binary` with it from 26.3 (before,
+  it got the sdist from the index instead of the lock's, or failed); the order matters as above. pip builds a
+  directory, vcs or archive entry whatever the options say; uv pip refuses to unless --no-binary names it, and reads
+  the options in either order. Checked with pip 26.3 and uv 0.13.13 (`--dry-run`, and pip's `--report`): the listed
+  sdist-only package from its locked sdist, the rest as wheels; without the name, "No sources permitted" (pip) or
+  "marked as --no-build" (uv); with pip's options the other way round, refused too.
+
 Checked with pip 26.0.1 and uv 0.13.1 on throwaway packages, and again for --write with pip 26.3 (`pip install
 --dry-run --report` on a file --write wrote: the listed package from its sdist, the rest as wheels; in the other
 order, the listed one as a wheel too).
@@ -60,7 +77,12 @@ from .sources import (
 )
 from .targets import PLATFORMS, Target
 
-UV, PIP = "uv", "pip"
+UV, PIP, POETRY = "uv", "pip", "poetry"
+PYLOCK = "pylock"  # a pylock.toml: pip's options, on the install command
+# Non-index packages in a poetry.lock (its source type) and a pylock.toml (its key) that the installer builds from
+# their own source, unless they're a wheel.
+_POETRY_SOURCE_TREES = ("git", "hg", "svn", "bzr", "directory", "file", "url")
+_PYLOCK_SOURCE_TREES = ("vcs", "directory", "archive")
 # Non-index packages in a uv.lock that uv builds from their own source unless no-build stops it.
 _UV_SOURCE_TREES = ("git", "path", "directory", "url", "editable")
 _TOOL_HEADER = rb"""\[\s*(?:tool|"tool"|'tool')\s*"""
@@ -94,7 +116,8 @@ class Plan:
     missing: list[Build] = field(default_factory=list)  # no wheel and no sdist on `on`: fails either way
     direct: list[Build] = field(default_factory=list)  # requirements: path, URL and -e lines pip builds anyway
     uncovered: str | None = None  # why some of what installs wasn't checked (a requirements file's dependencies)
-    narrowed: bool = False  # uv: --extra, --group... checked only some of the lock's extras and groups
+    narrowed: bool = False  # uv, Poetry: --extra, --group... checked only some of the lock's extras and groups
+    command: str | None = None  # pylock.toml: the install command the options go on (pip install -r pylock.toml)
 
     @property
     def complete(self) -> bool:
@@ -106,6 +129,13 @@ class Plan:
     def settings(self) -> list[str]:
         """The lines to add: every listed name is a PEP 508 name, so it needs no TOML escaping beyond json.dumps."""
         names = self._allowed_names()
+        if self.installer == POETRY:
+            # Poetry compares a list's names as they're written (PackageFilterPolicy), against canonical names.
+            lines = ['only-binary = [":all:"]']
+            if names:
+                canonical = dict.fromkeys(canonicalize_name(n) for n in names)
+                lines.append(f"no-binary = [{', '.join(json.dumps(n) for n in canonical)}]")
+            return lines
         if self.installer == UV:
             lines = ["no-build = true"]
             if names:
@@ -137,9 +167,13 @@ def check_input(sources: list[Source], settings_format: str | None = None) -> So
             f"--lockdown writes the settings for one input, not {len(sources)} ({', '.join(s.label for s in sources)})"
         )
     source = sources[0]
-    if source.kind not in (UV, "requirements") or (source.kind == UV and source.uv_script is not None):
+    if source.kind not in (UV, "requirements", POETRY, PYLOCK) or (source.kind == UV and source.uv_script is not None):
+        why = ""
+        if source.kind in ("pipfile", "pixi", "pdm"):
+            why = ": what its installer can be told to refuse at install time hasn't been checked yet"
         raise SourceError(
-            f"--lockdown writes settings for a project's uv.lock or a requirements file, not {source.label}"
+            "--lockdown writes settings for a project's uv.lock, a poetry.lock, a pylock.toml or a requirements file, "
+            f"not {source.label}{why}"
         )
     if settings_format is not None and source.kind != UV:
         raise SourceError(
@@ -153,6 +187,12 @@ def check_input(sources: list[Source], settings_format: str | None = None) -> So
         found = uv_settings_file(source)
         if found is not None and (keys := [k for k in _UV_BUILD_RESTRICTIONS if k in found[1]]):
             raise SourceError(f"{already}: {found[0]} sets {', '.join(keys)}")
+    elif source.kind == POETRY:
+        # The check doesn't apply poetry.toml's installer settings, so a plan over them would be wrong.
+        if keys := _poetry_build_settings(source):
+            raise SourceError(f"{already}: poetry.toml sets {', '.join(f'installer.{k}' for k in keys)}")
+    elif source.kind == PYLOCK:
+        pass  # the options go on the command line: the lock holds none
     else:
         fc = source.format_control
         if fc is not None and (fc.no_binary or fc.only_binary):
@@ -160,6 +200,60 @@ def check_input(sources: list[Source], settings_format: str | None = None) -> So
     if set_already := sorted({p.name for p in _packages(source) if p.no_binary or p.only_binary}, key=str.lower):
         raise SourceError(f"{already}: they apply to {', '.join(set_already[:3])}{', …' * (len(set_already) > 3)}")
     return source
+
+
+def _poetry_build_settings(source: Source) -> list[str]:
+    """The binary settings the poetry.toml beside the lock (where `poetry config --local` writes) has in [installer]:
+    one that can't be read counts as having them."""
+    if source.path is None:
+        return []
+    path = _input_folder(source.path) / "poetry.toml"
+    if not path.exists():
+        return []
+    try:
+        installer = tomllib.loads(path.read_text(encoding="utf-8-sig")).get("installer", {})
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return ["no-binary", "only-binary"]
+    if not isinstance(installer, dict):
+        return ["no-binary", "only-binary"]
+    return [k for k in ("no-binary", "only-binary") if k in installer]
+
+
+def _lock_tables(source: Source, key: str) -> list[dict]:
+    """The lock's own package tables (poetry.lock's `package`, pylock.toml's `packages`), read again for what the
+    check keeps no copy of: a non-index package's URL or path."""
+    assert source.path is not None
+    try:
+        tables = tomllib.loads(source.path.read_text(encoding="utf-8")).get(key, [])
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise SourceError(f"{source.path}: couldn't read it again for --lockdown ({e})") from None
+    return [t for t in tables if isinstance(t, dict)] if isinstance(tables, list) else []
+
+
+def _source_trees(source: Source) -> list[Build]:
+    """A poetry.lock's or pylock.toml's non-index packages that build from their own source: not a wheel's URL or
+    path. One the lock doesn't say is a wheel counts as a build."""
+    if source.path is None:
+        return []
+    key, kinds = ("package", _POETRY_SOURCE_TREES) if source.kind == POETRY else ("packages", _PYLOCK_SOURCE_TREES)
+    tables: dict[tuple[str, object], list[dict]] = {}
+    for t in _lock_tables(source, key):
+        tables.setdefault((canonicalize_name(str(t.get("name", ""))), t.get("version")), []).append(t)
+    out: list[Build] = []
+    for p in _packages(source):
+        if p.skip not in kinds:  # a package skipped as a private index is from an index: the settings cover it
+            continue
+        where: list[object] = []
+        for t in tables.get((p.key, p.version), []):
+            if source.kind == POETRY:
+                src = t.get("source")
+                where.append(src.get("url") if isinstance(src, dict) else None)
+            elif isinstance(archive := t.get("archive"), dict):
+                where += [archive.get("url"), archive.get("path")]
+        if any(isinstance(w, str) and _is_wheel_name(w) for w in where):
+            continue
+        out.append(Build(p.name, p.version, direct=p.skip))
+    return out
 
 
 def uv_settings_file(source: Source) -> tuple[Path, dict] | None:
@@ -190,7 +284,11 @@ def write_target(source: Source) -> WriteTarget:
     if source.kind == "requirements" and source.path is not None:
         return _requirements_target(source)
     if source.kind != UV or source.path is None:
-        raise SourceError("--write takes a project's uv.lock or a requirements file")
+        what = "poetry.toml" if source.kind == POETRY else "the install command" if source.kind == PYLOCK else ""
+        raise SourceError(
+            "--write takes a project's uv.lock or a requirements file"
+            + (f": add what lockdown prints to {what} yourself" if what else "")
+        )
     here = _input_folder(source.path)
     found = uv_settings_file(source)
     if found is not None and found[0].parent != here:
@@ -550,6 +648,12 @@ def plan(source: Source, rows: list[Row], targets: list[Target]) -> Plan:
             out.file = config.name if config.parent == here else str(config)
             out.shared = config.parent != here
             out.table = None if config.name == "uv.toml" else "[tool.uv]"
+    elif source.kind == POETRY:
+        # Poetry's binary settings go in the project's poetry.toml; a selection drops the lock's tables
+        # (sources._select_poetry), so their absence says only some groups or extras were checked.
+        out = Plan(POETRY, "poetry.toml", can_build, table="[installer]", narrowed=source.poetry_tables is None)
+    elif source.kind == PYLOCK:
+        out = Plan(PIP, source.shown, can_build, command=f"pip install -r {shlex.quote(source.shown)}")
     else:
         out = Plan(PIP, source.shown, can_build)
         if not source.compiled and source.deps_paths is None:
@@ -614,6 +718,26 @@ def plan(source: Source, rows: list[Row], targets: list[Target]) -> Plan:
                 out.split.append(Build(name, None, on=registry.on, wheel_on=registry.wheel_on, direct=kind))
                 continue
             out.allowed.append(Build(name, version if isinstance(version, str) else None, direct=kind))
+            listed.add(key)
+    elif source.kind == POETRY:
+        # Poetry builds them whatever its settings say, so no setting lists them.
+        out.direct = _source_trees(source)
+        # A package from another index that wasn't looked up (a source that gave Poetry no hashes, so the lock
+        # records no files): only-binary covers it, and whether it has wheels isn't known.
+        out.unknown += sorted({p.name for p in _packages(source) if p.skip == "private index"} - set(out.unknown))
+    elif source.kind == PYLOCK:
+        # pip builds them anyway; uv pip only with --no-binary NAME, which pip doesn't mind for them: so listed.
+        listed = {canonicalize_name(b.name) for b in out.allowed}
+        for tree in _source_trees(source):
+            key = canonicalize_name(tree.name)
+            if key in listed:
+                continue
+            registry = checked.get(key)
+            if registry is not None and registry.wheel_on:
+                # As for uv.lock: --no-binary goes by name, so it would take the index package's wheels away too.
+                out.split.append(Build(tree.name, None, on=registry.on, wheel_on=registry.wheel_on, direct=tree.direct))
+                continue
+            out.allowed.append(tree)
             listed.add(key)
     else:
         out.direct = [
@@ -699,9 +823,10 @@ def text_lines(
         for b in builds:
             name = f"{b.name} {b.version or ''}".strip().ljust(width)
             if b in plan.split and b.direct:
+                by_name = "uv's settings go" if plan.installer == UV else "--no-binary goes"
                 out.append(
-                    f"  {name}  built from its {b.direct} source, and the index's {b.name} has wheels → uv's "
-                    "settings go by name, so none lets only this one build"
+                    f"  {name}  built from its {b.direct} source, and the index's {b.name} has wheels → {by_name} "
+                    "by name, so none lets only this one build"
                 )
             elif b in plan.split:
                 if fix_cells is None:  # offline: --lockdown turns --fix on otherwise
@@ -728,6 +853,19 @@ def text_lines(
         where = "in a Dockerfile" if settings_format == "dockerfile" else "in a CI job's environment"
         out.append(f"To stop every other package from building, set these environment variables {where}:")
         settings = plan.env_settings(dockerfile=settings_format == "dockerfile")
+    elif plan.command is not None:
+        out.append(
+            "To stop every other package from building, install from the lock's folder with these options, "
+            "--only-binary :all: first (pip 26.3 or later; uv pip install -r takes the same options in either order):"
+        )
+        settings = [f"{plan.command} {' '.join(plan.settings())}"]
+    elif plan.installer == POETRY:
+        out.append(
+            f"To stop every other package from building, add these keys to the {plan.table} table in {plan.file} "
+            "beside the lock (start the table if there isn't one; Poetry "
+            f"{'2.2.0' if plan.allowed else '2.0.0'} or later):"
+        )
+        settings = plan.settings()
     elif plan.installer == UV and plan.table:
         out.append(
             f"To stop every other package from building, add these keys to the {plan.table} table in {plan.file} "
@@ -753,7 +891,28 @@ def text_lines(
                 "project under that folder. A [tool.uv] table in the project's own pyproject.toml would hide that file."
             )
         )
-    if plan.allowed:
+    if plan.installer == POETRY:
+        older = (
+            "Poetry 2.0 and 2.1 let only-binary's :all: win over a name in no-binary, so they refuse the listed "
+            "packages too, and 1.x has no only-binary. "
+            if plan.allowed
+            else "Poetry 1.x has no only-binary. "
+        )
+        out.append(
+            dim(
+                f"{older}POETRY_INSTALLER_ONLY_BINARY and POETRY_INSTALLER_NO_BINARY, where they're set, take the "
+                "place of these keys."
+            )
+        )
+    if plan.allowed and plan.installer == POETRY:
+        out.append(
+            dim(
+                "A package in no-binary still builds, always from source. Poetry installs what its build needs "
+                "(setuptools, cmake, ...) with its global settings, not poetry.toml's, so these keys don't stop that "
+                "from building, and wheelgap doesn't check it."
+            )
+        )
+    elif plan.allowed:
         listed = (
             "UV_NO_BINARY_PACKAGE"
             if settings_format is not None
@@ -765,6 +924,13 @@ def text_lines(
             dim(
                 f"A package in {listed} still builds, always from source. What its build needs (setuptools, cmake, "
                 "...) then installs only from wheels, and wheelgap doesn't check that."
+            )
+        )
+    if plan.command is not None and (trees := [b.name for b in plan.allowed if b.direct]):
+        out.append(
+            dim(
+                f"pip builds a directory, vcs or archive entry whatever --only-binary says, and uv pip only when a "
+                f"--no-binary option names it, so these are listed: {', '.join(trees)}."
             )
         )
     if plan.split:
@@ -795,7 +961,14 @@ def text_lines(
         if len(plan.missing) > 5:
             names += f" and {len(plan.missing) - 5} more"
         out.append(warn(f"! No wheel and no sdist, so these fail to install with or without the settings: {names}."))
-    if plan.direct:
+    if plan.direct and plan.installer == POETRY:
+        out.append(
+            dim(
+                "Poetry builds a git, path or URL dependency whatever these keys say, so it isn't listed: "
+                f"{', '.join(b.name for b in plan.direct)}."
+            )
+        )
+    elif plan.direct:
         names = ", ".join(b.name for b in plan.direct)
         out.append(
             dim(
@@ -833,6 +1006,15 @@ def text_lines(
             dim(
                 "Environment variables reach every uv command that runs with them, not only this project's: a later "
                 "`uvx` or `uv tool install` that needs a build fails too."
+            )
+        )
+        return out
+    if plan.installer == POETRY or plan.command is not None:
+        what = "poetry.toml's installer settings" if plan.installer == POETRY else "an install command's options"
+        out.append(
+            dim(
+                f"wheelgap doesn't read {what}, so `wheelgap --fail-on missing` can't be the gate for these: run "
+                "wheelgap lockdown again when the lock changes, and a package that newly has to build is in its list."
             )
         )
         return out
@@ -892,4 +1074,6 @@ def to_json(
     }
     if settings_format is not None:
         out["format"] = settings_format
+    if plan.command is not None:
+        out["command"] = f"{plan.command} {' '.join(plan.settings())}"
     return out

@@ -402,16 +402,17 @@
             "required": ["complete", "installer", "file", "table", "shared", "settings", "targets", "allowed", "split", "unknown", "missing", "direct", "uncovered", "narrowed"],
             "properties": {
                 "complete": {"type": "boolean"},
-                "installer": {"enum": ["uv", "pip"]},
-                "file": {"type": "string", "description": "Where the settings go: for a uv.lock, the file uv reads the project's settings from (a uv.toml beside it wins over pyproject.toml; a parent folder's file when the project has none; else pyproject.toml), named relative to the lock's folder when it's there; for a requirements file, the file itself."},
-                "table": {"type": ["string", "null"], "description": "uv: the table the keys go in ([tool.uv] in a pyproject.toml); null in a uv.toml and for pip."},
+                "installer": {"enum": ["uv", "pip", "poetry"], "description": "uv for a uv.lock; pip for a requirements file and a pylock.toml (pip's options); poetry (from 0.20.0 on) for a poetry.lock."},
+                "file": {"type": "string", "description": "Where the settings go: for a uv.lock, the file uv reads the project's settings from (a uv.toml beside it wins over pyproject.toml; a parent folder's file when the project has none; else pyproject.toml), named relative to the lock's folder when it's there; for a requirements file, the file itself; for a poetry.lock, poetry.toml beside it; for a pylock.toml, the lock itself, though its options go on the install command (see command)."},
+                "table": {"type": ["string", "null"], "description": "uv: the table the keys go in ([tool.uv] in a pyproject.toml); [installer] for poetry; null in a uv.toml and for pip."},
                 "shared": {"type": "boolean", "description": "uv: file is a parent folder's, so the settings apply to every project under it."},
-                "settings": {"type": "string", "description": "The lines to add, newline-terminated: no-build = true and no-binary-package (in table, if it isn't null), or --only-binary :all: then one --no-binary line per allowed package, in that order (pip drops a --no-binary that comes before --only-binary :all:). With format, uv's environment variables instead: UV_NO_BUILD=1 and a space-separated UV_NO_BINARY_PACKAGE, ENV-prefixed (and the list quoted) for a Dockerfile."},
+                "settings": {"type": "string", "description": "The lines to add, newline-terminated: no-build = true and no-binary-package (in table, if it isn't null), or --only-binary :all: then one --no-binary line per allowed package, in that order (pip drops a --no-binary that comes before --only-binary :all:), or, for poetry, only-binary = [\":all:\"] and no-binary (in table). With format, uv's environment variables instead: UV_NO_BUILD=1 and a space-separated UV_NO_BINARY_PACKAGE, ENV-prefixed (and the list quoted) for a Dockerfile."},
+                "command": {"type": "string", "description": "Present only for a pylock.toml (from 0.20.0 on): the install command with settings on it, in order, as one line: pip install -r pylock.toml --only-binary :all: --no-binary NAME. pip 26.3 or later; uv pip install -r takes the same options."},
                 "format": {"enum": ["env", "dockerfile"], "description": "Present only with --lockdown-format: the form settings take, instead of settings-file lines. file, table and shared then still describe the settings file, which these lines don't go in."},
                 "targets": {"type": "array", "items": {"type": "string"}, "description": "The targets the settings hold for: those checked that can build from source."},
                 "allowed": {
                     "type": "array",
-                    "description": "Packages the settings let build: index packages that build on every target they install on, and uv.lock packages from a git, path, directory or sdist URL source (uv builds those from source).",
+                    "description": "Packages the settings let build: index packages that build on every target they install on, and uv.lock packages from a git, path, directory or sdist URL source (uv builds those from source), and pylock.toml directory, vcs and non-wheel archive entries (uv pip builds those only when listed).",
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
@@ -420,7 +421,7 @@
                             "name": {"type": "string"},
                             "version": {"type": ["string", "null"], "description": "null when rows of different versions share the name."},
                             "builds_on": {"type": "array", "items": {"type": "string"}, "description": "Index packages: the targets where it builds."},
-                            "source": {"type": "string", "description": "Non-index packages: the lock's source kind (git, path, directory, url, editable)."}
+                            "source": {"type": "string", "description": "Non-index packages: the lock's source kind (git, path, directory, url, editable; vcs, directory, archive for a pylock.toml)."}
                         }
                     }
                 },
