@@ -2,7 +2,15 @@ from datetime import UTC, datetime
 
 import pytest
 
-from wheelgap.cutoff import before_cutoff, is_duration, parse_cutoff, parse_span, span_before
+from wheelgap.cutoff import (
+    before_cutoff,
+    is_duration,
+    parse_cutoff,
+    parse_span,
+    span_before,
+    zone_dependent,
+    zone_window,
+)
 
 
 def test_date_includes_its_whole_local_day():
@@ -320,3 +328,34 @@ def test_longest_duration_uv_subtracts_from_now():
     for text in ("379500285602 seconds", "4392365 days", "105416747 hours"):
         with pytest.raises(ValueError, match="too long to subtract from the current time"):
             parse_cutoff(text, NOW)
+
+
+@pytest.mark.parametrize("value", ["2024-05-28", "20240528", "2024-05-28T09:30", "2024-05-28 23:00:00"])
+def test_zone_window_spans_every_time_zone_for_a_local_date(value):
+    # uv reads a date, or a timestamp with no offset, as the end of that day in the local time zone: from UTC+14 to
+    # UTC-12, wherever the build runs.
+    assert zone_window(value) == (
+        datetime(2024, 5, 28, 10, tzinfo=UTC),
+        datetime(2024, 5, 29, 12, tzinfo=UTC),
+    )
+
+
+@pytest.mark.parametrize("value", ["2024-05-28T00:00:00Z", "2024-05-28T00:00+02:00", "3 days", "P3D", "bogus", None])
+def test_zone_window_is_none_where_the_zone_doesnt_count(value):
+    assert zone_window(value) is None
+
+
+def test_zone_window_is_none_for_year_zero():
+    assert zone_window("0000-01-01") is None  # no file predates it, in any zone
+
+
+def test_zone_dependent_finds_a_file_inside_the_window():
+    start, end = zone_window("2024-05-28")
+    files = [
+        {"filename": "before.whl", "upload_time_iso_8601": "2024-05-28T09:59:59.999Z"},
+        {"filename": "unknown.whl"},
+        {"filename": "after.whl", "upload_time_iso_8601": "2024-05-29T12:00:00Z"},
+    ]
+    assert zone_dependent(files, start, end) is None
+    files.append({"filename": "inside.whl", "upload_time_iso_8601": "2024-05-28T10:00:00Z"})
+    assert zone_dependent(files, start, end) == files[-1]

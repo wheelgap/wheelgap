@@ -149,6 +149,9 @@ class Package:
     project_urls: dict[str, str] | None = None
     home_page: str | None = None
     exclude_newer: datetime | None = field(default=None, repr=False, compare=False)
+    # A date cutoff uv reads in a time zone wheelgap doesn't know (a Dockerfile's build): exclude_newer is the earliest
+    # it can be, and this the latest. A file uploaded between them makes the package unknown (cutoff.zone_window).
+    exclude_newer_until: datetime | None = field(default=None, repr=False, compare=False)
     # Requirements files: the line's sha384 and sha512 `--hash` values (`sha512:<hex>`), which no index digest can be
     # matched against. Beside sha256 ones, they make a target with no fitting listed file `unknown` (check.check).
     other_hashes: frozenset[str] = frozenset()

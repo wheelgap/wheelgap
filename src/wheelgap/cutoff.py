@@ -427,6 +427,49 @@ def _date_cutoff(value: str) -> datetime:
     return cutoff
 
 
+# The furthest a time zone is from UTC, ahead (Pacific/Kiritimati, UTC+14) and behind (Etc/GMT+12, UTC-12).
+_AHEAD = timedelta(hours=14)
+_BEHIND = timedelta(hours=12)
+
+
+def zone_window(value: object) -> tuple[datetime, datetime] | None:
+    """For a cutoff uv reads in the local time zone (a date, or a timestamp with no offset, whose date counts): the
+    earliest and the latest it can be, in any time zone. None for one that doesn't depend on the zone, or that
+    parse_cutoff refuses or reads as no later than year 1. For a cutoff where the local time zone isn't this
+    machine's: a Dockerfile's `uv pip install --exclude-newer 2024-05-28` runs in the build container's zone (with
+    TZ=Etc/GMT-14 uv 0.13.1 installs requests 2.32.2 for requests>=2.31,<=2.32.3 and --exclude-newer 2024-05-29,
+    with TZ=UTC 2.32.3, uploaded at 15:37Z that day)."""
+    if not isinstance(value, str):
+        return None
+    if _DATE.fullmatch(value):
+        date = value
+    elif (match := _CUTOFF_TIMESTAMP.fullmatch(value)) and not (match["zulu"] or match["sign"]):
+        date = match["date"]
+    else:
+        return None
+    digits = date.replace("-", "")
+    try:
+        parse_cutoff(value)
+        end = datetime(int(digits[:4]), int(digits[4:6]), int(digits[6:]), tzinfo=UTC) + timedelta(days=1)
+        return end - _AHEAD, end + _BEHIND
+    except (ValueError, OverflowError):
+        return None
+
+
+def zone_dependent(files: list[dict], cutoff: datetime, until: datetime) -> dict | None:
+    """The first of `files` uploaded at or after `cutoff` but before `until` (zone_window), which uv keeps or leaves
+    out depending on the time zone; None when there is none. A file of unknown age is left to before_cutoff."""
+    start, end = _millisecond(cutoff), _millisecond(until)
+    for entry in files:
+        try:
+            uploaded = _millisecond(timestamp(entry.get("upload_time_iso_8601")))
+        except ValueError:
+            continue
+        if start <= uploaded < end:
+            return entry
+    return None
+
+
 def parse_cutoff(value: object, now: datetime | None = None) -> datetime:
     """A timestamp as uv reads one; a date: as uv reads one, the midnight that ends it in the local time zone; or
     a duration, counted back from `now` (default: the current time), as uv counts it back each time it resolves."""

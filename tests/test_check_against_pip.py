@@ -759,6 +759,9 @@ def test_classify_uv_range_rejects_bad_plans(returncode, stdout, stderr):
         (2, "4.2.30", "4.2.30", "wheel", None, "match", 0),
         (2, "4.2.30", "5.0rc1", "wheel", None, "disagree", 1),
         (2, "4.2.30", None, "unknown", "specifier explicitly names a pre-release", "error", 2),
+        # #643: uv's exclude-newer is given to uv and written on the Dockerfile's line alike.
+        (4, "2.32.2", "2.32.2", "wheel", None, "match", 0),
+        (4, "2.32.2", "2.32.3", "wheel", None, "disagree", 1),
         (
             3,
             "2.2.2",
@@ -810,11 +813,14 @@ def test_check_uv_range(case_index, selected, version, status, reason, expected,
             assert cmd[cmd.index("--python-version") + 1] == case.python
             assert cmd[cmd.index("--python-platform") + 1] == script.uv_platform(case.target)
             assert cmd[-1] == case.requirement
+            if case.exclude_newer:
+                assert cmd[-3:-1] == ["--exclude-newer", case.exclude_newer]
             return subprocess.CompletedProcess(cmd, 0, "", f"Would install 1 package\n + {name}=={selected}\n")
         assert cmd[:3] == [sys.executable, "-m", "wheelgap"]
         assert cmd[-2:] == ["-t", case.platform]
         dockerfile = Path(cmd[cmd.index("--dockerfile") + 1])
-        assert f'RUN uv pip install --system "{case.requirement}"' in dockerfile.read_text(encoding="utf-8")
+        flags = f"--exclude-newer {case.exclude_newer} " if case.exclude_newer else ""
+        assert f'RUN uv pip install --system {flags}"{case.requirement}"' in dockerfile.read_text(encoding="utf-8")
         row = {
             "name": name,
             "version": version,

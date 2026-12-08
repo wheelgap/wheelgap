@@ -11,6 +11,7 @@ import wheelgap
 from wheelgap import Status, cache, pypi
 from wheelgap.check import RANGE_NEWEST_REASON, check, explain, explain_lines
 from wheelgap.cli import main
+from wheelgap.cutoff import parse_cutoff, zone_window
 from wheelgap.pyodide import PyodideLockError, load_pyodide_lock
 from wheelgap.sources import Package, Source, SourceError, load_inputs, restore_uv_python_files
 from wheelgap.targets import Target
@@ -623,6 +624,59 @@ def test_uv_range_takes_a_final_release_first(
     assert pip_pkg.error is None and pip_pkg.version == pip_version
     assert uv_pkg.error is None and uv_pkg.version == uv_version
     assert uv_pkg.files == [f"djangolike-{uv_version}-py3-none-any.whl"]
+
+
+def _uploaded(filename, when):
+    return {"filename": filename, "requires_python": None, "upload_time_iso_8601": f"{when}T00:00:00Z"}
+
+
+_UPLOADED = {
+    "1.0": [_uploaded("uvaged-1.0-py3-none-any.whl", "2024-01-01")],
+    "2.0": [_uploaded("uvaged-2.0-py3-none-any.whl", "2024-06-01"), _uploaded("uvaged-2.0.tar.gz", "2024-06-03")],
+}
+
+
+@pytest.mark.parametrize(
+    ("cutoff", "version", "files"),
+    [
+        ("2024-05-01T00:00:00Z", "1.0", ["uvaged-1.0-py3-none-any.whl"]),
+        ("2024-06-02T00:00:00Z", "2.0", ["uvaged-2.0-py3-none-any.whl"]),  # each file on its own: not the sdist
+        ("2024-07-01T00:00:00Z", "2.0", ["uvaged-2.0-py3-none-any.whl", "uvaged-2.0.tar.gz"]),
+    ],
+)
+def test_uv_range_leaves_out_files_uploaded_after_exclude_newer(fake_pypi, monkeypatch, cutoff, version, files):
+    # #643: uv's exclude-newer applies before its pick, so a release with no file left isn't a candidate.
+    monkeypatch.setitem(FAKE_INDEX, "uvaged", _UPLOADED)
+    pkg = Package("uvaged", None, spec=">=1", uv_resolution=True, exclude_newer=parse_cutoff(cutoff))
+
+    pypi.fill_all([pkg], python="3.12")
+
+    assert pkg.error is None and pkg.version == version and pkg.files == files
+
+
+def test_uv_range_exclude_newer_needs_the_json_api(fake_simple, monkeypatch):
+    monkeypatch.setitem(FAKE_INDEX, "uvaged", _UPLOADED)
+    pkg = Package("uvaged", None, spec=">=1", uv_resolution=True, exclude_newer=parse_cutoff("2024-05-01T00:00:00Z"))
+
+    pypi.fill_all([pkg], python="3.12", simple_index="https://private.example/simple")
+
+    assert pkg.version is None and "exclude-newer needs upload times" in pkg.error
+
+
+def test_uv_range_date_cutoff_in_an_unknown_time_zone(fake_pypi, monkeypatch):
+    # A date read in the build's time zone: 2.0's wheel (1 June, 00:00Z) is before 31 May's end from UTC-12 and
+    # after it from UTC+14, so the package is unknown; 1 June's end is past every file of 2.0 but the sdist.
+    monkeypatch.setitem(FAKE_INDEX, "uvaged", _UPLOADED)
+    pkg = Package("uvaged", None, spec=">=1", uv_resolution=True)
+    pkg.exclude_newer, pkg.exclude_newer_until = zone_window("2024-05-31")
+
+    pypi.fill_all([pkg], python="3.12")
+
+    assert pkg.version is None and "uvaged-2.0-py3-none-any.whl was uploaded at 2024-06-01T00:00:00Z" in pkg.error
+    pkg = Package("uvaged", None, spec=">=1", uv_resolution=True)
+    pkg.exclude_newer, pkg.exclude_newer_until = zone_window("2024-06-01")
+    pypi.fill_all([pkg], python="3.12")
+    assert pkg.error is None and pkg.files == ["uvaged-2.0-py3-none-any.whl"]
 
 
 @pytest.mark.parametrize("simple", [False, True])

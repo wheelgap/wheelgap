@@ -2403,6 +2403,21 @@ def gap_wheel_fills(
     return fills
 
 
+def _dockerfile_exclude_newer(source: Source, value: str | None) -> None:
+    """--dockerfile-inputs: give the packages of a source a `uv pip install --exclude-newer VALUE` line installs uv's
+    upload cutoff (#643). uv reads a date in the build's time zone, which wheelgap doesn't know: such a cutoff gets the
+    earliest and latest it can be (cutoff.zone_window). A duration counts back from now, with the usual note."""
+    if value is None:
+        return
+    window = upload_cutoffs.zone_window(value)
+    cutoff = window[0] if window else upload_cutoffs.parse_cutoff(value)
+    for package in source.packages:
+        package.exclude_newer = cutoff
+        package.exclude_newer_until = window[1] if window else None
+    if upload_cutoffs.is_duration(value):
+        source.exclude_newer_durations.append(f'exclude-newer = "{value}" is {upload_cutoffs.describe(cutoff)}')
+
+
 def main(argv: list[str] | None = None, *, project: Path | None = None) -> int:
     """The command line. `project`: the folder whose pyproject.toml and .python-version apply when no input names one
     (the MCP server's check_dist passes the dist folder's project, not the server's working directory)."""
@@ -3132,6 +3147,8 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                 )
                 pytorch_listings: dict[str, frozenset[str] | None] = {}  # #958: each index's names
                 for source in sources:
+                    if source.path is not None:
+                        _dockerfile_exclude_newer(source, inputs_report.exclude_newer.get(source.path))
                     if source.path is not None and source.path in inputs_report.projects:
                         # `pip install .[dev]`: the extras the project provides that its install lines ask for.
                         select_pyproject_extras(source, inputs_report.projects[source.path], False)
@@ -3148,8 +3165,8 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                         )
                     if source.path in inputs_report.mirror_files:
                         drop_mirror_index_options(source)
-                for (named_line, named_texts, by_uv), line_files in zip(
-                    inputs_report.named, inputs_report.named_files, strict=True
+                for (named_line, named_texts, by_uv), line_files, named_cutoff in zip(
+                    inputs_report.named, inputs_report.named_files, inputs_report.named_exclude_newer, strict=True
                 ):
                     named_label = f"{args.dockerfile}:{named_line}"
                     if line_files:  # the line's -r files set options for the names too, as pip reads them
@@ -3172,6 +3189,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                         )
                     if any(file in inputs_report.mirror_files for file in line_files):
                         drop_mirror_index_options(named)
+                    _dockerfile_exclude_newer(named, named_cutoff)
                     sources.append(named)
                     if by_uv:
                         uv_named.add(id(named))

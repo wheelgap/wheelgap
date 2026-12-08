@@ -256,6 +256,7 @@ install -q`).
 | `--no-editable-package NAME` (or `=NAME`) | uv's package names: editable lines are refused here, so this is a no-op for the requirements that are read |
 | `--refresh-package NAME` (or `=NAME`) | uv's package names: only that package's cached data is revalidated |
 | `--reinstall-package NAME` (or `=NAME`) | uv's package names: only that package is installed again |
+| `--exclude-newer DATE` (or `=DATE`) | uv's upload cutoff, applied as uv applies it (below): a timestamp, a date or a duration. A value uv can't read is an error |
 
 **`uv sync` flags**. Exactly one of `--locked` and `--frozen` is required: without one uv may
 relock, and the copied lock may then not be what the image gets. `--no-dev`, `--no-install-project`,
@@ -531,6 +532,17 @@ final release uv can't install on that Python, incomplete or invalid index metad
 explanation. A target the selected release has no file for shows `unknown` when an older release in the range that
 uv would take has one, as on a pip line, and `missing` when none has. Dependency resolution with `--deps` is still
 unsupported for uv installation lines.
+
+`--exclude-newer` on a `uv pip install` line is applied to the requirements of that line and its `-r` files, pins,
+bare names and ranges alike, using each file's upload time on PyPI as in a `pyproject.toml`'s
+[upload cutoff](inputs.md#resolution-upload-cutoffs): a file uploaded at or after the cutoff is left out, a release
+with none left isn't picked, and a pin uploaded after it is `unknown`, since uv won't install it.
+`requests>=2.31,<=2.32.3` with `--exclude-newer 2024-05-28` is checked at 2.32.2, as uv installs it. uv reads a date
+(or a timestamp with no offset) as the end of that day in the build's local time zone, which wheelgap doesn't know:
+a package with a file uploaded where that end may fall, in any time zone, is `unknown`, so write the cutoff with an
+offset (`2024-05-28T00:00:00Z`) to check it. A duration (`"7 days"`) counts back from the time of the run, with a
+note. A file installed by two `uv pip install` lines with different cutoffs is an error, and so is `UV_EXCLUDE_NEWER`,
+which isn't read.
 
 **What stays unknown, and is said in the notes:** the pip version the install lines run (a
 `pip install --upgrade pip` line is passed over; wheelgap answers for a current pip), and pip, setuptools and wheel

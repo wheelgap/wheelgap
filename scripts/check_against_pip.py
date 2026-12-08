@@ -337,6 +337,11 @@ class UvRange:
     python: str
     platform: str
     refusal: str | None = None
+    exclude_newer: str | None = None  # the line's --exclude-newer, given to uv and in the Dockerfile alike
+
+    @property
+    def flags(self) -> list[str]:
+        return ["--exclude-newer", self.exclude_newer] if self.exclude_newer else []
 
     @property
     def target(self) -> Target:
@@ -350,6 +355,8 @@ UV_RANGES = (
     # uv takes a final release first (4.2.30) where the specifier names a pre-release that pip takes (5.0rc1).
     UvRange("Django>=4.2,<=5.0rc1", "3.11", "linux-x86_64"),
     UvRange("torch>=2.2.2,<=2.3.0", "3.11", "macos-x86_64", "newest matching release has no file for this target"),
+    # uv's exclude-newer, by each file's upload time: 2.32.2, where 2.32.3 (uploaded 29 May 2024) is the newest.
+    UvRange("requests>=2.31,<=2.32.3", "3.13", "linux-x86_64", exclude_newer="2024-05-28"),
 )
 
 
@@ -419,6 +426,7 @@ def run_uv_range(case: UvRange, directory: Path) -> str | None:
         platform,
         "--color",
         "never",
+        *case.flags,
         case.requirement,
     ]
     proc = subprocess.run(cmd, cwd=directory, capture_output=True, text=True, timeout=UV_TIMEOUT, env=uv_env(target))
@@ -436,7 +444,7 @@ def check_uv_range(case: UvRange) -> dict[str, str | None]:
             dockerfile = directory / "Dockerfile"
             dockerfile.write_text(
                 f"FROM --platform=linux/amd64 python:{case.python}-slim\n"
-                f'RUN uv pip install --system "{case.requirement}"\n',
+                f'RUN uv pip install --system {"".join(f"{flag} " for flag in case.flags)}"{case.requirement}"\n',
                 encoding="utf-8",
             )
             # Explicit target overrides the image platform for the macOS case. No Docker daemon is needed.

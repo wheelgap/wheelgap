@@ -48,7 +48,9 @@ installed on the Python (its `Requires-Python`, or no file for that Python) whil
 pick or a newer release in the range has an invalid or unsupported `Requires-Python`, and one whose pick has a file
 without a `Requires-Python` field in the index response are refused and reported `unknown` rather than guessed. The
 older releases that make a target `unknown` rather than `missing` (above) are the ones uv would take: their
-`Requires-Python` upper bound is ignored, and a pre-release counts only when the pick is one or the range names one.
+`Requires-Python` upper bound is ignored, and a pre-release counts only when the pick is one or the range names one. A
+line's `--exclude-newer` leaves out each file uploaded at or after the cutoff before any of this, as uv does, so
+`requests>=2.31,<=2.32.3` with `--exclude-newer 2024-05-28` is answered for 2.32.2.
 
 Distinct resolutions appear as separate rows in text, Markdown and JSON, each with its selected version and only
 that Python's eligible files. Targets using another resolution show `–` (`n/a` in JSON). Identical resolutions share

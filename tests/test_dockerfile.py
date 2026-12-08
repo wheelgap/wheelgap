@@ -4502,6 +4502,159 @@ def test_cli_dockerfile_inputs_uv_range_takes_a_final_release_first(tmp_path, ca
     assert sorted((p["version"], p["error"]) for p in packages) == [("4.2.30", None), ("5.0rc1", None)]
 
 
+# requests' own upload times (2.32.2 on 21 May 2024, 2.32.3 on 29 May): uv 0.13.1 installs 2.32.2 for
+# requests>=2.31,<=2.32.3 with --exclude-newer 2024-05-28, and 2.32.3 without it.
+_REQUESTS_LIKE = {
+    "2.31.0": [
+        {
+            "filename": "requestslike-2.31.0-py3-none-any.whl",
+            "upload_time_iso_8601": "2023-05-22T15:12:42.313790Z",
+            "requires_python": ">=3.8",
+        }
+    ],
+    "2.32.2": [
+        {
+            "filename": "requestslike-2.32.2-py3-none-any.whl",
+            "upload_time_iso_8601": "2024-05-21T18:51:29.562156Z",
+            "requires_python": ">=3.8",
+        }
+    ],
+    "2.32.3": [
+        {
+            "filename": "requestslike-2.32.3-py3-none-any.whl",
+            "upload_time_iso_8601": "2024-05-29T15:37:47.027275Z",
+            "requires_python": ">=3.8",
+        },
+        {
+            "filename": "requestslike-2.32.3.tar.gz",
+            "upload_time_iso_8601": "2024-05-29T15:37:49.536140Z",
+            "requires_python": ">=3.8",
+        },
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    ("flag", "version", "error"),
+    [
+        ("", "2.32.3", None),
+        ("--exclude-newer 2024-05-28", "2.32.2", None),
+        ("--exclude-newer=2024-05-29T13:00:00Z", "2.32.2", None),
+        ("--exclude-newer '2024-05-29T15:37:48+00:00'", "2.32.3", None),  # its wheel, not yet its sdist
+        ("--exclude-newer 2024-05-30T00:00:00Z", "2.32.3", None),
+        # A date ends at midnight in the build's time zone: 2.32.3's wheel is before it from UTC-8 westwards (with
+        # TZ=Etc/GMT-14 uv 0.13.1 installs 2.32.2, with TZ=UTC 2.32.3), so the answer is unknown.
+        ("--exclude-newer 2024-05-29", None, "depending on the time zone it runs in"),
+    ],
+)
+def test_cli_dockerfile_inputs_uv_exclude_newer(tmp_path, capsys, fake_pypi, monkeypatch, flag, version, error):
+    # #643: a uv line's --exclude-newer, applied to each file's upload time, for a range in a -r file and on the line.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "requestslike", _REQUESTS_LIKE)
+    path = _context(
+        tmp_path,
+        f"FROM python:3.12\nWORKDIR /app\nCOPY uv.txt ./\nRUN uv pip install --system {flag} -r uv.txt\n"
+        f"RUN uv pip install --system {flag} 'requestslike>=2.31,<=2.32.3'\n",
+        ["uv.txt"],
+    )
+    (tmp_path / "uv.txt").write_text("requestslike>=2.31,<=2.32.3\n", encoding="utf-8")
+
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    packages = json.loads(capsys.readouterr().out)["packages"]
+    assert len(packages) == 2
+    for package in packages:
+        assert package["version"] == version
+        assert (package["error"] is None) if error is None else (error in package["error"])
+
+
+def test_cli_dockerfile_inputs_uv_exclude_newer_pin_uploaded_after(tmp_path, capsys, fake_pypi, monkeypatch):
+    # A pin uploaded after the cutoff is unknown, since uv won't install it; each install keeps its own cutoff, on
+    # one RUN too.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "requestslike", _REQUESTS_LIKE)
+    monkeypatch.setitem(
+        FAKE_INDEX, "otherlike", {"1.0": [{"filename": "otherlike-1.0-py3-none-any.whl", "requires_python": None}]}
+    )
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nRUN uv pip install --system otherlike && "
+        "uv pip install --system --exclude-newer 2024-05-28T00:00:00Z requestslike==2.32.3\n",
+    )
+
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    packages = {p["name"]: p for p in json.loads(capsys.readouterr().out)["packages"]}
+    assert packages["otherlike"]["error"] is None  # no cutoff, so no upload time needed
+    assert "2.32.3 was uploaded after exclude-newer" in packages["requestslike"]["error"]
+
+
+def test_cli_dockerfile_inputs_uv_exclude_newer_duration_note(tmp_path, capsys, fake_pypi, monkeypatch):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "requestslike", _REQUESTS_LIKE)
+    path = _context(tmp_path, "FROM python:3.12\nRUN uv pip install --system --exclude-newer '3 days' requestslike\n")
+
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    out = capsys.readouterr()
+    assert json.loads(out.out)["packages"][0]["version"] == "2.32.3"
+    assert "a duration counts back from the time of this run" in out.err
+    assert 'exclude-newer = "3 days" is ' in out.err
+
+
+def test_cli_dockerfile_inputs_uv_exclude_newer_without_upload_time(tmp_path, capsys, fake_pypi, monkeypatch):
+    # A file of unknown age makes the package unknown, not assumed old enough.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(
+        FAKE_INDEX, "agelesslike", {"1.0": [{"filename": "agelesslike-1.0-py3-none-any.whl", "requires_python": None}]}
+    )
+    path = _context(tmp_path, "FROM python:3.12\nRUN uv pip install --system --exclude-newer 2024-05-28 agelesslike\n")
+
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    package = json.loads(capsys.readouterr().out)["packages"][0]
+    assert "has no valid upload_time_iso_8601" in package["error"]
+
+
+@pytest.mark.parametrize(
+    ("run", "message"),
+    [
+        (
+            "RUN uv pip install --system --exclude-newer 1month -r requirements.txt",
+            "--exclude-newer must be a date, a timestamp or a duration uv reads",
+        ),
+        (
+            "RUN uv pip install --system --exclude-newer 2024-05-28 -r requirements.txt\n"
+            "RUN uv pip install --system --exclude-newer 2024-05-29 -r requirements.txt",
+            "installed again with another --exclude-newer than on line 4",
+        ),
+        (
+            "RUN uv pip install --system -r requirements.txt\n"
+            "RUN uv pip install --system --exclude-newer 2024-05-29 -r requirements.txt",
+            "installed again with another --exclude-newer than on line 4",
+        ),
+        ("RUN uv pip install --system --exclude-newer-package requests=2024-05-28 -r requirements.txt", "only reads"),
+    ],
+)
+def test_dockerfile_requirements_refuses_exclude_newer_it_cant_read(tmp_path, run, message):
+    path = _context(tmp_path, f"FROM python:3.12\nWORKDIR /app\nCOPY requirements.txt ./\n{run}\n")
+    with pytest.raises(DockerfileError, match=re.escape(message)):
+        dockerfile_requirements(path, uv_installs=set())
+
+
+def test_dockerfile_requirements_reads_exclude_newer(tmp_path):
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nWORKDIR /app\nCOPY requirements.txt ./\n"
+        "RUN uv pip install --system --exclude-newer=2024-05-28 -r requirements.txt six\n",
+    )
+    report = InputsReport()
+    assert dockerfile_requirements(path, uv_installs=set(), report=report) == [(4, tmp_path / "requirements.txt")]
+    assert report.exclude_newer == {tmp_path / "requirements.txt": "2024-05-28"}
+    assert report.named == [(4, ["six"], True)]
+    assert report.named_exclude_newer == ["2024-05-28"]
+
+
 def test_cli_dockerfile_inputs_uv_bare_name_end_to_end(tmp_path, capsys, fake_pypi, monkeypatch):
     from conftest import FAKE_INDEX
 
@@ -4640,7 +4793,7 @@ def test_dockerfile_requirements_refuses_pip_only_flags_on_a_uv_line(tmp_path, f
         r"--no-editable, --no-editable-package NAME, --refresh-package NAME, --reinstall-package NAME, --link-mode, "
         r"--output-format, --color, "
         r"--keyring-provider, --break-system-packages, --no-break-system-packages, --strict, "
-        r"--no-python-downloads, --system-certs and --no-deps for uv"
+        r"--no-python-downloads, --system-certs, --no-deps and --exclude-newer DATE for uv"
     )
     with pytest.raises(DockerfileError, match=message):
         dockerfile_requirements(path, uv_installs=set())

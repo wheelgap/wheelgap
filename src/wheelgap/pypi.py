@@ -50,7 +50,7 @@ from packaging.version import InvalidVersion, Version
 
 from . import __version__, cache
 from ._download_pool import DownloadPool
-from .cutoff import UploadTimeError, before_cutoff, describe
+from .cutoff import UploadTimeError, before_cutoff, describe, zone_dependent
 from .sources import Package, SourceError, uv_ignores_python_rejection
 from .targets import python_check_version
 
@@ -1710,9 +1710,12 @@ def _uv_range_pick(
             continue
 
         try:
-            live = [entry for entry in _files(entries) if not _is_yanked(entry)]
+            files = _files(entries)
         except ValueError:
             return prefix + "incomplete release metadata", None
+        # uv's exclude-newer leaves out each file uploaded at or after the cutoff, so a release can keep some, and one
+        # with none left isn't a candidate. A file of unknown age raises UploadTimeError, for the caller to report.
+        live = [entry for entry in before_cutoff(files, pkg.exclude_newer) if not _is_yanked(entry)]
 
         if not live:
             continue
@@ -1798,6 +1801,34 @@ def _uv_range_pick(
         return prefix + f"missing Requires-Python metadata for selected release {uv_selected}", None
 
     return None, (texts[uv_selected], uv_candidates[uv_selected])
+
+
+def _check_zone_window(pkg: Package, data: dict, pinned: bool) -> None:
+    """UploadTimeError when a file of the pinned release, or of a release the range allows, was uploaded where a date
+    cutoff that depends on the time zone (Package.exclude_newer_until) may fall: uv may keep it or leave it out."""
+    assert pkg.exclude_newer is not None and pkg.exclude_newer_until is not None
+    releases = data.get("releases")
+    groups: list[object] = [data.get("urls", [])]
+    if not pinned and isinstance(releases, dict):
+        constraint = SpecifierSet(pkg.spec or "")
+        groups = []
+        for text, entries in releases.items():
+            try:
+                if constraint.contains(Version(str(text)), prereleases=True):
+                    groups.append(entries)
+            except InvalidVersion:
+                continue
+    for entries in groups:
+        try:
+            files = _files(entries)
+        except ValueError:
+            continue  # reported where the files are read
+        if found := zone_dependent(files, pkg.exclude_newer, pkg.exclude_newer_until):
+            raise UploadTimeError(
+                f"exclude-newer: {found['filename']} was uploaded at {found['upload_time_iso_8601']}, which uv counts "
+                "as before or after a date cutoff depending on the time zone it runs in; give the cutoff as a "
+                "timestamp with an offset (such as 2025-01-01T00:00:00Z) to check it"
+            )
 
 
 def _set_uv_pick_files(pkg: Package, entries: list[dict], python: str | None, python_key: str) -> None:
@@ -2139,6 +2170,8 @@ def _fill_json_data(pkg: Package, data: dict, python: str | None, base: str) -> 
             if isinstance(info.get("home_page"), str):
                 pkg.home_page = info["home_page"]
 
+        if pkg.exclude_newer is not None and pkg.exclude_newer_until is not None:
+            _check_zone_window(pkg, data, pinned)
         uv_pick = None
         if not pinned and pkg.uv_resolution:
             refusal, uv_pick = _uv_range_pick(pkg, data.get("releases"), "requires_python", python)

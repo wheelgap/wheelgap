@@ -24,6 +24,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from . import dockerignore
+from .cutoff import parse_cutoff
 from .logsafe import redact
 from .sources import (
     _COMMENT_RE,
@@ -2116,6 +2117,8 @@ _UV_FLAGS = (
     _UvFlag(("--no-python-downloads",), _UV_ALL),
     _UvFlag(("--system-certs",), _UV_ALL),
     _UvFlag(("--no-deps",), _UV_INSTALL),
+    # Read for its cutoff (_Install.exclude_newer): any word that isn't a flag, checked with cutoff.parse_cutoff.
+    _UvFlag(("--exclude-newer",), _UV_INSTALL, r"(?!-)[\s\S]+", listed="--exclude-newer DATE"),
 )
 _UV_FLAG_NAMES = {name: flag for flag in _UV_FLAGS for name in flag.names}
 # uv's output flags are counted: their short form may be repeated in one word, -qq quieter, -vv more verbose.
@@ -3210,6 +3213,10 @@ class InputsReport:
     # The -r files of the install each entry of `named` comes from, in order: pip applies their option lines (and the
     # -c lines inside them) to the requirements named on the line too (sources.parse_named_requirements).
     named_files: list[tuple[Path, ...]] = field(default_factory=list)
+    # The --exclude-newer value (as written) of the `uv pip install` each entry of `named` comes from, or None, in
+    # order; and of the uv install that reads each -r file, by the file.
+    named_exclude_newer: list[str | None] = field(default_factory=list)
+    exclude_newer: dict[Path, str | None] = field(default_factory=dict)
     # (line, the instruction) for each COPY --from that may bring Python packages built in another stage or image:
     # warnings like `warnings`, since the answer doesn't cover them.
     copied: list[tuple[int, str]] = field(default_factory=list)
@@ -3285,6 +3292,7 @@ class _Install:
     # A PyTorch line's --extra-index-url (https://download.pytorch.org/whl/cpu, ...), for #958's name listing. None
     # for --index-url, where pip and uv look nowhere else, so a name that index doesn't serve fails to install.
     pytorch_url: str | None = None
+    exclude_newer: str | None = None  # a uv line's --exclude-newer, as written: uv leaves out files uploaded after it
 
 
 def _up_the_tree(folder: str) -> Iterable[str]:
@@ -4606,10 +4614,17 @@ class _RunReader:
         named: list[str] = []
         has_files = False  # a -r or -c FILE: not only installer tools
         uv_flags: tuple[str, ...] = ()
+        exclude_newer: str | None = None
         if uv:
             read, named = _read_uv_flags(rest[1:], "install")
             uv_flags = tuple(flag.names[0] for flag, _, _ in read)
             has_files = any(name in ("-r", "-c") for name in uv_flags)
+            exclude_newer = next((value for flag, _, value in read if flag.names[0] == "--exclude-newer"), None)
+            if exclude_newer is not None:
+                try:
+                    parse_cutoff(exclude_newer)
+                except ValueError as e:  # uv exits on a value it can't read
+                    stop(f"`{shown}`: --exclude-newer must be a date, a timestamp or a duration uv reads: {e}")
         i = 1
         while not uv and i < len(rest):
             if width := _read_flag_words(rest, i):
@@ -4639,6 +4654,7 @@ class _RunReader:
             uv_flags=uv_flags,
             mirror=mirror,
             index_option=index_option,
+            exclude_newer=exclude_newer,
         )
 
 
@@ -4939,7 +4955,10 @@ def _pytorch_requirements(
             return None
         uv_flags = tuple(flag.names[0] for flag, _, _ in read)
         # -U and --reinstall would also replace what earlier, checked lines installed, from PyTorch's index.
-        if any(name in ("-c", "--upgrade", "--reinstall", "--reinstall-package") for name in uv_flags):
+        # --exclude-newer needs upload times, which only PyPI's JSON API gives.
+        if any(
+            name in ("-c", "--upgrade", "--reinstall", "--reinstall-package", "--exclude-newer") for name in uv_flags
+        ):
             return None
         for flag, _, value in read:
             if flag.names[0] == "-r":
@@ -6257,10 +6276,16 @@ def _dockerfile_requirements(
                     f"line {number}: {host.name} is installed by pip on one line and by uv on another (line "
                     f"{found[host]}), which --dockerfile-inputs doesn't read"
                 )
+            if host in found and uv and report.exclude_newer.get(host) != install.exclude_newer:
+                raise DockerfileError(
+                    f"line {number}: {host.name} is installed again with another --exclude-newer than on line "
+                    f"{found[host]}, which --dockerfile-inputs doesn't read"
+                )
             if uv:
                 if uv_installs is None:  # never check a file uv installs by pip's rules
                     raise DockerfileError(f"line {number}: uv pip install -r FILE isn't read here")
                 uv_installs.add((number, host))
+                report.exclude_newer[host] = install.exclude_newer
             installed_by_uv[host] = uv
             used_constraints[host] = constraint_paths
             used_line_files.setdefault(host, hosts)
@@ -6309,11 +6334,13 @@ def _dockerfile_requirements(
                 and report.named[-1][0] == number
                 and report.named[-1][2] == uv
                 and report.named_files[-1] == files
+                and report.named_exclude_newer[-1] == install.exclude_newer
             ):
                 report.named[-1][1].extend(install.names)
             else:
                 report.named.append((number, list(install.names), uv))
                 report.named_files.append(files)
+                report.named_exclude_newer.append(install.exclude_newer)
         kept_versions(install, constraint_paths, hosts)
         # An unread COPY or ADD before the one that copies FILE may still put a pip config file in the image.
         if unread := next((copy for copy in copies if copy.error), None):

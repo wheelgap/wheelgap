@@ -759,7 +759,8 @@ own, uv uses the settings in the nearest folder above that has them; wheelgap do
 doesn't read user settings, `UV_EXCLUDE_NEWER` or uv's command-line options. It prints a note when a folder above or
 `UV_EXCLUDE_NEWER` sets a cutoff. Lockfiles (`uv.lock`, `script.py.lock`) already record the files uv resolved, so no cutoff is applied to
 them. For requirements files, `uv pip` applies the cutoff from `[tool.uv]` or a `uv.toml`, but wheelgap doesn't (and
-doesn't read `[tool.uv.pip]` `exclude-newer` either): their packages are checked at the newest matching release.
+doesn't read `[tool.uv.pip]` `exclude-newer` either): their packages are checked at the newest matching release. A
+Dockerfile's `uv pip install --exclude-newer` is read: see [`--dockerfile-inputs`](cli.md#dockerfile-inputs).
 
 A file without a valid PyPI `upload_time_iso_8601` makes its package unknown rather than being assumed old enough.
 wheelgap reads upload times only from PyPI's JSON API, so under `--index-url` a package with a cutoff is unknown.
