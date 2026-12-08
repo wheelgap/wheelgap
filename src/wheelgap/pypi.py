@@ -1569,7 +1569,7 @@ def _fill_simple_data(pkg: Package, data: dict, python: str | None) -> Package:
             for v, es in grouped.items()
             if v != chosen and (names := [e["filename"] for e in es if fallback(e)])
         }
-        keep_pre = _fallback_prereleases(pkg.spec or "", pkg.prereleases, pkg.uv_resolution)
+        keep_pre = _fallback_prereleases(pkg.spec or "", pkg.prereleases, pkg.uv_resolution, str(chosen))
         pkg.older_files = [f for v in spec.filter(others, prereleases=keep_pre) for f in others[v]]
     except (ValueError, TypeError, KeyError, AttributeError):  # InvalidVersion is a ValueError
         pkg.error = "unexpected response from the index"
@@ -1686,23 +1686,18 @@ def _uv_range_pick(
         return prefix + "cannot check the range without a complete release list", None
 
     constraint = SpecifierSet(pkg.spec or "")
-
-    # An explicit pre-release constraint needs uv's separate pre-release
-    # selection policy, which this PR does not implement.
     for clause in constraint:
         try:
-            named = Version(clause.version.removesuffix(".*"))
+            Version(clause.version.removesuffix(".*"))
         except InvalidVersion:
             return prefix + "unsupported version specifier", None
-        if named.is_prerelease:
-            return prefix + "specifier explicitly names a pre-release", None
 
     pip_candidates: dict[Version, list[dict]] = {}
     uv_candidates: dict[Version, list[dict]] = {}
     # Requires-Python metadata uv's rule can't be applied to, by release: it only matters for a release at or above
-    # pip's pick, which uv could take instead.
+    # the lower of the two picks, which uv could take instead.
     metadata_problems: dict[Version, str] = {}
-    matching_prerelease = False
+    stable_in_range = False  # a final release the range allows has a live file, whatever its Requires-Python
     texts: dict[Version, str] = {}  # each release as the index writes its version
 
     for text, entries in releases.items():
@@ -1721,11 +1716,7 @@ def _uv_range_pick(
 
         if not live:
             continue
-
-        # An unselected pre-release does not invalidate a stable selection.
-        if version.is_prerelease:
-            matching_prerelease = True
-            continue
+        stable_in_range = stable_in_range or not version.is_prerelease
 
         pip_files: list[dict] = []
         uv_files: list[dict] = []
@@ -1753,27 +1744,51 @@ def _uv_range_pick(
         constraint.filter(pip_candidates, prereleases=pkg.prereleases),
         default=None,
     )
-    for version in sorted(metadata_problems):
-        if pip_selected is None or version >= pip_selected:
-            return prefix + f"{metadata_problems[version]} for {version}", None
+    if pkg.prereleases is not None and any(v.is_prerelease for v in uv_candidates):
+        # --pre, --all-releases or --only-final: uv doesn't read them from a requirements file.
+        return prefix + "a requirements file's pre-release option isn't read for uv", None
 
-    # uv passes over a release with no file this Python can install (only wheels for other Pythons) and takes the
-    # next one, so such a release above pip's pick doesn't make the picks differ. pip's own pick is left to the
-    # file check.
-    uv_choices = sorted(constraint.filter(uv_candidates, prereleases=pkg.prereleases), reverse=True)
-    while (
-        uv_choices
-        and uv_choices[0] != pip_selected
-        and _no_file_for_python(uv_candidates[uv_choices[0]], python, pkg.no_binary, pkg.only_binary)
+    def first_installable(choices: list[Version]) -> Version | None:
+        """The newest of `choices` uv can take: uv passes over a release with no file this Python can install (only
+        wheels for other Pythons) and takes the next one, so such a release above pip's pick doesn't make the picks
+        differ. pip's own pick is left to the file check."""
+        for version in sorted(choices, reverse=True):
+            if version == pip_selected or not _no_file_for_python(
+                uv_candidates[version], python, pkg.no_binary, pkg.only_binary
+            ):
+                return version
+        return None
+
+    # uv's default pre-release policy (if-necessary) is stable first: a pre-release only when the range allows no
+    # final release, whether or not the specifier names one. uv 0.13.10 installs Django 4.2.30 for
+    # Django>=4.2,<=5.0rc1 on Python 3.11, where pip installs 5.0rc1, and 5.0rc1 for Django>4.2.999,<5.0.1,!=5.0,
+    # as pip does. https://docs.astral.sh/uv/concepts/resolution/#pre-release-handling
+    uv_selected = first_installable([v for v in uv_candidates if not v.is_prerelease])
+    if (
+        stable_in_range
+        and any(v.is_prerelease for v in uv_candidates)
+        and (
+            uv_selected is None
+            or _no_file_for_python(uv_candidates[uv_selected], python, pkg.no_binary, pkg.only_binary)
+        )
     ):
-        uv_choices.pop(0)
-    uv_selected = uv_choices[0] if uv_choices else None
+        # A final release the range allows that uv can't take here (Requires-Python, or no file for this Python):
+        # whether uv then falls back to a pre-release isn't modelled.
+        return prefix + "a pre-release may be selected where a final release can't be installed", None
+    if uv_selected is None:
+        uv_selected = first_installable([v for v in uv_candidates if v.is_prerelease])
+
+    floor = min((v for v in (pip_selected, uv_selected) if v is not None), default=None)
+    for version in sorted(metadata_problems):
+        # A pre-release never counts while uv takes a final release.
+        if version.is_prerelease and uv_selected is not None and not uv_selected.is_prerelease:
+            continue
+        if floor is None or version >= floor:
+            return prefix + f"{metadata_problems[version]} for {version}", None
 
     if uv_selected is None:
         if pip_selected is not None:
             return prefix + f"uv would find no matching release; pip would install {pip_selected}", None
-        if matching_prerelease:
-            return prefix + "a pre-release may be selected; uv pre-release resolution is unsupported", None
         return None, None
 
     # Missing metadata on a selected distribution prevents us from
@@ -1882,15 +1897,18 @@ def _other_matching_files(
         ]
         if live:
             usable[version] = [e["filename"] for e in live]
-    keep_pre = _fallback_prereleases(spec, prereleases, uv)
+    keep_pre = _fallback_prereleases(spec, prereleases, uv, chosen)
     return [f for v in constraint.filter(usable, prereleases=keep_pre) for f in usable[v]]
 
 
-def _fallback_prereleases(spec: str, prereleases: bool | None, uv: bool) -> bool:
+def _fallback_prereleases(spec: str, prereleases: bool | None, uv: bool, chosen: str | None = None) -> bool:
     """Whether a range's fallback releases include pre-releases. pip decides on pre-releases among the candidates that
     fit the target, which the list can't know: keep them unless the requirement rules them out, since an extra one can
-    only turn `missing` into `unknown`. uv's default policy (if-necessary-or-explicit) only takes a pre-release when no
-    stable release matches or the requirement names one: without that, leave them out."""
+    only turn `missing` into `unknown`. uv's default policy takes a pre-release only when the range allows no final
+    release: without a pre-release `chosen`, or one the requirement names (whose final releases may not fit the
+    target, which isn't modelled), leave them out."""
+    if uv and prereleases is None and chosen is not None and _is_prerelease(chosen):
+        return True
     if uv and prereleases is None:
         for clause in SpecifierSet(spec):
             try:
@@ -1900,6 +1918,13 @@ def _fallback_prereleases(spec: str, prereleases: bool | None, uv: bool) -> bool
                 continue
         return False
     return prereleases is not False
+
+
+def _is_prerelease(version: str) -> bool:
+    try:
+        return Version(version).is_prerelease
+    except InvalidVersion:
+        return True  # can't tell: keep them, which can only turn `missing` into `unknown`
 
 
 def _in_spec(version: str, spec: str) -> bool:
