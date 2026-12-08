@@ -397,8 +397,9 @@ def where(
     """(release, sdist URL) for a release whose sdist wheelgap may read, or None.
 
     The package must be positively PyPI's (origin.known_pypi, the rule --conda-forge follows too): never a pdm.lock
-    entry, a poetry.lock or pixi.lock entry that records no index, a pylock.toml entry without an index, a private
-    index or a direct URL, whose names may be private and whose PyPI namesakes are other packages; never a name another
+    entry that records file names only, a poetry.lock or pixi.lock entry that records no index, a pylock.toml entry
+    without an index, a private index or a direct URL, whose names may be private and whose PyPI namesakes are other
+    packages; never a name another
     input of the run places elsewhere (`private`, from origin.private_names); and nothing in a run with --index-url or
     WHEELGAP_INDEX_URL. When the lock records an sdist URL (uv.lock, pylock.toml), that URL is used
     only if it's on PyPI's file host and names this release's sdist (otherwise None: no answer); when it records none
