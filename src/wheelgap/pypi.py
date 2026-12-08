@@ -1803,6 +1803,14 @@ def _uv_range_pick(
     return None, (texts[uv_selected], uv_candidates[uv_selected])
 
 
+def _cutoff_text(pkg: Package) -> str:
+    """Package.exclude_newer as a message gives it: for a date read in an unknown time zone, the span it can fall in."""
+    assert pkg.exclude_newer is not None
+    if pkg.exclude_newer_until is None:
+        return describe(pkg.exclude_newer)
+    return f"between {describe(pkg.exclude_newer)} and {describe(pkg.exclude_newer_until)}, by the build's time zone"
+
+
 def _check_zone_window(pkg: Package, data: dict, pinned: bool) -> None:
     """UploadTimeError when a file of the pinned release, or of a release the range allows, was uploaded where a date
     cutoff that depends on the time zone (Package.exclude_newer_until) may fall: uv may keep it or leave it out."""
@@ -2174,7 +2182,7 @@ def _fill_json_data(pkg: Package, data: dict, python: str | None, base: str) -> 
                 final = " final" if pkg.prereleases is False else ""
                 pkg.error = (
                     (f"no{final} release matches {pkg.spec}" if pkg.spec else f"no{final} release")
-                    + (f" uploaded before exclude-newer ({describe(pkg.exclude_newer)})" if pkg.exclude_newer else "")
+                    + (f" uploaded before exclude-newer ({_cutoff_text(pkg)})" if pkg.exclude_newer else "")
                     + (f" for Python {python}" if python else "")
                     + _MERGED_REFUSAL * pkg.merged_ranges
                 )
@@ -2205,8 +2213,7 @@ def _fill_json_data(pkg: Package, data: dict, python: str | None, base: str) -> 
             urls = before_cutoff(listed, pkg.exclude_newer)
             if pkg.exclude_newer is not None and listed and not urls:
                 pkg.error = (
-                    f"{pkg.version} was uploaded after exclude-newer ({describe(pkg.exclude_newer)}), "
-                    "so uv won't install it"
+                    f"{pkg.version} was uploaded after exclude-newer ({_cutoff_text(pkg)}), so uv won't install it"
                 )
                 return pkg
             filtered = _filter_hashes(pkg, urls)

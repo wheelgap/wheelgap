@@ -792,7 +792,7 @@ def main(argv: list[str] | None = None) -> int:
         "--json", metavar="FILE", help="also write the results to FILE as JSON: totals, mismatch rate, each difference"
     )
     parser.add_argument(
-        "--uv-ranges-only", action="store_true", help="run only the four built-in uv pip install range cases"
+        "--uv-ranges-only", action="store_true", help="run only the built-in uv pip install range cases"
     )
     args = parser.parse_args(argv)
     if args.uv_ranges_only and (args.installer != "uv" or args.packages or args.target):

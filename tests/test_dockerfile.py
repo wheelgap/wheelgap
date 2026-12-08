@@ -4679,6 +4679,23 @@ def test_cli_dockerfile_inputs_uv_exclude_newer_pin_uploaded_after(tmp_path, cap
     assert "2.32.3 was uploaded after exclude-newer" in packages["requestslike"]["error"]
 
 
+def test_cli_dockerfile_inputs_uv_exclude_newer_date_message_gives_its_span(tmp_path, capsys, fake_pypi, monkeypatch):
+    # A date is read in the build's time zone, so the message gives the span it can fall in, not one end of it.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "requestslike", _REQUESTS_LIKE)
+    path = _context(
+        tmp_path, "FROM python:3.12\nRUN uv pip install --system --exclude-newer 2024-05-28 requestslike==2.32.3\n"
+    )
+
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    (package,) = json.loads(capsys.readouterr().out)["packages"]
+    assert package["error"] == (
+        "2.32.3 was uploaded after exclude-newer (between 2024-05-28T10:00:00Z and 2024-05-29T12:00:00Z, by the "
+        "build's time zone), so uv won't install it"
+    )
+
+
 def test_cli_dockerfile_inputs_uv_exclude_newer_duration_note(tmp_path, capsys, fake_pypi, monkeypatch):
     from conftest import FAKE_INDEX
 
