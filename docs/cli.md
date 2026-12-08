@@ -1368,8 +1368,10 @@ committed, a commit not pushed or a file only on another branch gives no link. N
 repository, a folder without a remote, a remote that isn't on github.com, an input that isn't a file or folder (a
 package name), a `WHEELGAP_INDEX_URL` mirror, or a run the checker can't repeat (`--dist`, `--dockerfile`, `diff`,
 `--glibc` and other flags it has no setting for, or a pinned patch such as `-p 3.13.1`, since the page checks
-minor versions). A note on stderr says why. The link goes to stdout, or to stderr with
-`--json` or `--markdown`. It is never built with `--offline`, and package names are never sent.
+minor versions). A note on stderr says why. `--fix`, `--json`, `--markdown` and `--exit-zero` change only what's
+printed, so they don't stop the link. The link goes to stdout, or to stderr with
+`--json` or `--markdown`. It is never built with `--offline`, and package names are never sent. The MCP server's
+`check_project` and `check_lockfile` return the same link as `share_url`.
 
 ### `--list-targets` {#list-targets}
 

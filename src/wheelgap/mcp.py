@@ -215,6 +215,15 @@ _FIX_PROP = {
     "wheelgap.github.io that names no package, and one to pypi.org per gap package positively from PyPI; the wheels "
     "are unofficial builds by wheelgap, so ask the user before adding the index). Default: false.",
 }
+_SHARE_HELP = (
+    "'share_url' is the link to wheelgap's repo checker page that reruns this same check (the same file, Pythons and "
+    "platforms), as `wheelgap --share` prints it: only for a public github.com repository whose checked file is the "
+    "same as on its default branch, and null otherwise (a private or non-GitHub repository, a local or unpushed "
+    "change, or a check the page can't repeat exactly, such as one with glibc, extras, dependencies or offline). "
+    "Offer it to the user if they want to share the result; never post it anywhere yourself. Finding out costs one "
+    "request to api.github.com that names the repository and sends no token, made only when the check could be "
+    "shared. "
+)
 _READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
 
 TOOLS: list[dict[str, Any]] = [
@@ -225,10 +234,10 @@ TOOLS: list[dict[str, Any]] = [
             "First call for checking a project folder. Find the input as wheelgap does and discover Python and "
             "platforms from [tool.wheelgap], then a Dockerfile at the project root (its final stage), then "
             ".python-version and [tool.uv] required-environments, then CI. Return check_lockfile's gaps and fixes, "
-            "directory_inputs and targets_from (where each axis came from). If either axis is missing, or "
-            "Dockerfiles or CI files are ambiguous or unreadable, return ok: null, not a verdict. "
+            "directory_inputs, targets_from (where each axis came from) and share_url. If either axis is missing, "
+            "or Dockerfiles or CI files are ambiguous or unreadable, return ok: null, not a verdict. "
             "Never use the server's Python or default platforms. Respect offline configuration; no fixes "
-            "requiring lookups in offline mode. Does not change project files."
+            "requiring lookups in offline mode. Does not change project files. " + _SHARE_HELP.strip()
         ),
         "inputSchema": {
             "type": "object",
@@ -332,7 +341,7 @@ TOOLS: list[dict[str, Any]] = [
             "source builds. "
             "With two Pythons checked, one newer (e.g. python '3.14,next'), "
             "'blocking_newer_python' names the packages with a gap on the newer one only; it leaves out packages "
-            "that couldn't be checked. " + _FIX_HELP + _STATUS_HELP
+            "that couldn't be checked. " + _SHARE_HELP + _FIX_HELP + _STATUS_HELP
         ),
         "inputSchema": {
             "type": "object",
@@ -1020,7 +1029,7 @@ def _check_lockfile(args: dict[str, Any], *, lockfile: bool = True) -> dict[str,
         argv += ["--deps", "--explain", "--no-suggest", "--no-notes", "--no-build-info"]
     if fix:
         argv.append("--fix")
-    return _run_cli(argv, path, lockfile=lockfile)
+    return _run_cli(argv, path, lockfile=lockfile, share=True)
 
 
 def _check_dockerfile(args: dict[str, Any]) -> dict[str, Any]:
@@ -1406,12 +1415,16 @@ def _run_cli(
     positional: bool = True,
     project: Path | None = None,
     lockfile: bool = False,
+    share: bool = False,
 ) -> dict[str, Any]:
     """`wheelgap ARGV -- PATH` with --json in ARGV: its result as the lockfile tools return it. positional=False
     runs `wheelgap ARGV` with no input at all (check_dist: --dist takes none) and keeps PATH in the result; the
-    settings then come from PROJECT, never the server's working directory (another project's)."""
+    settings then come from PROJECT, never the server's working directory (another project's). share: also return
+    share_url, the link `wheelgap ARGV PATH --share` prints, or None where it prints none."""
     from . import cli
 
+    # The run as `wheelgap ... PATH` would be typed, for --share's rules: without -- (which they refuse) or --json.
+    page_args = [arg for arg in argv if arg not in cli.SHARE_OUTPUT_FLAGS] + [str(path)]
     # --color=never: a dim() note under FORCE_COLOR starts with an ANSI escape instead of "wheelgap: ",
     # so it would be dropped from notes. _run_cli parses every tool's stderr, so set it here for all of them.
     # --no-quiet: a project's quiet = true would switch the notes off for the MCP client too, and the tools
@@ -1501,6 +1514,8 @@ def _run_cli(
         "ignored_targets": data["ignored_targets"],
         "notes": notes,
     } | ({"blocking_newer_python": data["blocking_newer_python"]} if "blocking_newer_python" in data else {})
+    if share:
+        result["share_url"] = _share_url(page_args, data)
     # --dockerfile-inputs: the files each RUN line read and the lines wheelgap couldn't see into, as --json gives them.
     for key in ("directory_inputs", "dockerfile_inputs", "dockerfile_warnings"):
         if key in data:
@@ -1525,6 +1540,30 @@ def _run_cli(
             for step in data["fix_commands"]
         ]
     return result
+
+
+def _share_url(page_args: list[str], report: dict[str, Any]) -> str | None:
+    """The checker link `wheelgap PAGE_ARGS --share` prints for this run's --json REPORT, or None where it prints a
+    note instead: the same three checks as cli.share_run (cli.share_repo, share.share_url, share.same_as_branch), so
+    a link comes in exactly the same cases. GitHub is asked only when the answer could give a link: everything the
+    link needs from the run and its checkout is checked first, against the origin remote's repository."""
+    from . import cli, share
+
+    try:
+        item = share.the_input(page_args)
+        if item is None:
+            return None
+        folder = Path(item) if Path(item).is_dir() else Path(item).parent
+        local = share.github_repo(share.git(folder.resolve(), "config", "--get", "remote.origin.url") or "")
+        if local is None or share.share_url(page_args, report, local) is None:
+            return None
+        repo, branch, _ = cli.share_repo(page_args)
+        if repo is None:
+            return None
+        url = share.share_url(page_args, report, repo)
+        return url if url is not None and share.same_as_branch(page_args, report, repo, branch) else None
+    except Exception:  # best effort, as for --share: no link, never a failed check
+        return None
 
 
 _LOG_MAX_BYTES = 1024 * 1024  # of UTF-8: the end of a failed install, not a CI job's whole log
@@ -1671,6 +1710,7 @@ def _check_project(args: dict[str, Any]) -> dict[str, Any]:
             "passes": None,
             "gaps": [],
             "targets_from": provenance,
+            "share_url": None,
             "notes": [*notes, reason],
         }
 
