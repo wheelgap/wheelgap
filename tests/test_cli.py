@@ -4324,7 +4324,12 @@ def test_no_dockerfile_inputs_key_without_the_flag(capsys, fake_pypi, dockerfile
 @pytest.mark.parametrize("flags", [(), ("--markdown",), ("--json",), ("--github-annotations",)])
 def test_plain_dockerfile_run_has_no_install_provenance(capsys, fake_pypi, dockerfile_provenance_inputs, flags):
     plain = run(capsys, "requirements.txt", "-p", "3.13", "-t", "linux-x86_64", *flags)
-    assert run(capsys, "requirements.txt", "--dockerfile", "Dockerfile", *flags) == plain
+    code, out, err = run(capsys, "requirements.txt", "--dockerfile", "Dockerfile", *flags)
+    if flags == ("--json",):  # the stage read is the only key --dockerfile adds: null, the last one (#888)
+        report = json.loads(out)
+        assert report.pop("dockerfile_stage") is None
+        out = json.dumps(report, indent=2) + "\n"
+    assert (code, out, err) == plain
 
 
 def test_github_annotations_advisory_targets_are_warnings(capsys, fake_pypi, fixtures, monkeypatch):
