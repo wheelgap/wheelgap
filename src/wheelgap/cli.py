@@ -311,6 +311,12 @@ def make_parser() -> argparse.ArgumentParser:
         help="with --dockerfile-inputs, the folder the build context starts from (default: the Dockerfile's folder)",
     )
     p.add_argument(
+        "--dockerfile-target",
+        metavar="STAGE",
+        help="with --dockerfile, read the stage that docker build --target STAGE builds instead of the last one "
+        "(nothing after it is read)",
+    )
+    p.add_argument(
         "--build-arg",
         action="append",
         metavar="NAME=VALUE",
@@ -1208,6 +1214,7 @@ def report_json(
     dockerfile_packages: list[dict[str, object]] | None = None,
     directory_inputs: list[dict[str, object]] | None = None,
     image_unread: bool = False,
+    dockerfile_stage: tuple[str | None] | None = None,
     from_log_notes: list[dict[str, str]] | None = None,
     lockdown_plan: dict[str, object] | None = None,
     tracker_urls: dict[int, str] | None = None,
@@ -1341,6 +1348,8 @@ def report_json(
     if fix_cells is not None:  # --fix: how many gap cells an upgrade, a gap wheel or nothing fixes
         report["fix_summary"] = fix.counts(fix_cells)
         report["fix_commands"] = fix.commands_json(fix_cells, multi_py)
+    if dockerfile_stage is not None:  # --dockerfile: the --dockerfile-target stage read, or null for the last one
+        report["dockerfile_stage"] = dockerfile_stage[0]
     if dockerfile_inputs is not None:
         report["dockerfile_inputs"] = dockerfile_inputs
     if dockerfile_notes:
@@ -2658,6 +2667,12 @@ def _main(argv: list[str], project: Path | None = None) -> int:
         build_args[name] = value  # a later one wins, as in docker build
     if build_args and not args.dockerfile:
         parser.error("--build-arg only sets the ARGs of --dockerfile; pass --dockerfile too")
+    if args.dockerfile_target is not None:
+        if not args.dockerfile:
+            parser.error("--dockerfile-target picks a stage of --dockerfile; pass --dockerfile too")
+        # An empty STAGE (an unset variable in a script) must not quietly mean the last stage.
+        if not args.dockerfile_target.strip():
+            parser.error("--dockerfile-target: STAGE is empty; pass a stage name, as docker build --target takes it")
     if args.suggest and not args.explain:
         parser.error("--suggest only adds to --explain; pass --explain too")
     if args.write_constraints is not None and not (
@@ -2730,7 +2745,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                 f"--dockerfile {args.dockerfile}: is a folder; pass the Dockerfile in it, e.g. {example}"
             )
         try:
-            image = read_dockerfile(path, build_args)
+            image = read_dockerfile(path, build_args, args.dockerfile_target)
         except HeredocSyntaxError as e:
             if args.dockerfile_inputs:
                 # -p and -t don't help --dockerfile-inputs here: say what does, with the line.
@@ -2771,6 +2786,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                 uv_syncs=uv_syncs,
                 report=inputs_report,
                 pythons=docker_pythons or ([image.python_spec] if image is not None else None),
+                target=args.dockerfile_target,
             )
             args.inputs = [str(requirements) for _, requirements in installs]
         if args.clear_cache:
@@ -2840,6 +2856,14 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                     at = args.dockerfile if entry["line"] is None else f"{args.dockerfile}:{entry['line']}"
                     print(f"wheelgap: note: {at}: {entry['message']}", file=sys.stderr)
                 dockerfile_notes += notes
+            if not quiet and args.dockerfile_target is not None:
+                read_from = image if image is not None else unknown_image
+                stage_line = read_from.stage_line if read_from is not None else None
+                at = f" (line {stage_line})" if stage_line else ""
+                print(
+                    f"wheelgap: note: {args.dockerfile}: checked stage {args.dockerfile_target.lower()}{at}",
+                    file=sys.stderr,
+                )
             if not quiet:
                 for install_line, requirements in installs:
                     if (install_line, requirements) in uv_syncs:
@@ -4125,6 +4149,9 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                     for line, requirements, by_uv in inputs_report.named
                 ],
                 image_unread=bool(args.dockerfile_inputs) and unknown_image is not None,
+                dockerfile_stage=(args.dockerfile_target and args.dockerfile_target.lower(),)
+                if args.dockerfile
+                else None,
                 directory_inputs=directory_inputs_json(sources),
                 from_log_notes=from_log_notes if args.from_log is not None else None,
                 lockdown_plan=None
