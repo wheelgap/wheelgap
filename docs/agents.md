@@ -213,8 +213,8 @@ wheelgap as a tool. In the repository's **Settings > Copilot > MCP servers**, pa
 }
 ```
 
-`tools` is required by the settings — `["*"]` enables all nine tools; the server is read-only
-(`check_project`, `check_package`, `check_lockfile`, `check_dockerfile`, `check_dist`,
+`tools` is required by the settings — `["*"]` enables all ten tools; the server is read-only
+(`check_project`, `check_package`, `check_lockfile`, `lockdown`, `check_dockerfile`, `check_dist`,
 `diff_lockfiles`, `explain_install_failure`, `suggest_targets`, `list_targets`; the full list is
 in [the MCP guide](mcp.md#tools)), so there is nothing to allowlist around. The server needs uv
 too, so keep the setup-steps workflow above even when the agent only uses MCP. GitHub's docs
@@ -246,6 +246,8 @@ When adding a dependency to a project that already sets `no-build = true`, check
 A git, path (other than a workspace member) or sdist-URL dependency isn't checked: uv refuses to build it
 unless `no-binary-package` names it.
 [Lockdown](cli.md#lockdown) explains exceptions for packages that still need source builds.
+Over MCP, the `lockdown` tool returns the same plan as `wheelgap lockdown PATH --json`, for agents without a shell;
+apply its `settings` only when `complete` is true.
 
 ## Contributing with an agent
 
