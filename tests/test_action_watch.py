@@ -236,6 +236,8 @@ esac
 
 @pytest.fixture
 def watch(tmp_path):
+    if sys.platform == "win32" or not shutil.which("bash"):
+        pytest.skip("the Action's step is bash, run on Linux and macOS runners")
     work = tmp_path / "work"
     work.mkdir()
     shutil.copy(FIXTURES / "head" / "uv.lock", work / "uv.lock")
