@@ -1439,6 +1439,23 @@ def test_check_dockerfile_build_args_replace_the_defaults(fake_pypi, tmp_path, f
     assert all("-p/-t" not in note and "default of ARG" not in note for note in data["notes"])
 
 
+def test_check_dockerfile_target_reads_that_stage(fake_pypi, tmp_path, fixtures):
+    # #888: as --dockerfile-target, the stage docker build --target builds, and nothing after it.
+    text = "FROM python:3.13-alpine AS runtime\nFROM python:3.12-slim AS test\nFROM bse\n"
+    dockerfile = dockerfile_project(tmp_path, fixtures, text)
+    (_, reply) = run(init(), call("check_dockerfile", dockerfile=str(dockerfile), target="Runtime"))
+    data = reply["result"]["structuredContent"]
+    assert data["image"]["stage"] == "runtime"
+    assert data["image"]["platform"] == "musl-x86_64"
+    assert data["targets"] == ["3.13 musl-x86_64"]
+    (_, reply) = run(init(), call("check_dockerfile", dockerfile=str(dockerfile), target="prod"))
+    assert reply["result"]["isError"]
+    assert "no stage is named prod (the stages are runtime, test)" in reply["result"]["content"][0]["text"]
+    (_, reply) = run(init(), call("check_dockerfile", dockerfile=str(dockerfile), target=" "))
+    assert reply["result"]["isError"]
+    assert "'target' is empty" in reply["result"]["content"][0]["text"]
+
+
 def test_check_dockerfile_build_args_must_be_strings(tmp_path, fixtures):
     dockerfile = dockerfile_project(tmp_path, fixtures, "FROM python:3.13-slim\n")
     (_, reply) = run(init(), call("check_dockerfile", dockerfile=str(dockerfile), build_args={"PY": 3}))
@@ -3443,6 +3460,34 @@ def test_explain_install_failure_build_packages_fortran(fake_pypi, fake_files, t
             "distro_python": ["python3.13-devel"],
         },
     }
+
+
+def test_explain_install_failure_build_packages_blas(fake_pypi, fake_files, tmp_path, monkeypatch):
+    # As for scipy, whose build docs name OpenBLAS and LAPACK: the note says a library is named too, where it is.
+    from wheelgap import build
+
+    monkeypatch.setitem(build.LINKS, "nowheels", build.BLAS)
+    pyproject = b'[build-system]\nrequires = ["meson-python"]\nbuild-backend = "mesonpy"\n'
+    path = tmp_path / "nowheels-0.9.tar.gz"
+    with tarfile.open(path, "w:gz") as tar:
+        entry = tarfile.TarInfo("nowheels-0.9/pyproject.toml")
+        entry.size = len(pyproject)
+        tar.addfile(entry, io.BytesIO(pyproject))
+    fake_files.files["nowheels-0.9.tar.gz"] = path.read_bytes()
+    result = explain_failure(
+        log=install_log("uv-ansi.log"), python="3.13", targets=["musl-armv7l", "linux-x86_64"], build_info=True
+    )["structuredContent"]
+    (pkg,) = result["packages"]
+    assert {label: p["command"] for label, p in pkg["build_packages"].items()} == {
+        "3.13 musl-armv7l": "apk add --no-cache build-base openblas-dev pkgconf",
+        "3.13 linux-x86_64": "apt-get update && apt-get install -y build-essential libopenblas-dev liblapack-dev "
+        "pkg-config",
+    }
+    assert pkg["build_packages"]["3.13 musl-armv7l"]["needs"] == ["a C/C++ compiler", "a BLAS/LAPACK library"]
+    assert [note for note in result["notes"] if note.startswith("build_packages")] == [
+        "build_packages: these are build tools and a BLAS/LAPACK library: other libraries the package links against "
+        "(e.g. libxml2 and libxslt for lxml) aren't named"
+    ]
 
 
 def test_explain_install_failure_build_packages_says_why_another_index_gives_none(fake_pypi, fake_files, monkeypatch):

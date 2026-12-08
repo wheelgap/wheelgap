@@ -63,7 +63,7 @@ from . import suggest as release_suggest
 from .api import Result, check_package, check_packages, make_targets, running_python
 from .check import EXPLAIN_LIMIT, Status
 from .dockerfile import DockerfileError, read_dockerfile
-from .fix import BUILD_TOOLS_ONLY, build_json
+from .fix import build_clause, build_json
 from .install_log import FIND_LINKS, LATEST_NOTE, NO_FAILURE, OTHER_INDEX, LogError, failed_builds, ran_on_pypy
 from .pyodide import PyodideLockError, load_pyodide_lock
 from .sources import Package, Source, SourceError, load_directory
@@ -451,6 +451,12 @@ TOOLS: list[dict[str, Any]] = [
                     "starts from, as --dockerfile-context DIR (for `docker build -f docker/Dockerfile .`, the folder "
                     "that `.` is). Default: the Dockerfile's folder.",
                 },
+                "target": {
+                    "type": "string",
+                    "description": "The stage the build builds, as `docker build --target STAGE` (or `target:` in a "
+                    "compose file) names it, as --dockerfile-target STAGE: that stage is read instead of the last "
+                    "one, and nothing after it is. Default: the last stage.",
+                },
                 "build_args": {
                     "type": "object",
                     "additionalProperties": {"type": "string"},
@@ -576,8 +582,10 @@ TOOLS: list[dict[str, Any]] = [
             "where it builds from source, what to install there to build it (distro, command such as 'apk add "
             "--no-cache build-base', packages, needs, and distro_python: what the distro's own Python needs as well), "
             "from the [build-system] requires of its sdist, downloaded from PyPI; only what those prove (a compiler, "
-            "CMake, Rust): these are build tools only, and libraries the package links against (e.g. libxml2 and "
-            "libxslt for lxml) aren't named, and absent targets have no answer. A log that can't be read with "
+            "CMake, Rust), plus a BLAS/LAPACK library for scipy, whose build docs name one (on RHEL or Amazon "
+            "Linux a note says it's needed but not named): these are build tools, and other libraries the "
+            "package links against (e.g. libxml2 and libxslt for lxml) aren't named, and absent targets have no "
+            "answer. A log that can't be read with "
             "certainty is an error, never a guess: one that "
             "names no failed build, one where which version failed isn't clear, or one that installed from "
             "another index than PyPI or with --find-links, unless the server's WHEELGAP_INDEX_URL points to that "
@@ -1030,6 +1038,10 @@ def _check_dockerfile(args: dict[str, Any]) -> dict[str, Any]:
     # An empty context must not quietly fall back to the Dockerfile's folder, where another requirements.txt may sit.
     if raw_context is not None and not raw_context.strip():
         raise ToolError("'context' is empty: pass the build context's folder")
+    stage = _string(args, "target")
+    # An empty target must not quietly mean the last stage.
+    if stage is not None and not stage.strip():
+        raise ToolError("'target' is empty: pass the stage name, as docker build --target takes it")
     dockerfile = _existing(_string(args, "dockerfile", required=True) or "")
     if dockerfile.is_dir():
         raise ToolError(f"{args['dockerfile']}: is a directory (pass the Dockerfile itself)")
@@ -1044,13 +1056,15 @@ def _check_dockerfile(args: dict[str, Any]) -> dict[str, Any]:
     if bad := [k for k in build_args if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k, re.ASCII)]:
         raise ToolError(f"'build_args' has a key that isn't an ARG name: {bad[0]!r}")
     try:
-        image = read_dockerfile(dockerfile, build_args)
+        image = read_dockerfile(dockerfile, build_args, stage)
     except DockerfileError as e:  # wheelgap's message; its CLI advice, where it gives some, translated
         raise ToolError(_translate_cli_message(str(e))) from e
     except OSError as e:  # a Dockerfile that can't be read
         raise ToolError(f"{args['dockerfile']}: {e.strerror or e}") from e
     argv = ["--json", f"--dockerfile={dockerfile}"]
     argv += [f"--build-arg={name}={value}" for name, value in build_args.items()]
+    if stage is not None:
+        argv.append(f"--dockerfile-target={stage}")
     argv += [f"--target={p}" for p in _platforms(args)]
     if fix:
         argv.append("--fix")
@@ -1074,6 +1088,7 @@ def _check_dockerfile(args: dict[str, Any]) -> dict[str, Any]:
         "glibc": image.glibc,
         "musl": image.musl,
         "build_args": dict(image.build_args),
+        **({"stage": stage.lower()} if stage is not None else {}),
     }
     return out
 
@@ -1323,6 +1338,7 @@ _CLI_ADVICE = {
     "--build-arg": "build_args",
     "--dockerfile-inputs": "the inputs argument",
     "--dockerfile-context": "the context argument",
+    "--dockerfile-target": "the target argument",
     "--dist": "check_dist",
     "--ignore": "ignore in [tool.wheelgap]",
     "(--index-url, or index-url in [tool.wheelgap])": "(index-url in [tool.wheelgap])",
@@ -1590,11 +1606,14 @@ def _explain_install_failure(args: dict[str, Any]) -> dict[str, Any]:
             out.update(_way_out(way))
         if builds is not None:
             info = builds.get(id(r))
-            found = {t: build.system_packages(info, t) for t, s in r.statuses.items() if info and s is Status.SOURCE}
+            found = {
+                t: build.system_packages(info, t, r.name) for t, s in r.statuses.items() if info and s is Status.SOURCE
+            }
             out["build_packages"] = {t.label(True): build_json(p) for t, p in found.items() if p is not None}
+            for p in found.values():  # once per wording: scipy's names a BLAS/LAPACK library too
+                if p is not None and (note := f"build_packages: {build_clause(p)}") not in notes:
+                    notes.append(note)
         packages.append(out)
-        if out.get("build_packages") and BUILD_TOOLS_ONLY not in "".join(notes):
-            notes.append(f"build_packages: {BUILD_TOOLS_ONLY}")
         if not on_pypy and (fits := [t.label(True) for t, status in r.statuses.items() if status is Status.WHEEL]):
             # As --from-log's note: a wheel for a checked target means the install didn't run there.
             notes.append(

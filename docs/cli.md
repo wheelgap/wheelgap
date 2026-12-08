@@ -84,6 +84,30 @@ A `FROM` that Docker itself rejects stays an error, and so does `FROM scratch` (
 a `COPY` brings), and, with `--dockerfile-inputs`, a `FROM ${NAME}` wheelgap can't expand in a Dockerfile with named
 stages before it, since it may name one of them: pass its value with [`--build-arg`](#build-arg).
 
+### `--dockerfile-target` {#dockerfile-target}
+
+`--dockerfile-target STAGE` (with `--dockerfile`): read the stage `docker build --target STAGE` builds (or `target:`
+in a compose file or a `docker/build-push-action` step) instead of the last one, for the image and, with
+[`--dockerfile-inputs`](#dockerfile-inputs), for what it installs.
+
+```dockerfile
+FROM python:3.13-slim AS runtime
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+FROM runtime AS test
+COPY requirements-dev.txt .
+RUN pip install -r requirements-dev.txt
+```
+
+`wheelgap --dockerfile Dockerfile --dockerfile-target runtime --dockerfile-inputs` checks `requirements.txt` only.
+Nothing after the chosen stage is read: not its `FROM` lines, nor its `RUN` or `COPY` lines. The whole file is still
+parsed, as Docker parses it, so a syntax error after the stage (an unterminated heredoc, a `FROM` with an invalid
+stage name) is still an error. As in BuildKit, `STAGE` matches an `AS` name in any case, and an unnamed stage can't be
+chosen. A name that isn't a stage is an error that lists the stages there are, and so is a name two stages share. A
+note on stderr (`Dockerfile: checked stage runtime (line 1)`) and `--json`'s [`dockerfile_stage`](output.md#json) say
+which stage was read.
+
 ### `--dockerfile-inputs` {#dockerfile-inputs}
 
 `--dockerfile-inputs` (new in 0.14.0; with `--dockerfile`, and no `INPUT`): check the requirements files the
@@ -521,13 +545,14 @@ says "if it satisfies".
 `Requires-Python`, so a pin that pip refuses for an upper bound is checked as uv installs it, and the report says
 which packages that changes (`pip_refuses` in `--json`).
 
-Bare names and version ranges under `uv pip install --system` are also read. wheelgap checks release selection
-conservatively and reports `unknown` when it cannot establish a reliable answer. This includes differences between
-pip's and uv's selected releases, explicitly requested or selected pre-releases, incomplete or invalid index
-metadata, and hash-constrained ranges. Rather than reporting a misleading wheel gap, the result includes an
-explanation. A target the selected release has no file for shows `unknown` when an older release in the range that
-uv would take has one, as on a pip line, and `missing` when none has. Dependency resolution with `--deps` is still
-unsupported for uv installation lines.
+Bare names and version ranges under `uv pip install --system` are also read, at the release uv picks: where a
+release's `Requires-Python` upper bound leaves the Python out, uv still takes it, so the answer is for that release,
+and `pip_refuses` says pip would refuse it, as for a pin. wheelgap checks release selection conservatively and
+reports `unknown` when it cannot establish a reliable answer. This includes explicitly requested or selected
+pre-releases, incomplete or invalid index metadata, and hash-constrained ranges. Rather than reporting a misleading
+wheel gap, the result includes an explanation. A target the selected release has no file for shows `unknown` when an
+older release in the range that uv would take has one, as on a pip line, and `missing` when none has. Dependency
+resolution with `--deps` is still unsupported for uv installation lines.
 
 **What stays unknown, and is said in the notes:** the pip version the install lines run (a
 `pip install --upgrade pip` line is passed over; wheelgap answers for a current pip), and pip, setuptools and wheel
@@ -851,7 +876,8 @@ With `--explain`, also say what each `source` build needs (`build needs: at leas
 a root `meson.build` or `CMakeLists.txt` requires Fortran. With `--fix`, also say which
 distro packages to install to build a gap with no fix on a Linux target (`apk add --no-cache build-base` on Alpine,
 `apt-get update && apt-get install -y build-essential` on Debian or Ubuntu, `dnf install -y gcc gcc-c++ make` on RHEL
-or Amazon Linux, read from a glibc 2.28 or 2.34 floor, adding `gfortran` or `gcc-gfortran`, with the C compiler's packages, when Fortran is required);
+or Amazon Linux, read from a glibc 2.28 or 2.34 floor, adding `gfortran` or `gcc-gfortran`, with the C compiler's packages, when Fortran is required,
+and for scipy, whose build docs name one, a BLAS/LAPACK library on Alpine, Debian and Ubuntu);
 only those gaps' sdists are read then.
 When the sdist it read has no compiled-language files and builds with a plain backend, the table marks its `source`
 cells `source*` (with a footnote under the table, in `--markdown` too), the summary says how many of the packages that
