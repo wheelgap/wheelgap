@@ -169,6 +169,10 @@
                         "type": "string",
                         "description": "Python version, with a trailing t for free-threaded builds."
                     },
+                    "python_patch": {
+                        "type": "string",
+                        "description": "Exact final Python patch version, such as 3.9.1, when pinned; omitted otherwise."
+                    },
                     "platform": {
                         "type": "string",
                         "description": "Platform name such as linux-x86_64 or musl-aarch64."

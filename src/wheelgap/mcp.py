@@ -731,7 +731,7 @@ class ToolError(Exception):
     """A problem with the tool's arguments or input, reported to the model as a tool result with isError."""
 
 
-_PYTHON_RE = re.compile(r"\d+\.\d+t?|next(-t)?", re.ASCII)
+_PYTHON_RE = re.compile(r"\d+\.\d+(?:\.\d+)?t?|next(-t)?", re.ASCII)
 _NAME_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?", re.ASCII)
 _GAP = {Status.SOURCE.value, Status.MISSING.value, Status.UNKNOWN.value}
 
@@ -1069,6 +1069,7 @@ def _check_dockerfile(args: dict[str, Any]) -> dict[str, Any]:
             raise ToolError(f"{e} (pass 'path': the lockfile or project directory)") from e
     out["image"] = {
         "python": image.python,
+        **({"python_patch": image.python_patch} if image.python_spec != image.python else {}),
         "platform": image.platform,
         "glibc": image.glibc,
         "musl": image.musl,
@@ -1679,9 +1680,9 @@ def _check_project(args: dict[str, Any]) -> dict[str, Any]:
             except (DockerfileError, OSError) as e:
                 return no_verdict(f"{name}: {_clip(str(e))}; name the deployment Python and platforms.")
             if not pythons:
-                pythons = [image.python]
+                pythons = [image.python_spec]
                 provenance["python"] = {"source": name, "values": pythons}
-                if image.python_patch:
+                if image.python_patch and image.python_spec == image.python:
                     notes.append(f"{name} pins Python {image.python_patch}; the check uses the latest minor patch.")
             if not platforms:
                 platforms = [image.platform]

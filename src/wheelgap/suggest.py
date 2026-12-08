@@ -73,7 +73,7 @@ def _older(releases: dict, pinned: str) -> list[str]:
 def _has_wheel(releases: dict, text: str, target: Target, seen: _Seen, cutoff: datetime | None = None) -> bool:
     """`cutoff`: uv's exclude-newer for the package, which leaves out each file uploaded after it (#822); a release
     with a file of unknown age is skipped then. `seen` must only ever be used with one cutoff."""
-    python = f"{target.major}.{target.minor}"
+    python = target.resolution_python
     if (text, python) not in seen:
         try:
             entries = before_cutoff(_files(releases[text]), cutoff)
@@ -92,7 +92,7 @@ def _admits(releases: dict, text: str, target: Target, cutoff: datetime | None =
         entries = before_cutoff(_files(releases[text]), cutoff)
     except ValueError:
         return True  # unreadable: don't claim it leaves the Python out
-    python = f"{target.major}.{target.minor}"
+    python = target.resolution_python
     return any(not e.get("yanked") and _supports_python(e, python) for e in entries)
 
 

@@ -142,7 +142,7 @@ from .targets import (
     next_python_note,
     parse_api_level,
     parse_ios_version,
-    parse_python,
+    parse_python_pin,
     parse_version_pair,
     resolve_distro,
     resolve_platform,
@@ -577,7 +577,7 @@ PYTHON_VERSION_LINE = re.compile(r"3\.(\d+)(?:\.\d+)?(t?)", re.ASCII)
 
 
 def read_python_version(folder: Path) -> list[str]:
-    """Versions from the .python-version file in folder, e.g. ['3.13'] for a line '3.13.1'."""
+    """Versions from the .python-version file in folder, including an exact patch when pinned."""
     path = folder / PYTHON_VERSION_FILE
     if not path.is_file():
         return []
@@ -588,7 +588,7 @@ def read_python_version(folder: Path) -> list[str]:
             continue
         m = PYTHON_VERSION_LINE.fullmatch(entry)
         if m:
-            versions.append(f"3.{m.group(1)}{m.group(2)}")
+            versions.append(entry)
         else:
             print(f"wheelgap: note: ignoring {entry!r} in {path}", file=sys.stderr)
     return versions
@@ -1314,7 +1314,7 @@ def report_json(
     report: dict[str, object] = {
         "version": __version__,
         "sources": sources,
-        "targets": [{"label": t.label(multi_py), "python": t.python, "platform": t.platform} for t in targets],
+        "targets": [t.json_target(multi_py) for t in targets],
         "packages": [package(r) for r in rows],
         "skipped": [{"name": p.name, "reason": p.skip} for p in skipped],
         "ignored": [name for name, platforms in ignored if platforms is None],
@@ -2751,11 +2751,11 @@ def _main(argv: list[str], project: Path | None = None) -> int:
             # The Pythons the check is for, which a `python3.11 -m pip` or a venv's Python must be.
             try:
                 docker_pythons = [
-                    f"{major}.{minor}{'t' * threaded}"
+                    f"{patch or f'{major}.{minor}'}{'t' * threaded}"
                     for item in args.python
                     for value in item.split(",")
                     if value.strip()
-                    for major, minor, threaded in [parse_python(value)]
+                    for major, minor, threaded, patch in [parse_python_pin(value)]
                 ]
             except TargetError:
                 docker_pythons = []  # reported when the targets are built
@@ -2770,7 +2770,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                 uv_installs=uv_installs,
                 uv_syncs=uv_syncs,
                 report=inputs_report,
-                pythons=docker_pythons or ([image.python] if image is not None else None),
+                pythons=docker_pythons or ([image.python_spec] if image is not None else None),
             )
             args.inputs = [str(requirements) for _, requirements in installs]
         if args.clear_cache:
@@ -2883,7 +2883,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                         f"--build-arg {name} doesn't change the image (Docker ignores it there too)",
                         file=sys.stderr,
                     )
-                if image is not None and image.python_patch and not args.python:
+                if image is not None and image.python_patch and image.python_spec == image.python and not args.python:
                     # The check is for X.Y at its newest patch release (see docs/how-it-works.md), which an image
                     # pinned to an earlier one isn't. -p on the command line means the image's Python isn't used.
                     print(
@@ -2896,7 +2896,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                 docker_musl = image.platform.startswith("musl-")
                 if docker_musl and args.target:
                     args.target = [musl_docker_names(item) for item in args.target]
-                config.update(python=[image.python], targets=[image.platform])
+                config.update(python=[image.python_spec], targets=[image.platform])
                 config.update({k: v for k, v in (("glibc", image.glibc), ("musl", image.musl)) if v})
         # A `uv sync` line's copied .python-version picks the Python its lock installs for: that Python must be
         # checked, as a venv's must be, and the answer can't split Pythons between the sync and other installs.
@@ -2908,32 +2908,48 @@ def _main(argv: list[str], project: Path | None = None) -> int:
             m = re.fullmatch(r"(\d+\.\d+)(\.\d+)?(t?)", pin_full)
             assert m is not None  # dockerfile.py only records a pin in this shape
             pin_short, pin_patch = m[1] + m[3], m[2]
+            # A check for X.Y alone is at its newest patch release, which a .python-version pinning X.Y.Z isn't.
+            minor_note = (
+                f"wheelgap: note: {args.dockerfile}:{sync_line}: .python-version pins Python {pin_full}; "
+                f"wheelgap checks {pin_short} at its newest patch release, so a package that needs a later "
+                f"{pin_short} patch isn't flagged"
+            )
             if args.python:
-                if pin_short not in docker_pythons:
+                if not any(
+                    p == pin_full
+                    or p == pin_short
+                    or (
+                        not pin_patch
+                        and ".".join(p.removesuffix("t").split(".")[:2]) + ("t" if p.endswith("t") else "") == pin_short
+                    )
+                    for p in docker_pythons
+                ):
                     raise DockerfileError(
                         f"{args.dockerfile}:{sync_line}: `uv sync` installs Python {pin_full} (its "
                         f".python-version), which the check's Python ({', '.join(docker_pythons)}) doesn't "
-                        f"cover: check {pin_short} instead"
+                        f"cover: check {pin_full} instead"
                     )
+                if pin_patch and pin_full not in docker_pythons:
+                    print(minor_note, file=sys.stderr)
             else:
-                if image is not None and pin_short != image.python:
-                    others = [line for line, requirements in installs if (line, requirements) not in uv_syncs]
-                    others += [line for line, *_ in inputs_report.named]
-                    if others:
-                        raise DockerfileError(
-                            f"{args.dockerfile}:{sync_line}: `uv sync` installs Python {pin_short} (its "
-                            f".python-version), but the install on line {min(others)} installs the image's "
-                            f"{image.python}: --dockerfile-inputs checks one Python, and can't answer for both"
-                        )
-                config["python"] = [pin_short]
-            if pin_patch:
-                # As for an image's patch pin: the check is for X.Y at its newest patch release.
-                print(
-                    f"wheelgap: note: {args.dockerfile}:{sync_line}: .python-version pins Python {sync_pin[2]}; "
-                    f"wheelgap checks {pin_short} at its newest patch release, so a package that needs a later "
-                    f"{pin_short} patch isn't flagged",
-                    file=sys.stderr,
-                )
+                sync_python = pin_full
+                if image is not None and pin_full != image.python_spec:
+                    if pin_short == image.python and not pin_patch:
+                        sync_python = image.python_spec  # an X.Y pin finds the image's own X.Y.Z
+                    elif others := [
+                        *(line for line, requirements in installs if (line, requirements) not in uv_syncs),
+                        *(line for line, *_ in inputs_report.named),
+                    ]:
+                        if pin_short != image.python:
+                            raise DockerfileError(
+                                f"{args.dockerfile}:{sync_line}: `uv sync` installs Python {pin_full} (its "
+                                f".python-version), but the install on line {min(others)} installs the image's "
+                                f"{image.python_spec}: --dockerfile-inputs checks one Python, and can't answer for both"
+                            )
+                        # Another patch of the image's own minor: one run can't check both patches, so check X.Y.
+                        sync_python = pin_short
+                        print(minor_note, file=sys.stderr)
+                config["python"] = [sync_python]
         from_log_text: str | None = None
         from_log_assumed: str | None = None  # the note on what --from-log assumed, also in from_log_notes
         if args.from_log is not None and not args.dockerfile and not (args.python and args.target):
@@ -3533,7 +3549,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                 )
     # --online asks the index again but saves the answer, so a plain run afterwards doesn't go back to an older one.
     cached = {"read_cache": not (args.no_cache or args.online), "write_cache": not args.no_cache}
-    pythons = tuple(dict.fromkeys(f"{t.major}.{t.minor}" for t in targets))
+    pythons = tuple(dict.fromkeys(t.resolution_python for t in targets))
     other_index = fill_all(
         packages,
         refresh=args.online,

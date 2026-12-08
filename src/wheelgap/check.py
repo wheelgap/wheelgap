@@ -423,7 +423,7 @@ def _evaluate_atom(
     try:
         marker = Marker(text)
         evaluate = (lambda env: marker.evaluate(env, context="lock_file")) if lock_file else marker.evaluate
-        if not full_names:
+        if not full_names or target.python_patch is not None:
             return evaluate(base_env)
         prefix = f"{target.major}.{target.minor}."
         probes = [f"{prefix}0", f"{prefix}999999"]
@@ -699,6 +699,8 @@ def pdm_python_value(requires: str, target: Target) -> bool | None:
         spec = SpecifierSet(requires)
     except InvalidSpecifier:
         return None
+    if target.python_patch is not None:
+        return spec.contains(target.python_patch, prereleases=True)
     probes = [Version(f"{target.major}.{target.minor}.0"), Version(f"{target.major}.{target.minor}.999999")]
     for s in spec:
         try:
@@ -1210,7 +1212,7 @@ def dropped_targets(local: list[str], last: list[tuple[str, str | None]], target
         if requires is None:
             return True
         try:  # a real interpreter is on a later patch than X.Y.0, as pip compares it
-            return SpecifierSet(requires).contains(f"{target.major}.{target.minor}.99")
+            return SpecifierSet(requires).contains(target.python_patch or f"{target.major}.{target.minor}.99")
         except InvalidSpecifier:
             return True
 
@@ -1316,7 +1318,7 @@ def group_answer(group: MarkerGroup, target: Target) -> Package | None:
     if not held and not maybe:
         return None
     fallback = next(m for m in group.members if frozenset() in m.marker_sets)
-    python = f"{target.major}.{target.minor}"
+    python = target.resolution_python
 
     def meets(pkg: Package, lines: frozenset[int]) -> bool:
         """Whether pip would take `pkg`'s checked release for these lines too: each allows it and lists its hashes."""
@@ -1571,7 +1573,7 @@ def range_fallback_reason(pkg: Package, resolved: Package, target: Target) -> st
         return None
     if not (pkg.spec is not None or pkg.version_from_index or resolved.version_from_index):
         return None
-    python = f"{target.major}.{target.minor}"
+    python = target.resolution_python
     if group := pkg.marker_group:
         # group_answer can reuse a single line's row when its version meets every active line, but a fallback
         # must meet the intersection, not just that line. Use the lookup for the exact set that holds here.
@@ -1623,7 +1625,7 @@ def check(sources: list[Source], targets: list[Target]) -> list[Row]:
             resolved_rows: dict[int, Row] = {}
             parsed: dict[int, list[frozenset[Tag]]] = {}
             for t in targets:
-                resolved = pkg.resolutions.get(f"{t.major}.{t.minor}", pkg)
+                resolved = pkg.resolutions.get(t.resolution_python, pkg)
                 if id(resolved) not in resolved_rows:
                     resolved_rows[id(resolved)] = Row(
                         resolved, dict.fromkeys(targets, Status.NOT_NEEDED), input_package=pkg

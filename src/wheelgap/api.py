@@ -176,7 +176,7 @@ class Result:
             )
             for t, s in self.statuses.items()
             if s in _EXPLAINED
-            for p in [self._resolutions.get(f"{t.major}.{t.minor}", self)]
+            for p in [self._resolutions.get(t.resolution_python, self)]
         }
 
     @cached_property
@@ -198,7 +198,7 @@ class Result:
             )
             for t, s in self.statuses.items()
             if s in _EXPLAINED
-            for p in [self._resolutions.get(f"{t.major}.{t.minor}", self)]
+            for p in [self._resolutions.get(t.resolution_python, self)]
         }
 
     def to_dict(self, explain: bool = False) -> dict[str, object]:
@@ -338,7 +338,7 @@ def check_packages(
     pkgs = [Package(p, None) if isinstance(p, str) else Package(p[0], p[1]) for p in packages]
     for p in pkgs:
         p.origin = "api"
-    pythons = tuple(dict.fromkeys(f"{t.major}.{t.minor}" for t in targets))
+    pythons = tuple(dict.fromkeys(t.resolution_python for t in targets))
     if deps:
         if urls := [p.name for p in pkgs if "@" in p.name or "://" in p.name]:
             raise ValueError(f"deps=True looks names up on PyPI, so it can't check a URL: {', '.join(urls)}")
@@ -368,7 +368,7 @@ def check_packages(
     for pkg in pkgs:
         statuses, unknown_reasons = {}, {}
         for target in targets:
-            resolved = pkg.resolutions.get(f"{target.major}.{target.minor}", pkg)
+            resolved = pkg.resolutions.get(target.resolution_python, pkg)
             status = status_for(None if resolved.error else resolved.files, target, yanked=resolved.yanked)
             if status is Status.MISSING and (reason := range_fallback_reason(pkg, resolved, target)):
                 status = Status.UNKNOWN
@@ -639,7 +639,7 @@ def _check_lockfile(
         if offline:
             require_offline([source], "offline=True", undo="set offline=False")
 
-    pythons = tuple(dict.fromkeys(f"{t.major}.{t.minor}" for t in targets))
+    pythons = tuple(dict.fromkeys(t.resolution_python for t in targets))
     fill_all(source.packages, refresh=online, pythons=pythons)
     # A pyproject.toml or a resolved tree has no lock to re-check (as the command line: its files are PyPI's own).
     lock = source.pyproject_extras is None and not (deps and not pinned_complete(source))

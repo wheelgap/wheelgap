@@ -293,7 +293,9 @@ target — unless the project pins one:
 **A `.python-version` a `COPY` puts in the project's folder is read**: its pin is the Python `uv sync` installs
 for, so that Python is checked — it must be among the `-p` Pythons when `-p` is given, and a pin that isn't the
 image's Python is an error when another install in the stage installs the image's (the answer can't split Pythons).
-A patch pin is checked at its `X.Y`'s newest patch release, as an image's is. A pin that isn't a CPython `X.Y`,
+A patch pin (`3.12.4`) is checked at that patch, unless `-p` names only its `X.Y`, or another install in the
+stage uses the image's own `3.12`: then `3.12` is checked at its newest patch release, with a note. An `X.Y` pin
+in a patch-pinned image (`python:3.12.4-slim`) is checked at the image's patch. A pin that isn't a CPython `X.Y`,
 `X.Y.Z` or `X.Yt` version is an error.
 
 **`ENV` and `ARG` settings.** These don't change

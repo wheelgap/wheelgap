@@ -2994,3 +2994,9 @@ def test_gitlab_pipeline(tmp_path):
         "glibc": "2.41",
         "macos": "15.0",
     }
+
+
+def test_patch_pinned_image_suggests_its_minor(tmp_path):
+    """A suggestion is the minor version, so it can sit beside a CI matrix's 3.13 without the labels colliding."""
+    (tmp_path / "Dockerfile").write_text("FROM python:3.13.1-slim\n")
+    assert [f.value for f in suggest(tmp_path).pythons] == ["3.13"]

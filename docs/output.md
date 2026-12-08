@@ -692,7 +692,8 @@ change for a warning.
 
 `results`, `rejected` and `via` are all keyed by target label: just the platform (`"linux-x86_64"`) when one Python is
 checked, or Python and platform (`"3.13 linux-x86_64"`) with several. The top-level `targets` list gives each target's
-`label`, `python` and `platform`, so a script can look the key up instead of building it:
+`label`, `python` and `platform`, plus `python_patch` when an exact final patch is pinned. The label and `python`
+keep their minor-version form, so a script can look the key up instead of building it:
 
 ```python
 import json

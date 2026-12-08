@@ -1000,7 +1000,7 @@ class UvParents:
         if picked is None:
             return None
         text, live = picked
-        python = f"{target.major}.{target.minor}"
+        python = target.resolution_python
         if not all(pypi._supports_python(e, python) for e in live):
             return None
         # Keep every wheel: on each target where a locked release has a wheel, the new one must have one too.

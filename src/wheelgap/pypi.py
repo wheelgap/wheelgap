@@ -52,6 +52,7 @@ from . import __version__, cache
 from ._download_pool import DownloadPool
 from .cutoff import UploadTimeError, before_cutoff, describe
 from .sources import Package, SourceError, uv_ignores_python_rejection
+from .targets import python_check_version
 
 DEFAULT_INDEX = "https://pypi.org/pypi"
 _clock = time.monotonic  # deadlines are _clock() values; tests replace it
@@ -1585,7 +1586,7 @@ def _supports_python(entry: dict, python: str | None, key: str = "requires_pytho
     try:
         # A real interpreter is on a later patch release than x.y.0 (pip compares sys.version_info[:3]),
         # so `>=3.8.1` must admit 3.8 and `!=3.9.0` must admit 3.9: compare against a late patch.
-        return SpecifierSet(requires).contains(f"{python}.99")
+        return SpecifierSet(requires).contains(python_check_version(python))
     except InvalidSpecifier:
         return True
 
@@ -1929,6 +1930,7 @@ def _resolve_pythons(
         or pkg.exclude_newer is not None
         or bool(pkg.hashes)
         or pkg.prereleases is not None
+        or any(py.count(".") == 2 for py in versions)
     ) and len(versions) > 1:
         for py in versions:
             resolved = resolve(replace(pkg, resolutions={}, older_files_by_python={}), py)

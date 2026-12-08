@@ -83,7 +83,7 @@ class Suggestions:
 
 
 def _python_order(version: str) -> tuple[int, int, str]:
-    major, minor = version.rstrip("t").split(".")
+    major, minor = version.rstrip("t").split(".")[:2]
     return int(major), int(minor), version
 
 

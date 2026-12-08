@@ -531,7 +531,7 @@ def not_covered(
     for t, sides in left_out.items():
         specs = {sources[i].requires_python for i in sides}
         was = own[0].get(t, t)
-        moved = was.python != t.python
+        moved = was.python_spec != t.python_spec
         if sides == [1] and moved:  # the change moved to a Python the new lock leaves out
             reason = (
                 f"the new side runs Python {t.python} (the old one {was.python}), which the new lockfile's "
@@ -592,7 +592,9 @@ def pdm_not_covered(
         ]
         if not sides:
             continue
-        if sides == [1] and was.python != t.python:  # the change moved to a Python the new lock's targets leave out
+        if (
+            sides == [1] and was.python_spec != t.python_spec
+        ):  # the change moved to a Python the new lock's targets leave out
             reason = (
                 f"the new side runs Python {t.python} (the old one {was.python}), which the new lockfile's "
                 f"`pdm lock` targets ({_pdm_pythons(locked[1])}) leave out"
@@ -855,7 +857,7 @@ def json_report(report: Report, targets: list[Target], fixes: Fixes | None = Non
     multi_py = len({t.python for t in targets}) > 1
     out: dict[str, object] = {
         "version": __version__,
-        "targets": [{"label": t.label(multi_py), "python": t.python, "platform": t.platform} for t in targets],
+        "targets": [t.json_target(multi_py) for t in targets],
         # Only when the sides run on different Pythons or images (#870): `targets` are the new side's.
         **({"interpreter": report.interpreter} if report.interpreter else {}),
         # Only when neither side named a Python, so both were checked on the one wheelgap runs on.
@@ -1215,7 +1217,7 @@ def side_targets(
     images = [side.image or other.image for side, other in zip(sides, sides[::-1], strict=True)]
     out = []
     for side, other, image in zip(sides, sides[::-1], images, strict=True):
-        pythons = args.python or (([image.python] if image else None) or side.pythons or other.pythons) or None
+        pythons = args.python or (([image.python_spec] if image else None) or side.pythons or other.pythons) or None
         side_platforms = list(platforms)
         side_config = dict(config)
         if image is not None:
@@ -1282,7 +1284,14 @@ def interpreter_line(info: dict) -> str:
     if "image" in old and "image" in new and old["image"] != new["image"]:
         moved = f"{old['image']} → {new['image']}"
     else:
-        moved = f"Python {', '.join(old['pythons'])} → {', '.join(new['pythons'])}"
+
+        def shown(side: dict) -> str:
+            patches = side.get("python_patches", {})
+            return ", ".join(
+                patches[p] + ("t" if p.endswith("t") else "") if p in patches else p for p in side["pythons"]
+            )
+
+        moved = f"Python {shown(old)} → {shown(new)}"
     where = {side["from"] for side in (old, new) if side.get("from")}
     return f"{moved}" + (f" (from {' and '.join(sorted(where))})" if where else "") + ":"
 
@@ -1544,6 +1553,17 @@ def _main(argv: list[str] | None, prog: str) -> int:
                         interpreter = {
                             name: {
                                 "pythons": list(dict.fromkeys(t.python for t in side_targets_)),
+                                **(
+                                    {
+                                        "python_patches": {
+                                            t.python: t.python_patch
+                                            for t in side_targets_
+                                            if t.python_patch is not None
+                                        }
+                                    }
+                                    if any(t.python_patch is not None for t in side_targets_)
+                                    else {}
+                                ),
                                 **({"from": side.where} if side.where else {}),
                                 **({"image": side.image.image} if side.image is not None and side.image.image else {}),
                             }

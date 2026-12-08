@@ -293,6 +293,20 @@ def parse_python(spec: str) -> tuple[int, int, bool]:
     return major, minor, free_threaded
 
 
+def parse_python_pin(spec: str) -> tuple[int, int, bool, str | None]:
+    """Parse the existing minor/ABI aliases, or a dotted, exact final patch pin."""
+    name = spec.strip().lower()
+    if match := re.fullmatch(r"(\d\.\d{1,2})\.(\d+)(t?)", name, re.ASCII):
+        major, minor, threaded = parse_python(match[1] + match[3])
+        return major, minor, threaded, f"{major}.{minor}.{int(match[2])}"
+    return (*parse_python(spec), None)
+
+
+def python_check_version(python: str) -> str:
+    """Requires-Python's historical late-patch approximation, unless a patch is pinned."""
+    return f"{python}.99" if python.count(".") == 1 else python
+
+
 def next_python_note(pythons: Iterable[str]) -> str | None:
     """'next is Python 3.15, ...' when -p values (comma-separated, like build_targets takes) include next or next-t."""
     names = dict.fromkeys(p.strip().lower() for item in pythons for p in item.split(","))
@@ -389,6 +403,16 @@ class Target:
     macos: tuple[int, int] = (14, 0)
     ios: tuple[int, int] = (13, 0)
     android_api: int = 24
+    python_patch: str | None = None
+
+    @property
+    def resolution_python(self) -> str:
+        """The key for release/file lookups (ABI-independent, unlike the display label)."""
+        return self.python_patch or f"{self.major}.{self.minor}"
+
+    @property
+    def python_spec(self) -> str:
+        return f"{self.resolution_python}{'t' if self.freethreaded else ''}"
 
     @property
     def python(self) -> str:
@@ -396,6 +420,12 @@ class Target:
 
     def label(self, with_python: bool) -> str:
         return f"{self.python} {self.platform}" if with_python else self.platform
+
+    def json_target(self, with_python: bool) -> dict[str, str]:
+        out = {"label": self.label(with_python), "python": self.python, "platform": self.platform}
+        if self.python_patch is not None:
+            out["python_patch"] = self.python_patch
+        return out
 
     @property
     def builds_sdists(self) -> bool:
@@ -442,14 +472,14 @@ class Target:
         version = f"{self.major}.{self.minor}"
         return {
             "implementation_name": "cpython",
-            "implementation_version": f"{version}.0",
+            "implementation_version": self.python_patch or f"{version}.0",
             "os_name": os_name,
             "platform_machine": _MARKER_MACHINE.get(arch, arch),
             "platform_python_implementation": "CPython",
             "platform_release": "",
             "platform_system": system,
             "platform_version": "",
-            "python_full_version": f"{version}.0",
+            "python_full_version": self.python_patch or f"{version}.0",
             "python_version": version,
             "sys_platform": sys_platform,
             "extra": "",
@@ -508,7 +538,16 @@ def build_targets(
 ) -> list[Target]:
     plats = resolve_platforms(platforms) or list(DEFAULT_PLATFORMS)
 
-    pys = list(dict.fromkeys(parse_python(p) for item in pythons for p in item.split(",") if p.strip()))
+    pys = list(dict.fromkeys(parse_python_pin(p) for item in pythons for p in item.split(",") if p.strip()))
+    first: dict[tuple[int, int, bool], str] = {}
+    for ma, mi, ft, patch in pys:
+        shown = f"{patch or f'{ma}.{mi}'}{'t' * ft}"
+        if (key := (ma, mi, ft)) in first:
+            raise TargetError(
+                f"Python {first[key]} and {shown} would both be checked as {ma}.{mi}{'t' * ft}: choose one patch "
+                "release per Python version (target labels would collide)"
+            )
+        first[key] = shown
     if not pys:
         raise TargetError("no Python version given (-p is empty)")
     versions = dict(
@@ -519,12 +558,16 @@ def build_targets(
     )
     api_level = parse_api_level(android_api)
     if mobile := [p for p in plats if p in MOBILE_PLATFORMS]:
-        for ma, mi, _ in pys:
+        for ma, mi, _, _ in pys:
             if (ma, mi) < MOBILE_PYTHONS:
                 raise TargetError(f"{mobile[0]}: PEP 730/738 iOS and Android targets need Python 3.13+ (not {ma}.{mi})")
     if "pyodide" in plats:
-        for ma, mi, ft in pys:
+        for ma, mi, ft, _ in pys:
             if ft or (ma, mi) not in PYODIDE_PLATFORMS:
                 known = ", ".join(f"{a}.{b}" for a, b in PYODIDE_PLATFORMS)
                 raise TargetError(f"no Pyodide build for Python {ma}.{mi}{'t' * ft} (known: {known})")
-    return [Target(ma, mi, ft, plat, android_api=api_level, **versions) for (ma, mi, ft) in pys for plat in plats]
+    return [
+        Target(ma, mi, ft, plat, android_api=api_level, python_patch=patch, **versions)
+        for ma, mi, ft, patch in pys
+        for plat in plats
+    ]

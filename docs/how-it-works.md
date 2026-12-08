@@ -59,18 +59,11 @@ leaves out early patch releases, with `!=3.9.0` or `>=3.9.2`, counts as installa
 anyone on a current 3.9. (A dependency marker on `python_full_version` whose answer depends on the patch release
 counts as unknown instead, so the dependency is kept.)
 
-That is right for an image that follows a minor version, like `python:3.9-slim`. It can be wrong for one pinned to
-an early patch release: cryptography 44.0.0 has `Requires-Python: !=3.9.0,!=3.9.1,>=3.7`, so pip in
-`python:3.9.1-slim` refuses it, and wheelgap, which checks 3.9, doesn't flag it. `-p` takes no patch release
-(`-p 3.9.1` is an error), so when `--dockerfile` reads a tag that names one, wheelgap checks the minor version and
- says so:
-
-```
-wheelgap: note: Dockerfile: python:3.9.1-slim pins Python 3.9.1; wheelgap checks 3.9 at its newest patch release, so a package that needs a later 3.9 patch isn't flagged
-```
-
-The note goes to stderr, isn't printed with `--quiet`, and isn't printed when `-p` is given, since the image's
-Python isn't the one checked then. It doesn't change any status or the exit code.
+For an exact final patch release, use `-p 3.9.1`, a patch-pinned Docker image such as `python:3.9.1-slim`,
+or a matching `.python-version` pin. Wheelgap then checks `Requires-Python` and full-version dependency markers
+against that release. For example, pip refuses cryptography 44.0.0 on 3.9.1, which it excludes, but admits it on
+3.9.2; wheelgap now distinguishes these. uv's lower-bound-only file compatibility rule still applies.
+Pre-release image tags retain the minor-version approximation and a note when the tag names a patch.
 
 ## Environment markers
 

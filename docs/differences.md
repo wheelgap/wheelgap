@@ -20,9 +20,9 @@ This page summarizes each difference, what wheelgap assumes, what installers do,
 
 ## Python patch releases
 
-- **What wheelgap assumes:** Passing `-p 3.13` evaluates `Requires-Python` metadata assuming the newest patch level of that Python series (`3.13.99`). `--dockerfile` does the same for an image pinned to a patch release: `FROM python:3.9.1-slim` is checked as 3.9.
+- **What wheelgap assumes:** Passing `-p 3.13` evaluates `Requires-Python` metadata assuming the newest patch level of that Python series (`3.13.99`). An exact final pin with `-p 3.13.1`, a Dockerfile tag or `.python-version` checks the named release instead.
 - **What pip and uv do:** Installers compare `Requires-Python` against the exact runtime Python version in the active environment (e.g., `3.13.0` or `3.13.2`).
-- **When it changes the answer:** A package requiring `Requires-Python: >=3.13.2` is accepted by wheelgap for `-p 3.13`, but an installation running on Python `3.13.0` or `3.13.1` refuses it. In an image pinned to an early patch release it's the same: cryptography 44.0.0 has `Requires-Python: !=3.9.0,!=3.9.1,>=3.7`, so pip in `python:3.9.1-slim` refuses it, while wheelgap counts it for 3.9.
+- **When it changes the answer:** A package requiring `Requires-Python: >=3.13.2` is accepted by wheelgap for `-p 3.13`, but an installation running on Python `3.13.0` or `3.13.1` refuses it. Use an exact patch pin to distinguish those cases.
 - **Tracking:** Tracked in [#638](https://github.com/wheelgap/wheelgap/issues/638).
 
 ## Pre-installed packages

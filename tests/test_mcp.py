@@ -480,6 +480,18 @@ def test_check_package_pin_respects_requires_python_per_target(fake_pypi):
     assert data["gaps"] == ["3.9 linux-x86_64"]
 
 
+@pytest.mark.parametrize("python", ["3.15", "3.15.0"])
+def test_mcp_accepts_explicit_zero_patch(fake_pypi, fixtures, python):
+    (_, reply) = run(init(), call("check_package", name="purewheel", python=python, targets=["linux-x86_64"]))
+    assert reply["result"]["isError"] is False
+    assert reply["result"]["structuredContent"]["results"] == {"3.15 linux-x86_64": "wheel"}
+    (_, reply) = run(
+        init(), call("check_lockfile", path=str(fixtures / "uvproj"), python=python, targets=["linux-x86_64"])
+    )
+    assert reply["result"]["isError"] is False
+    assert reply["result"]["structuredContent"]["targets"] == ["3.15 linux-x86_64"]
+
+
 def test_python_next(fake_pypi, fixtures):
     (_, reply) = run(init(), call("check_package", name="purewheel", python="3.14,next-t", targets=["linux-x86_64"]))
     assert reply["result"]["structuredContent"]["results"] == {

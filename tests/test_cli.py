@@ -1408,7 +1408,10 @@ def test_python_version_file_several_lines_and_patch_versions(capsys, fixtures, 
     project = project_with_lock(tmp_path, fixtures)
     (project / ".python-version").write_text("3.13.1\n# both builds\n\n3.14t\n", encoding="utf-8")
     _, out, _ = run(capsys, str(project), "-t", "win-amd64", "--json")
-    assert [t["python"] for t in json.loads(out)["targets"]] == ["3.13", "3.14t"]
+    targets = json.loads(out)["targets"]
+    assert [t["python"] for t in targets] == ["3.13", "3.14t"]
+    assert targets[0]["python_patch"] == "3.13.1"
+    assert "python_patch" not in targets[1]
 
 
 def test_flags_beat_python_version_file(capsys, fixtures, tmp_path):
@@ -3141,7 +3144,7 @@ def _assert_matches_output_schema(data):
     assert isinstance(data["ignored"], list) and all(isinstance(s, str) for s in data["ignored"])
     labels = []
     for t in data["targets"]:
-        assert set(t) == {"label", "python", "platform"}
+        assert set(t) == {"label", "python", "platform"} | ({"python_patch"} if "python_patch" in t else set())
         assert all(isinstance(t[k], str) and t[k] for k in t)
         labels.append(t["label"])
     ignored_on = {}

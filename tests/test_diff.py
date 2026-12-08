@@ -1904,7 +1904,7 @@ def test_diff_python_version_bump_json(fake_pypi, tmp_path, monkeypatch, capsys)
     assert main(["HEAD:requirements.txt", "requirements.txt", "-t", "linux-x86_64", "--json"]) == 1
     data = json.loads(capsys.readouterr().out)
     assert data["interpreter"] == {
-        "old": {"pythons": ["3.13"], "from": ".python-version"},
+        "old": {"pythons": ["3.13"], "python_patches": {"3.13": "3.13.5"}, "from": ".python-version"},
         "new": {"pythons": ["3.14"], "from": ".python-version"},
     }
     assert [t["python"] for t in data["targets"]] == ["3.14"]

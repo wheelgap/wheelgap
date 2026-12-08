@@ -441,3 +441,12 @@ def test_a_dependency_names_what_brings_it_in_and_no_release():
     assert hook.warnings(data) == [
         "pydantic_core (needed by pydantic) 2.27.0: no wheel for Python 3.14t on linux-x86_64"
     ]
+
+
+def test_patch_pin_target_args():
+    assert hook.shared.target_args({"python": ["3.15.0"], "targets": ["linux-x86_64"]}) == [
+        "-p",
+        "3.15.0",
+        "-t",
+        "linux-x86_64",
+    ]

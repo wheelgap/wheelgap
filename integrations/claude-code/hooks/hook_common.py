@@ -18,7 +18,7 @@ except ImportError:  # Python 3.10 or older (the stock macOS python3 is 3.9): sa
 TIME_LIMIT = 20
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+!-]*")
-PYTHON = re.compile(r"[0-9]+\.[0-9]+t?|next(?:-t)?")
+PYTHON = re.compile(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?t?|next(?:-t)?")
 PLATFORM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 INDEX_KEYS = {"index", "sources", "index-url", "extra-index-url", "find-links", "no-index", "default-index", "source"}
 INCOMPLETE = "wheelgap: dependency check did not finish; wheel compatibility is not confirmed."

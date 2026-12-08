@@ -32,7 +32,7 @@ from packaging.version import InvalidVersion, Version
 from . import cutoff as cutoffs
 from .cutoff import describe, is_duration, parse_cutoff
 from .logsafe import looks_like_token, redact, redact_url
-from .targets import PLATFORMS
+from .targets import PLATFORMS, python_check_version
 
 if TYPE_CHECKING:
     from .targets import Target
@@ -402,6 +402,10 @@ def pythons_outside_lock(source: Source, targets: Iterable[Target], *, bounds_on
     out = []
     for t in targets:
         # A minor is served if any of its releases fits: its first and last patch, or a version the spec names.
+        if t.python_patch is not None:
+            if not spec.contains(t.python_patch, prereleases=True):
+                out.append(t.python)
+            continue
         tries = [Version(f"{t.major}.{t.minor}.0"), Version(f"{t.major}.{t.minor}.999")]
         for s in spec:
             try:
@@ -421,7 +425,7 @@ def uv_ignores_python_rejection(requires: str, python: str) -> bool:
     # https://github.com/astral-sh/uv/blob/0.13.9/crates/uv-distribution-types/src/requires_python.rs#L246-L275
     try:
         spec = SpecifierSet(requires)
-        target = Version(f"{python}.99")
+        target = Version(python_check_version(python))
         if spec.contains(target):
             return False
 
