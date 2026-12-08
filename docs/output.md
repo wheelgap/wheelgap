@@ -660,6 +660,10 @@ failed package checked at its latest release because the log doesn't name its ve
 given, it starts with one `{"kind": "assumed-target", "message": ...}` object (no `name` or `version`) whose `message`
 is the stderr note saying which Python and platform were checked and where each came from (the log, or this machine).
 `--markdown` adds each message as a `> **Note:**` line.
+With [`--dockerfile`](cli.md#dockerfile), `dockerfile_stage` is the stage read: the
+[`--dockerfile-target`](cli.md#dockerfile-target) name, lowercased as Docker lowercases stage names, or `null` for
+the last stage. The key is absent without `--dockerfile`.
+
 `dockerfile_notes` lists what a `--dockerfile` answer leaves out, one object each: the `dockerfile`
 path as given, the `line` it is about (or `null`), a `kind` to match on and the `message` the note on stderr has.
 The kinds: `image-not-read` (`-p` and `-t` stood in for an [image wheelgap can't read](cli.md#dockerfile));

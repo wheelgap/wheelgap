@@ -600,6 +600,96 @@ def test_scratch_after_stages_keeps_the_usual_error(tmp_path):
         read_dockerfile(_dockerfile(tmp_path, text))
 
 
+@pytest.mark.parametrize("target", ["runtime", "RunTime"])
+def test_dockerfile_target_reads_that_stage(tmp_path, target):
+    # #888: docker build --target runtime builds the first stage; the stages after it, even ones wheelgap would
+    # refuse as the final image, aren't read. Names match case-insensitively, as BuildKit's do.
+    text = (
+        "FROM python:3.13-alpine AS base\nFROM base AS RunTime\nRUN pip install six\n"
+        "FROM python:3.12-slim AS test\nFROM bse\nFROM scratch\n"
+    )
+    image = read_dockerfile(_dockerfile(tmp_path, text), target=target)
+    assert image == ImageTarget("3.13", "musl-x86_64", musl="1.2")
+    assert image.stage_line == 2
+    assert read_dockerfile(_dockerfile(tmp_path, text), target="test") == ImageTarget(
+        "3.12", "linux-x86_64", glibc="2.41"
+    )
+    assert read_dockerfile(_dockerfile(tmp_path, text), target="test").stage_line == 4
+    assert read_dockerfile(_dockerfile(tmp_path, "FROM python:3.13\n")).stage_line is None
+
+
+def test_dockerfile_target_reads_global_args_and_build_args(tmp_path):
+    text = "ARG PY=3.12\nFROM python:${PY}-slim AS runtime\nFROM python:${OTHER}-slim AS test\n"
+    image = read_dockerfile(_dockerfile(tmp_path, text), {"PY": "3.13"}, target="runtime")
+    assert image == ImageTarget("3.13", "linux-x86_64", glibc="2.41")
+    assert image.build_args == (("PY", "3.13"),)
+
+
+@pytest.mark.parametrize(
+    ("text", "target", "error"),
+    [
+        (
+            "FROM python:3.13 AS base\nFROM base AS runtime\nFROM runtime\n",
+            "Test",
+            r"--dockerfile-target Test: no stage is named test \(the stages are base, runtime\)",
+        ),
+        ("FROM python:3.13\nFROM python:3.12\n", "runtime", r"no stage is named runtime \(the Dockerfile has no named"),
+        # An unnamed stage can't be chosen: BuildKit's --target takes a name only.
+        ("FROM python:3.13\nFROM python:3.12 AS test\n", "0", r"no stage is named 0 \(the stages are test\)"),
+        # Which of two stages of the same name a build picks isn't certain.
+        (
+            "FROM python:3.13 AS runtime\nFROM python:3.12 AS RUNTIME\n",
+            "runtime",
+            r"two stages are named runtime \(lines 1 and 2\)",
+        ),
+        # A FROM whose name can't be read may be the stage asked for.
+        ("FROM python:3.13 AS base\nFROM --platform python:3.12 AS runtime\n", "runtime", "--platform needs a value"),
+    ],
+)
+def test_dockerfile_target_that_isnt_a_stage_is_an_error(tmp_path, text, target, error):
+    path = _dockerfile(tmp_path, text)
+    with pytest.raises(DockerfileError, match=error):
+        read_dockerfile(path, target=target)
+    with pytest.raises(DockerfileError, match=error):
+        dockerfile_requirements(path, target=target)
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        "RUN cat <<EOF\nnever ends\n",  # an unterminated heredoc
+        "RUN cat <<A <<B\nA\nFROM python:3.12\n",  # the second heredoc never ends: its body runs to the end
+    ],
+)
+def test_dockerfile_target_still_parses_the_whole_file(tmp_path, after):
+    # #888: docker build --target parses the whole Dockerfile, so a syntax error after the stage still fails it.
+    path = _context(tmp_path, "FROM python:3.13-slim AS runtime\nCOPY requirements.txt .\n" + _INSTALL + after)
+    with pytest.raises(DockerfileError, match="unterminated heredoc"):
+        read_dockerfile(path, target="runtime")
+    with pytest.raises(DockerfileError, match="unterminated heredoc"):
+        dockerfile_requirements(path, target="runtime")
+
+
+@pytest.mark.parametrize(
+    ("after", "error"),
+    [
+        ("FROM python:3.12 AS 1bad\n", "invalid stage name '1bad'"),
+        ("FROM --foo=bar python:3.12\n", "unknown flag '--foo=bar'"),
+        ("FROM --platform python:3.12\n", "--platform needs a value"),
+        ("FROM python:3.12 AS a b\n", "expected 'IMAGE' or 'IMAGE AS NAME'"),
+    ],
+)
+def test_dockerfile_target_still_rejects_a_bad_from_after_it(tmp_path, after, error):
+    # BuildKit parses every FROM before it picks the --target stage, so one it rejects after the stage fails the
+    # build too, as it does without --dockerfile-target.
+    path = _context(tmp_path, "FROM python:3.13-slim AS runtime\nCOPY requirements.txt .\n" + _INSTALL + after)
+    for target in ("runtime", None):
+        with pytest.raises(DockerfileError, match=re.escape(error)):
+            read_dockerfile(path, target=target)
+        with pytest.raises(DockerfileError, match=re.escape(error)):
+            dockerfile_requirements(path, target=target)
+
+
 _HEREDOC_LIKE_LINES = [
     "RUN echo $((1<<SHIFT))",
     'RUN python -c "print(1<<n)"',
@@ -8689,6 +8779,90 @@ def test_cli_dockerfile_inputs_reads_a_multi_stage_dockerfile(tmp_path, capsys, 
         f"! {path} lines 9, 10, 11 run commands wheelgap can't see into, or copy files from another stage or image: "
         "any Python packages they bring are not in this answer."
     )
+
+
+_TARGET_DOCKERFILE = (
+    "FROM python:3.13-slim AS runtime\nCOPY requirements.txt .\nRUN pip install -r requirements.txt\n\n"
+    "FROM runtime AS test\nCOPY requirements-dev.txt .\nRUN pip install -r requirements-dev.txt\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("dockerfile", "files", "named"),
+    [
+        # #888: the example in the issue. The stage after the target isn't read.
+        (_TARGET_DOCKERFILE, [3], []),
+        (_TARGET_DOCKERFILE + "RUN poetry install\n", [3], []),
+        # The stages the target is built on are read, as for the final stage.
+        (_BASE + "RUN pip install six\nFROM base AS runtime\n" + _INSTALL + "FROM python:3.12\n", [6], [4]),
+        # A stage before the target that it isn't built on isn't read. An ONBUILD in the target runs only in a
+        # stage built FROM it, which isn't.
+        ("FROM python:3.12 AS other\nRUN poetry install\n" + _BASE + "FROM base AS runtime\n" + _INSTALL, [7], []),
+        (_BASE + "FROM base AS runtime\n" + _INSTALL + "ONBUILD RUN pip install six\nFROM runtime\n", [5], []),
+    ],
+)
+def test_dockerfile_requirements_reads_the_target_stage(tmp_path, dockerfile, files, named):
+    path = _context(tmp_path, dockerfile, files=("requirements.txt", "requirements-dev.txt"))
+    report = InputsReport()
+    found = dockerfile_requirements(path, report=report, target="Runtime")
+    assert [line for line, _ in found] == files
+    assert [line for line, _, _ in report.named] == named
+    assert report.warnings == []
+
+
+def test_dockerfile_requirements_target_stage_without_an_install_names_it(tmp_path):
+    path = _context(tmp_path, _BASE + "FROM base AS runtime\nRUN echo hi\nFROM runtime\n" + _INSTALL)
+    with pytest.raises(DockerfileError, match=r"stage runtime \(line 4\), like the 1 it builds on, has no `RUN pip"):
+        dockerfile_requirements(path, target="runtime")
+
+
+def test_cli_dockerfile_target(tmp_path, capsys, fake_pypi):
+    path = _context(tmp_path, _TARGET_DOCKERFILE, files=("requirements.txt", "requirements-dev.txt"))
+    (tmp_path / "requirements-dev.txt").write_text("nowheels==0.9\n", encoding="utf-8")
+    argv = ["--dockerfile", str(path), "--dockerfile-inputs", "--json"]
+    assert main([*argv, "--dockerfile-target", "RUNTIME"]) == 0
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert data["dockerfile_stage"] == "runtime"
+    assert [p["name"] for p in data["packages"]] == ["purewheel"]
+    assert [entry["file"] for entry in data["dockerfile_inputs"]] == ["requirements.txt"]
+    assert f"wheelgap: note: {path}: checked stage runtime (line 1)\n" in captured.err
+    # Without it, the last stage, as docker build builds it: both files, and a null stage.
+    assert main(argv) == 1
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert data["dockerfile_stage"] is None
+    assert [entry["file"] for entry in data["dockerfile_inputs"]] == ["requirements.txt", "requirements-dev.txt"]
+    assert "checked stage" not in captured.err
+    # The image is read from the target stage, with or without --dockerfile-inputs.
+    lockfile = tmp_path / "requirements-lock.txt"
+    lockfile.write_text("purewheel==3.1\n", encoding="utf-8")
+    other = _dockerfile(tmp_path, "FROM python:3.12-alpine AS runtime\nFROM python:3.13-slim\n")
+    assert main([str(lockfile), "--dockerfile", str(other), "--dockerfile-target", "runtime", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert [(t["python"], t["platform"]) for t in data["targets"]] == [("3.12", "musl-x86_64")]
+    assert data["dockerfile_stage"] == "runtime"
+    assert main([str(lockfile), "--json"]) == 0
+    assert "dockerfile_stage" not in json.loads(capsys.readouterr().out)
+
+
+def test_cli_dockerfile_target_errors(tmp_path, capsys, fake_pypi):
+    path = _context(tmp_path, _TARGET_DOCKERFILE, files=("requirements.txt", "requirements-dev.txt"))
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--dockerfile-target", "prod"]) == 2
+    err = capsys.readouterr().err
+    assert (
+        f"wheelgap: error: {path}: --dockerfile-target prod: no stage is named prod (the stages are runtime, test)"
+        in (err)
+    )
+    for argv, error in [
+        (["requirements.txt", "--dockerfile-target", "runtime"], "--dockerfile-target picks a stage of --dockerfile"),
+        (["--dockerfile", str(path), "--dockerfile-target", " "], "--dockerfile-target: STAGE is empty"),
+    ]:
+        with pytest.raises(SystemExit) as e:
+            main(argv)
+        assert e.value.code == 2
+        assert error in capsys.readouterr().err
+    assert fake_pypi == []
 
 
 def test_cli_dockerfile_inputs_reads_a_final_stage_that_uninstalls_pip(tmp_path, capsys, fake_pypi):
