@@ -46,6 +46,7 @@ class Plan:
     config: dict[str, object]  # what goes in [tool.wheelgap]; empty when there's no pyproject.toml to add it to
     pyproject: Path | None  # where the table goes, None when it goes nowhere
     addition: bytes = b""  # the bytes appended to pyproject.toml
+    original: bytes = b""  # pyproject.toml as it was read for the plan: the table goes on only if it's still that
     args: str = ""  # the Action's args (and the GitLab job's command line after `uvx wheelgap@VERSION`)
     workflow: str | None = None  # the workflow file's text, None for a GitLab-only project
     gitlab: str | None = None  # the GitLab job to paste, for a project with a .gitlab-ci.yml
@@ -106,9 +107,8 @@ def _pythons(args_python: list[str], pinned: list[str], found: Suggestions) -> t
     return [chosen[key] for key in sorted(chosen)], " and ".join(where)
 
 
-def _append(pyproject: Path, config: dict[str, object]) -> tuple[bytes, str | None]:
-    """The bytes to append to pyproject.toml for the table, or why it can't be added."""
-    raw = pyproject.read_bytes()
+def _append(raw: bytes, pyproject: Path, config: dict[str, object]) -> tuple[bytes, str | None]:
+    """The bytes to append to pyproject.toml (whose bytes are `raw`) for the table, or why it can't be added."""
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -247,9 +247,10 @@ def plan(root: Path, args_python: list[str], args_target: list[str], version: st
 
     refused = []
     pyproject = folder / "pyproject.toml"
-    addition = b""
+    addition = original = b""
     if pyproject.is_file():
-        addition, why = _append(pyproject, config)
+        original = pyproject.read_bytes()
+        addition, why = _append(original, pyproject, config)
         if why:
             refused.append(why)
         args = read
@@ -282,6 +283,8 @@ def plan(root: Path, args_python: list[str], args_target: list[str], version: st
     gitlab = None
     if (root / ".gitlab-ci.yml").is_file():
         changes = [read] + ([pyproject.relative_to(root).as_posix()] if pyproject.is_file() else [])
+        if pinned and not python_in_config:  # the job's Python comes from .python-version: run when it changes
+            changes.append((folder / ".python-version").relative_to(root).as_posix())
         gitlab = _gitlab(args, version, changes)
 
     return Plan(
@@ -294,6 +297,7 @@ def plan(root: Path, args_python: list[str], args_target: list[str], version: st
         config=config,
         pyproject=pyproject if config else None,
         addition=addition,
+        original=original,
         args=args,
         workflow=workflow,
         gitlab=gitlab,
@@ -327,7 +331,10 @@ def describe(p: Plan) -> list[str]:
 
 def write(p: Plan) -> None:
     """Write the plan, saying what was written as it goes. The workflow first: "x" refuses a file made since the
-    plan, and then pyproject.toml is left alone too."""
+    plan, and then pyproject.toml is left alone too. Before either, pyproject.toml must still be what the plan read:
+    an edit made while the question waited could add its own [tool.wheelgap], and a second one would break the file."""
+    if p.pyproject is not None and p.pyproject.read_bytes() != p.original:
+        raise OSError(f"{p.pyproject} changed since it was read, so nothing was written: run wheelgap init again")
     if p.workflow is not None:
         path = p.root / WORKFLOW
         path.parent.mkdir(parents=True, exist_ok=True)

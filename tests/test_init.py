@@ -125,6 +125,25 @@ def test_init_asks_first(tmp_path, capsys, monkeypatch):
     assert "Wrote [tool.wheelgap] to pyproject.toml." in capsys.readouterr().out
 
 
+def test_init_writes_nothing_if_pyproject_changed_while_it_asked(tmp_path, capsys, monkeypatch):
+    root = uv_project(tmp_path)
+    edited = PYPROJECT + b'\r\n[tool.wheelgap]\r\ntargets = ["linux-x86_64"]\r\n'
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+        def readline(self, *args):
+            (root / "pyproject.toml").write_bytes(edited)  # edited by hand before the answer
+            return "y\n"
+
+    monkeypatch.setattr("sys.stdin", Terminal())
+    assert cli.main(["init", str(root)]) == 2
+    assert "changed since it was read, so nothing was written" in capsys.readouterr().err
+    assert (root / "pyproject.toml").read_bytes() == edited
+    assert not (root / ".github" / "workflows" / "wheelgap.yml").exists()
+
+
 def test_init_without_a_terminal_needs_yes(tmp_path, capsys, monkeypatch):
     root = uv_project(tmp_path)
     monkeypatch.setattr("sys.stdin", io.StringIO("y\n"))
@@ -237,6 +256,18 @@ def test_init_prints_the_gitlab_job(tmp_path, capsys):
     assert (root / ".gitlab-ci.yml").read_bytes() == before
     assert not (root / ".github").exists()  # a GitLab project gets no GitHub workflow
     assert cli.load_config(root / "pyproject.toml") == {"python": ["3.13"], "targets": ["linux-x86_64"]}
+
+
+def test_init_gitlab_job_runs_when_python_version_changes(tmp_path, capsys):
+    # With no python in the table, the job's Python is .python-version's, so a change to it must run the job.
+    root = uv_project(tmp_path, ci=None)
+    (root / ".gitlab-ci.yml").write_text("test:\n  script:\n    - pytest\n", encoding="utf-8")
+    (root / ".python-version").write_text("3.13\n", encoding="utf-8")
+
+    assert cli.main(["init", str(root), "-t", "linux-x86_64", "--dry-run"]) == 0
+
+    out = capsys.readouterr().out
+    assert "            - uv.lock\n            - pyproject.toml\n            - .python-version\n" in out
 
 
 def test_init_pins_only_a_release(tmp_path):
