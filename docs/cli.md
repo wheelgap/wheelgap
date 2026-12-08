@@ -545,13 +545,14 @@ says "if it satisfies".
 `Requires-Python`, so a pin that pip refuses for an upper bound is checked as uv installs it, and the report says
 which packages that changes (`pip_refuses` in `--json`).
 
-Bare names and version ranges under `uv pip install --system` are also read. wheelgap checks release selection
-conservatively and reports `unknown` when it cannot establish a reliable answer. This includes differences between
-pip's and uv's selected releases, explicitly requested or selected pre-releases, incomplete or invalid index
-metadata, and hash-constrained ranges. Rather than reporting a misleading wheel gap, the result includes an
-explanation. A target the selected release has no file for shows `unknown` when an older release in the range that
-uv would take has one, as on a pip line, and `missing` when none has. Dependency resolution with `--deps` is still
-unsupported for uv installation lines.
+Bare names and version ranges under `uv pip install --system` are also read, at the release uv picks: where a
+release's `Requires-Python` upper bound leaves the Python out, uv still takes it, so the answer is for that release,
+and `pip_refuses` says pip would refuse it, as for a pin. wheelgap checks release selection conservatively and
+reports `unknown` when it cannot establish a reliable answer. This includes explicitly requested or selected
+pre-releases, incomplete or invalid index metadata, and hash-constrained ranges. Rather than reporting a misleading
+wheel gap, the result includes an explanation. A target the selected release has no file for shows `unknown` when an
+older release in the range that uv would take has one, as on a pip line, and `missing` when none has. Dependency
+resolution with `--deps` is still unsupported for uv installation lines.
 
 **What stays unknown, and is said in the notes:** the pip version the install lines run (a
 `pip install --upgrade pip` line is passed over; wheelgap answers for a current pip), and pip, setuptools and wheel
