@@ -53,15 +53,32 @@ inputs:
   github-token:
     description: >
       The token for the pull request comment, and with compare-to: base, for fetching the base commit when the
-      checkout is shallow and kept no credentials (persist-credentials: false).
+      checkout is shallow and kept no credentials (persist-credentials: false). With watch, for its issue.
     required: false
     default: ${{ github.token }}
   comment-author:
     description: >
-      The login the token comments as, e.g. my-app[bot], for a GitHub App's token. Only that login's comment is
-      updated. Leave it empty for the default token (github-actions[bot]) or a personal token (its user).
+      The login the token comments as, e.g. my-app[bot], for a GitHub App's token. Only that login's comment (with
+      watch, its issue) is updated. Leave it empty for the default token (github-actions[bot]) or a personal token
+      (its user).
     required: false
     default: ""
+  watch:
+    description: >
+      For a schedule: workflow (true or false). Check the lockfile with --fix, and when a gap gets a fix it didn't have
+      on the last run (an official release with the wheel, or else a gap wheel), open one issue in this repository
+      ("wheelgap: 2 gaps now have a fix") listing each gap with its fix and where it was found. Later runs edit that
+      issue as fixes come and go, and close it when none is left; a closed one reopens only for a new fix. args takes
+      the lockfile first, then the Pythons and targets, e.g. "uv.lock -p 3.15 -t linux-x86_64". Needs the issues write
+      permission; it never comments. It can't be combined with compare-to or dist.
+    required: false
+    default: "false"
+  dry-run:
+    description: >
+      With watch, write the issue it would open, edit or close to the job summary and change nothing (true or
+      false), e.g. from a workflow_dispatch input.
+    required: false
+    default: "false"
   dist:
     description: >
       A folder with the wheels and sdist about to be uploaded (e.g. "dist", after `uv build` or
@@ -80,12 +97,17 @@ outputs:
       With compare-to, the path of the pull request comment's Markdown body: what comment: true posts or edits,
       written whether or not it does.
     value: ${{ steps.compare.outputs.comment }}
+  issue:
+    description: >
+      With watch, the path of the JSON body (title, body, state) for GitHub's issues API that the run sent, or with
+      dry-run would have sent.
+    value: ${{ steps.watch.outputs.issue }}
 
 runs:
   using: composite
   steps:
     - name: Run wheelgap
-      if: inputs.compare-to == ''
+      if: inputs.compare-to == '' && (inputs.watch == 'false' || inputs.watch == '')
       shell: bash
       env:
         WHEELGAP_ARGS: ${{ inputs.args }}
@@ -102,7 +124,7 @@ runs:
 
     - name: Compare with the base
       id: compare
-      if: inputs.compare-to != ''
+      if: inputs.compare-to != '' && (inputs.watch == 'false' || inputs.watch == '')
       shell: bash
       env:
         WHEELGAP_ARGS: ${{ inputs.args }}
@@ -122,3 +144,20 @@ runs:
         WHEELGAP_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
       # The script is a file, so the log shows this one line rather than the whole script.
       run: bash -eo pipefail "$GITHUB_ACTION_PATH/scripts/action_compare_step.sh"
+
+    - name: Watch for fixes
+      id: watch
+      if: inputs.watch != 'false' && inputs.watch != ''
+      shell: bash
+      env:
+        WHEELGAP_WATCH: ${{ inputs.watch }}
+        WHEELGAP_DRY_RUN: ${{ inputs.dry-run }}
+        WHEELGAP_ARGS: ${{ inputs.args }}
+        WHEELGAP_DIST: ${{ inputs.dist }}
+        WHEELGAP_SUMMARY: ${{ inputs.summary }}
+        WHEELGAP_COMPARE_TO: ${{ inputs.compare-to }}
+        WHEELGAP_TOKEN: ${{ inputs.github-token }}
+        WHEELGAP_COMMENT_AUTHOR: ${{ inputs.comment-author }}
+        WHEELGAP_EVENT: ${{ github.event_name }}
+      # The script is a file, so the log shows this one line rather than the whole script.
+      run: bash -eo pipefail "$GITHUB_ACTION_PATH/scripts/action_watch_step.sh"

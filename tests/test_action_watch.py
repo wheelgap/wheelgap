@@ -1,0 +1,408 @@
+"""The GitHub Action's watch input (#969): scripts/action_watch.py, which decides what to do with the one issue and
+writes it, and the step that runs it (scripts/action_watch_step.sh) under `bash -e` with stub `pipx`, `python3` and
+`gh` on PATH, as tests/test_action_step.py runs the compare step."""
+
+import base64
+import html
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from test_action_step import STUBS, TOKEN
+
+ROOT = Path(__file__).parents[1]
+FIXTURES = ROOT / "tests" / "fixtures" / "actioncompare"
+MARK = "<!-- wheelgap-watch lockfile=uv.lock -->"
+ARGS = "uv.lock -p 3.13 -t linux-x86_64,musl-aarch64"
+
+
+def _load():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    spec = importlib.util.spec_from_file_location("wheelgap_action_watch", ROOT / "scripts" / "action_watch.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+aw = _load()
+ac_note_link = '<a href="https://wheelgap.github.io/wheelgap/recipes/#installing-from-the-gap-wheel-index">'
+
+
+def upgrade(version="1.6.0", **extra):
+    return {
+        "kind": "upgrade",
+        "version": version,
+        "how": "run uv lock",
+        "how_parts": [{"text": "run uv lock"}],
+        **extra,
+    }
+
+
+def report(*packages):
+    return {"packages": list(packages)}
+
+
+def package(name="armlib", version="1.5.0", fixes=None, results=None):
+    fixes = {"musl-aarch64": upgrade()} if fixes is None else fixes
+    results = results or {target: "source" for target in fixes}
+    return {"name": name, "version": version, "results": results, "fix": fixes}
+
+
+def issue(number=5, state="open", body=MARK, login="github-actions[bot]", **extra):
+    return {"number": number, "state": state, "body": body, "user": {"login": login}, **extra}
+
+
+def body_with(gaps):
+    return aw.body(gaps, {}, "uv.lock", "")
+
+
+# -- the helper ---------------------------------------------------------------------------------------------------
+
+
+def test_only_upgrades_and_gap_wheels_count_as_fixes():
+    data = report(
+        package(),
+        package("nativeext", "0.3", {"linux-x86_64": {"kind": "none", "reason": "no_newer_release"}}),
+        package("purewheel", "3.1", {}),
+        package("filled", "1.0", {"linux-x86_64": {"kind": "gap_wheel", "wheel": "filled-1.0-cp313.whl"}}),
+    )
+    assert list(aw.fixed_gaps(data)) == ["armlib|musl-aarch64", "filled|linux-x86_64"]
+
+
+@pytest.mark.parametrize(
+    "found, before_state, expected",
+    [
+        (None, None, "none"),  # nothing has a fix, no issue
+        ({"a|t": upgrade()}, None, "create"),
+        ({}, "open", "close"),
+        ({}, "closed", "none"),
+        ({"a|t": upgrade()}, "open-same", "none"),  # nothing changed: no edit, though the commit did
+        ({"a|t": upgrade("2.0")}, "open-same", "edit"),  # a newer release with the wheel
+        ({"a|t": upgrade(), "b|t": upgrade()}, "open-same", "edit"),
+        ({"a|t": upgrade()}, "closed-same", "none"),  # someone closed it: it stays closed
+        ({"a|t": upgrade(), "b|t": upgrade()}, "closed-same", "reopen"),  # until a gap gets a new fix
+        ({"a|t": upgrade()}, "closed-empty", "reopen"),  # closed by the run when nothing was left
+    ],
+)
+def test_decide(found, before_state, expected):
+    current = {k: {"fix": f} for k, f in (found or {}).items()}
+    if before_state is None:
+        existing = None
+    else:
+        state, _, which = before_state.partition("-")
+        before = {"a|t": {"fix": upgrade()}} if which == "same" else {}
+        existing = issue(state=state, body=f"{MARK}\n{aw.state_line(before)}\nbody")
+    assert aw.decide(current, existing) == expected
+
+
+def encoded(state: object) -> str:
+    return f"{MARK}\n<!-- wheelgap-watch-state {base64.b64encode(json.dumps(state).encode()).decode()} -->"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "no marker",
+        f"{MARK}\n<!-- wheelgap-watch-state not!base64 -->",
+        encoded([1, 2]),
+        encoded({"v": 2, "gaps": {}}),
+        encoded({"v": 1, "gaps": {"a": 1}}),
+        None,
+    ],
+)
+def test_a_state_someone_edited_reads_as_none(body):
+    assert aw.read_state(body) == {}
+
+
+def test_the_state_round_trips():
+    gaps = {"armlib|musl-aarch64": {"fix": upgrade()}}
+    assert aw.read_state(f"{MARK}\n{aw.state_line(gaps)}\n") == {"armlib|musl-aarch64": "upgrade 1.6.0"}
+
+
+def test_only_the_tokens_own_issue_for_this_lockfile_is_picked():
+    listing = [
+        issue(1, login="mallory"),
+        issue(2, body=f"quoting {MARK}"),
+        issue(3, pull_request={"url": "x"}),
+        issue(4, body="<!-- wheelgap-watch lockfile=other.lock -->"),
+        issue(5, state="closed"),
+        issue(6),
+    ]
+    assert aw.pick(listing, "github-actions[bot]", "uv.lock")["number"] == 5
+    assert aw.pick(listing[:4], "github-actions[bot]", "uv.lock") is None
+    assert aw.pick(listing, "mallory", "uv.lock")["number"] == 1
+
+
+def test_the_body_has_the_evidence_and_no_dates():
+    gaps = aw.fixed_gaps(
+        report(
+            package(),
+            package(
+                "filled",
+                "1.0",
+                {
+                    "linux-x86_64": {
+                        "kind": "gap_wheel",
+                        "wheel": "filled-1.0-cp313-cp313-linux_x86_64.whl",
+                        "url": "https://github.com/wheelgap/wheels/releases/download/gap-wheels/filled-1.0-cp313-cp313-linux_x86_64.whl",
+                        "sha256": "a" * 64,
+                    }
+                },
+            ),
+        )
+    )
+    text = aw.body(gaps, {"armlib|musl-aarch64": "upgrade 1.6.0"}, "uv.lock", "9f8e7d6")
+    lines = text.splitlines()
+    assert lines[0] == MARK and lines[1].startswith("<!-- wheelgap-watch-state ")
+    assert lines[2] == "### wheelgap: 2 gaps now have a fix"
+    assert '<a href="https://pypi.org/project/armlib/1.6.0/#files">armlib 1&#46;6&#46;0&#39;s files on PyPI</a>' in text
+    assert (
+        '<a href="https://github.com/wheelgap/wheels/releases/download/gap-wheels/filled-1.0-cp313-cp313-linux_x86_64.whl">'
+        in text
+    )
+    assert f"(sha256 <code>{'a' * 64}</code>)" in text
+    rows = [line for line in lines if line.startswith("<tr><td>")]
+    assert ["new since the last check" in row for row in rows] == [False, True]  # armlib was there last time
+    assert "<p>How to fix:</p>" in text and "Gap wheels are unofficial" in text
+    assert "202" not in text  # no year, so no date
+
+
+NASTY = 'x"><script>|[a](b)@team#1‮'
+
+
+def test_the_body_is_inert_and_links_only_plain_names():
+    gaps = aw.fixed_gaps(
+        report(
+            package(NASTY, NASTY, {NASTY: upgrade(NASTY, gap_wheel={"wheel": NASTY, "url": f"https://x/{NASTY}"})}),
+            package("g", "1", {"t": {"kind": "gap_wheel", "wheel": "g.whl", "url": "https://evil.example/g.whl"}}),
+        )
+    )
+    text = body_with(gaps)
+    for line in text.splitlines()[2:]:
+        assert "<script>" not in line and "](" not in line and "@team" not in line and "‮" not in line
+    # Neither the nasty name nor a gap wheel off wheelgap's index is linked: only the gap wheel note's own link.
+    assert text.count("<a href=") == 1 and ac_note_link in text
+
+
+def test_no_fix_left_closes_with_a_body_that_says_so():
+    text = body_with({})
+    assert text.splitlines()[2] == "### wheelgap: no gap has a fix right now"
+    assert "so this issue is closed. The next run that finds one reopens it." in text
+
+
+@pytest.mark.parametrize(
+    "doc, exit_code",
+    [
+        ({"error": {"message": "uv.lock: no such file"}}, 2),
+        ({"packages": [{"name": "a", "results": {}}]}, 0),  # no --fix
+        (report(package()), 1),
+        ("not json", 0),
+    ],
+)
+def test_a_report_it_cant_trust_is_exit_2(tmp_path, doc, exit_code):
+    (tmp_path / "r.json").write_text(doc if isinstance(doc, str) else json.dumps(doc), encoding="utf-8")
+    (tmp_path / "i.json").write_text("[]", encoding="utf-8")
+    argv = ["plan", "--report", str(tmp_path / "r.json"), "--exit-code", str(exit_code), "--lockfile", "uv.lock"]
+    argv += ["--issues", str(tmp_path / "i.json"), "--login", "me", "--markdown", str(tmp_path / "s.md")]
+    assert aw.main([*argv, "--payload", str(tmp_path / "p.json")]) == 2
+    assert "The check couldn&#39;t run" in (tmp_path / "s.md").read_text(encoding="utf-8")
+    assert not (tmp_path / "p.json").exists()
+
+
+# -- the step -----------------------------------------------------------------------------------------------------
+
+GH_STUB = r"""#!/bin/bash
+printf '%s\n' "$*" >> "$GH_LOG"
+[ "$GH_TOKEN" = "TOKEN_HERE" ] || { echo "gh: no token (HTTP 401)" >&2; exit 4; }
+case "$*" in
+  "api user --jq .login")
+    echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1 ;;
+  *--paginate*)
+    [ -n "${GH_LIST_FAIL:-}" ] && { echo "gh: Server Error (HTTP $GH_LIST_FAIL)" >&2; exit 1; }
+    printf '%s\n' "${GH_ISSUES:-[]}" ;;
+  *"-X POST"* | *"-X PATCH"*)
+    [ -n "${GH_WRITE_FAIL:-}" ] && { echo "gh: Forbidden (HTTP $GH_WRITE_FAIL)" >&2; exit 1; }
+    for a in "$@"; do [ "$prev" = --input ] && cp "$a" "$GH_LOG.body"; prev=$a; done
+    echo 12 ;;
+esac
+""".replace("TOKEN_HERE", TOKEN)
+
+
+@pytest.fixture
+def watch(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    shutil.copy(FIXTURES / "head" / "uv.lock", work / "uv.lock")
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, text in {**STUBS, "gh": GH_STUB}.items():
+        (stubs / name).write_text(text, encoding="utf-8")
+        (stubs / name).chmod(0o755)
+
+    def go(**overrides):
+        out = tmp_path / "out"
+        if out.exists():
+            shutil.rmtree(out)
+        out.mkdir()
+        env = {
+            "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(tmp_path),
+            "PYTHON_REAL": sys.executable,
+            "LEAK_FILE": str(out / "leaks"),
+            "GH_LOG": str(out / "gh.log"),
+            "PYPI_LOG": str(out / "pypi.log"),
+            "RUNNER_TEMP": str(out),
+            "GITHUB_ACTION_PATH": str(ROOT),
+            "GITHUB_OUTPUT": str(out / "output"),
+            "GITHUB_STEP_SUMMARY": str(out / "summary"),
+            "GITHUB_REPOSITORY": "o/r",
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_SHA": "9f8e7d6" + "0" * 33,
+            "WHEELGAP_WATCH": "true",
+            "WHEELGAP_DRY_RUN": "false",
+            "WHEELGAP_ARGS": ARGS,
+            "WHEELGAP_DIST": "",
+            "WHEELGAP_SUMMARY": "true",
+            "WHEELGAP_COMPARE_TO": "",
+            "WHEELGAP_TOKEN": TOKEN,
+            "WHEELGAP_COMMENT_AUTHOR": "",
+            "WHEELGAP_EVENT": "schedule",
+            "STUB_RELEASES": "1",  # armlib 1.6.0 has the musl-aarch64 wheel 1.5.0 lacks
+            **overrides,
+        }
+        script = ROOT / "scripts" / "action_watch_step.sh"
+        done = subprocess.run(["bash", "-e", str(script)], cwd=work, env=env, capture_output=True, text=True)
+        assert not (out / "leaks").exists(), "the token reached pipx or python"
+
+        def read(name):
+            path = out / name
+            return path.read_text(encoding="utf-8") if path.exists() else ""
+
+        return {
+            "code": done.returncode,
+            "log": done.stdout + done.stderr,
+            "summary": read("summary"),
+            "gh": read("gh.log").splitlines(),
+            "sent": json.loads(read("gh.log.body")) if read("gh.log.body") else None,
+        }
+
+    go.work = work  # type: ignore[attr-defined]
+    return go
+
+
+def writes(r):
+    return [call.split(" --input ")[0] for call in r["gh"] if " -X " in call]
+
+
+def test_a_new_fix_opens_one_issue(watch):
+    r = watch()
+    assert r["code"] == 0, r["log"]
+    assert r["gh"][1] == "api --paginate repos/o/r/issues?state=all&creator=github-actions%5Bbot%5D&per_page=100"
+    assert writes(r) == ["api -X POST repos/o/r/issues"]
+    assert r["sent"]["title"] == "wheelgap: 1 gap now has a fix" and "state" not in r["sent"]
+    text = html.unescape(r["sent"]["body"])
+    assert text.startswith(MARK + "\n")
+    assert "<td><code>armlib</code></td><td><code>1.5.0</code></td><td><code>musl-aarch64</code></td>" in text
+    assert "upgrade to <code>1.6.0</code> (new since the last check)" in text
+    assert "::notice::wheelgap: opened issue #12" in r["log"]
+    assert "1 gap has a fix (1 new since the last check), so this run opens an issue." in r["summary"]
+
+
+def test_the_same_fixes_change_nothing_and_a_new_one_edits(watch):
+    first = watch()
+    listing = [issue(7, body=first["sent"]["body"])]
+    r = watch(GH_ISSUES=json.dumps(listing))
+    assert r["code"] == 0 and writes(r) == [], r["log"]
+    assert "so this run changes nothing." in r["summary"]
+    # The issue lists a fix the lock no longer needs: edited in place, never a second issue.
+    stale = aw.state_line({"armlib|musl-aarch64": {"fix": upgrade()}, "gone|linux-x86_64": {"fix": upgrade()}})
+    r = watch(GH_ISSUES=json.dumps([issue(7, body=f"{MARK}\n{stale}\nold")]))
+    assert writes(r) == ["api -X PATCH repos/o/r/issues/7"] and "state" not in r["sent"]
+
+
+def test_no_fix_left_closes_the_issue(watch):
+    shutil.copy(FIXTURES / "base" / "uv.lock", watch.work / "uv.lock")  # armlib 1.4.0 has every wheel
+    stale = aw.state_line({"armlib|musl-aarch64": {"fix": upgrade()}})
+    r = watch(GH_ISSUES=json.dumps([issue(7, body=f"{MARK}\n{stale}\nold")]))
+    assert r["code"] == 0 and writes(r) == ["api -X PATCH repos/o/r/issues/7"]
+    assert r["sent"]["state"] == "closed" and r["sent"]["state_reason"] == "completed"
+    assert "::notice::wheelgap: closed issue #7" in r["log"]
+    r = watch(GH_ISSUES=json.dumps([issue(7, state="closed", body=r["sent"]["body"])]))
+    assert writes(r) == []
+
+
+def test_a_closed_issue_reopens_only_for_a_new_fix(watch):
+    same = aw.state_line({"armlib|musl-aarch64": {"fix": upgrade()}})
+    r = watch(GH_ISSUES=json.dumps([issue(7, state="closed", body=f"{MARK}\n{same}\nold")]))
+    assert writes(r) == []
+    r = watch(GH_ISSUES=json.dumps([issue(7, state="closed", body=f"{MARK}\n{aw.state_line({})}\nold")]))
+    assert writes(r) == ["api -X PATCH repos/o/r/issues/7"] and r["sent"]["state"] == "open"
+
+
+def test_a_dry_run_writes_nothing_and_shows_the_issue(watch):
+    r = watch(WHEELGAP_DRY_RUN="True")
+    assert r["code"] == 0 and writes(r) == []
+    assert "Dry run: 1 gap has a fix (1 new since the last check), so this run would open an issue." in r["summary"]
+    assert "<details><summary>The issue</summary>" in r["summary"] and MARK not in r["summary"]
+
+
+@pytest.mark.parametrize(
+    "overrides, says",
+    [
+        ({"WHEELGAP_WATCH": "yes"}, "watch must be true or false"),
+        ({"WHEELGAP_DRY_RUN": "1"}, "dry-run must be true or false"),
+        ({"WHEELGAP_COMPARE_TO": "base"}, "watch can't be combined with compare-to"),
+        ({"WHEELGAP_DIST": "dist"}, "watch can't be combined with dist"),
+        ({"WHEELGAP_EVENT": "pull_request"}, "not on pull requests"),
+        ({"WHEELGAP_EVENT": "pull_request_target"}, "not on pull requests"),
+        ({"WHEELGAP_ARGS": f"{ARGS} --json"}, "args can't set --json"),
+        ({"WHEELGAP_ARGS": f"{ARGS} --exit-zero"}, "args can't set --json"),
+        ({"WHEELGAP_ARGS": "-p 3.13 uv.lock"}, "args must start with the lockfile's path"),
+        ({"WHEELGAP_ARGS": "nope.lock"}, "and that file must exist"),
+        ({"WHEELGAP_COMMENT_AUTHOR": "my app"}, "comment-author must be a GitHub login"),
+        ({"GITHUB_SERVER_URL": "http://ghe.example.com"}, "isn't an https URL"),
+    ],
+)
+def test_refusals(watch, overrides, says):
+    r = watch(**overrides)
+    assert r["code"] == 2
+    assert r["log"].startswith("::error::wheelgap: ") and says in r["log"].splitlines()[0]
+    assert r["summary"] == "" and writes(r) == []
+
+
+@pytest.mark.parametrize(
+    "overrides, says",
+    [
+        ({"GH_LIST_FAIL": "500"}, "couldn't list this repository's issues, so none was opened (HTTP 500)"),
+        ({"GH_WRITE_FAIL": "403"}, "couldn't open the issue (HTTP 403): the workflow needs permissions: issues: write"),
+    ],
+)
+def test_a_failed_request_fails_the_step(watch, overrides, says):
+    r = watch(**overrides)
+    assert r["code"] == 2 and f"::error::wheelgap: {says}" in r["log"]
+
+
+def test_an_apps_login_reads_only_its_own_issues(watch):
+    r = watch(WHEELGAP_COMMENT_AUTHOR="my-app[bot]", GH_ISSUES=json.dumps([issue(7)]))
+    assert r["gh"][0] == "api --paginate repos/o/r/issues?state=all&creator=my-app%5Bbot%5D&per_page=100"
+    assert writes(r) == ["api -X POST repos/o/r/issues"]  # issue 7 is github-actions[bot]'s, not the app's
+
+
+def test_the_action_routes_watch_to_its_own_step():
+    text = (ROOT / "action.yml").read_text(encoding="utf-8")
+    assert "      if: inputs.watch != 'false' && inputs.watch != ''\n" in text
+    assert "      if: inputs.compare-to == '' && (inputs.watch == 'false' || inputs.watch == '')\n" in text
+    assert "      if: inputs.compare-to != '' && (inputs.watch == 'false' || inputs.watch == '')\n" in text
+    assert '      run: bash -eo pipefail "$GITHUB_ACTION_PATH/scripts/action_watch_step.sh"\n' in text
+
+
+def test_gap_wheel_links_follow_wheelgaps_download_url():
+    from wheelgap import gapwheels
+
+    assert aw.GAP_WHEEL_URL.fullmatch(f"{gapwheels.DOWNLOAD}/pyyaml-6.0.3-cp315-cp315-manylinux_2_28_x86_64.whl")

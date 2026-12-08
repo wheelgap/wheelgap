@@ -407,6 +407,54 @@ To watch a platform before you support it, put `--advisory` in `args`:
 `args: uv.lock -t linux-x86_64,win-arm64 --advisory win-arm64`. Its gaps show on the summary page, marked as
 advisory, but don't fail the job. See [`--advisory`](cli.md#advisory).
 
+### Watching for a fix {#watch}
+
+A gap you can't fix yet, such as a package with no wheel for the next Python, often gets a fix later: a release with
+the wheel, or a [gap wheel](#fix). `watch: true` checks for one on a schedule and tells you in your own repository: when
+a gap gets a fix it didn't have on the last run, it opens one issue ("wheelgap: 2 gaps now have a fix") that lists
+each gap with its fix and where the fix was found (the release's files on PyPI, or the gap wheel and its sha256),
+never a predicted date. Later runs edit that issue as fixes come and go, and close it when none is left. If you close
+it yourself, it stays closed until a gap gets a fix it didn't have then. It never comments, and opens no more than
+that one issue per lockfile.
+
+```yaml
+# .github/workflows/wheelgap-watch.yml
+name: wheelgap watch
+on:
+  schedule:
+    - cron: "17 6 * * 1"  # Mondays
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Show the issue on the run's summary page instead of opening or editing it
+        type: boolean
+        default: true
+permissions:
+  contents: read
+  issues: write
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: wheelgap/wheelgap@v0.19.0
+        with:
+          args: uv.lock -p 3.15 -t linux-x86_64,linux-aarch64  # the lockfile first, then what you wait on
+          watch: true
+          dry-run: ${{ inputs.dry-run || false }}
+```
+
+- `args` starts with the lockfile, then the Pythons and platforms, as for a plain check. Gaps don't fail the job:
+  the issue is the report. It fails only when it can't check, or can't read or write the issue.
+- Run it from the Actions tab with `dry-run` on first: the run's summary page shows the issue it would open, edit or
+  close, and nothing is written.
+- `issues: write` is the only write permission it needs. A GitHub App's token works too: set `comment-author` to the
+  App's login (`my-app[bot]`), so only that login's issue is read and written.
+- It runs on `schedule`, `workflow_dispatch` and `push` events, not on pull requests, and can't be combined with
+  `compare-to` or `dist`.
+
 ### Your own workflow steps
 
 Outside the Action, run wheelgap with `pipx run` (installed on GitHub's hosted runners) or `uvx`, and write the
