@@ -1,4 +1,15 @@
+---
+description: Is your project ready for Python 3.15? Why pip install fails on a new Python, and one command that finds every package without a cp315 wheel.
+---
+
 # Is my project ready for Python 3.15?
+
+Installs usually break on a new Python for one reason: a package you depend on
+has no wheel that works on 3.15 yet (a `cp315` one, or a stable-ABI `abi3`
+one). pip and uv then fall back to the source
+distribution and build it on your machine, which needs a compiler and the
+library's headers, and stops with pip's "Failed building wheel" when either is
+missing. If there's no source distribution at all, the install fails outright.
 
 One command answers the question for your own lockfile, at the platforms you
 actually ship:
@@ -11,6 +22,12 @@ Point it at a `uv.lock`, `requirements.txt`, `pyproject.toml` or another
 [supported input](inputs.md). `-p 3.15` sets the Python version, `-t` lists the
 platforms, and `--fix` explains how to close each gap. It never edits your
 files.
+
+No lockfile to hand? The [checker](https://wheelgap.github.io/tracker/check/?py=3.15)
+runs the same check on a public GitHub repo in your browser, with Python 3.15
+already selected. To see how well-known projects are doing, the
+[Python 3.15 projects page](https://wheelgap.github.io/tracker/python-3.15/)
+lists them with today's results.
 
 ## A real result
 
@@ -86,7 +103,9 @@ unofficial index of wheels built from PyPI sdists, clearly not from the
 package maintainers. Use it only where you cannot upgrade, and read
 [Installing from the gap wheel index](recipes.md#installing-from-the-gap-wheel-index)
 before adding it. The package's own issue tracker is the right place to ask
-for an official wheel.
+for an official wheel: search it for "3.15" first, since there is often an
+issue already, and a thumbs-up there tells the maintainers more people are
+waiting.
 
 ## Next
 
