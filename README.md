@@ -210,7 +210,9 @@ Python versions take a trailing `t` for free-threaded builds (`3.14t`). Use `-p 
 
 ## In CI (GitHub Action)
 
-Copy this workflow as it is; it works in public and private repositories:
+**After 0.19.0:** `uvx wheelgap@latest init` writes this workflow and a `[tool.wheelgap]` table for you, from the Pythons and platforms your CI and Dockerfiles already name; it shows both and asks first, and never changes a file that's already there ([`wheelgap init`](https://wheelgap.github.io/wheelgap/cli/#init)).
+
+Or copy this workflow as it is; it works in public and private repositories:
 
 ```yaml
 # .github/workflows/wheelgap.yml

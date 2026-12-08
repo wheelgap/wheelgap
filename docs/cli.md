@@ -4,6 +4,7 @@
 wheelgap [OPTIONS] [INPUT ...]
 wheelgap diff [-p VER] [-t PLATFORM] [--glibc X.Y] [--musl X.Y] [--distro NAME] [--macos X.Y] [--dockerfile PATH] [--json] [--deps] [--fix] OLD NEW
 wheelgap mcp            (or wheelgap-mcp)
+wheelgap init [DIR] [-p VER] [-t PLATFORM] [--yes | --dry-run]
 ```
 
 `INPUT` is a lockfile, a requirements file, a `pyproject.toml`, a script with a `# /// script` block (PEP 723), a
@@ -15,6 +16,47 @@ can be repeated; `-p`, `-t`, `--ignore` and `--advisory` also take comma-separat
 
 `wheelgap --help` lists the flags of the version you run. This page describes `main`; flags marked **after 0.19.0**
 aren't in a release yet.
+
+## `wheelgap init` {#init}
+
+**After 0.19.0.** `wheelgap init [DIR]` sets up the [pull request gate](ci.md#pr-gate) in one command. In the
+repository's root (`DIR`, default: the current directory), it finds the file `wheelgap DIR` reads, the platforms and
+Pythons as [`--suggest-targets`](#suggest-targets) does, and the `.python-version` beside that file, then shows what
+it would write and asks before writing it:
+
+```console
+$ uvx wheelgap init
+Found uv.lock. Pythons from .python-version and CI: 3.12, 3.13. Platforms from CI: linux-x86_64, macos-arm64.
+...
+Write this? [y/N] y
+
+Wrote .github/workflows/wheelgap.yml (fails a pull request that adds a wheel gap).
+Wrote [tool.wheelgap] to pyproject.toml.
+```
+
+- It adds a `[tool.wheelgap]` table with `python` and `targets` (and `glibc`, `musl` or `macos` when every source of
+  those platforms names the same one) at the end of the `pyproject.toml` beside that file, as text: the rest of the
+  file stays byte for byte. `python` is left out when it would only repeat `.python-version`, so a pull request that
+  bumps that file is still checked on the new Python. With no `pyproject.toml` there (a requirements file on its
+  own), `-t` and `-p` go in the workflow's `args` instead, and no `pyproject.toml` is created.
+- It creates `.github/workflows/wheelgap.yml`: the [GitHub Action](ci.md#github-action) with `compare-to: base`
+  and `comment: true`, pinned to the Action release that matches the wheelgap it runs.
+- With a `.gitlab-ci.yml` it prints a [GitLab CI](ci.md#gitlab-ci) job to paste instead of editing that file, and
+  with no `.github` folder beside it, it writes no GitHub workflow.
+- `-p` and `-t` take the place of the Pythons and platforms it found. With no platform in your workflows,
+  `.gitlab-ci.yml` or Dockerfiles, or no Python in `.python-version` or your workflows, it stops and asks for
+  `-t` or `-p`: it doesn't guess.
+- `--dry-run` only prints the plan. `--yes` (`-y`) writes without asking; with no terminal to ask, nothing is written
+  without it.
+- It never changes what is already there. A `pyproject.toml` that already has `[tool.wheelgap]`, an existing
+  `.github/workflows/wheelgap.yml`, or another workflow that already runs the wheelgap Action stops it before anything
+  is written, and so does a `pyproject.toml` that a table added at its end would read differently. So does a folder that
+  isn't a git repository's root, and a requirements file that includes others with `-r` or `-c`, which
+  `compare-to` can't read from git.
+
+It exits 0 when it wrote the files (or with `--dry-run`, or when you answer no), and 2 when it stopped. A file or
+folder named `init` in the current directory is still checked as an input: `wheelgap ./init` or `wheelgap init` both
+read it.
 
 ## Targets
 

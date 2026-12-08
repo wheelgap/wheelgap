@@ -158,6 +158,7 @@ examples:
   wheelgap psycopg2 uvloop -t win-amd64    check packages without a lockfile
   wheelgap requirements.txt --json         machine-readable output for CI
   wheelgap -t alpine-arm64 --explain       show which wheels were rejected, and why
+  wheelgap init                            set up [tool.wheelgap] and a pull request gate workflow
 """
 
 
@@ -2543,6 +2544,12 @@ def _main(argv: list[str], project: Path | None = None) -> int:
             "wheelgap: note: reading ./diff as an input; for the comparison, run python -m wheelgap.diff",
             file=sys.stderr,
         )
+    # `wheelgap init [DIR]`: the config and the CI workflow (init.py), the same way, unless a file or folder here is
+    # called init.
+    if argv[:1] == ["init"] and not Path("init").exists():
+        from .init import main as init_main
+
+        return init_main(argv[1:])
     # `wheelgap lockdown ...`: --lockdown, the same way, unless a file or folder here is called lockdown.
     if argv[:1] == ["lockdown"] and not Path("lockdown").exists():
         argv = [*argv[1:], "--lockdown"]
