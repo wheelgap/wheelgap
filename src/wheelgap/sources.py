@@ -10,7 +10,8 @@ import shlex
 import subprocess
 import tomllib
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from fnmatch import fnmatchcase
@@ -111,6 +112,9 @@ class Package:
     sdist_sha256: str | None = None
     # This run found the package on pypi.org's JSON API (pypi.fill), so its name is public there.
     found_on_pypi: bool = False
+    # Every file the lock records is a URL on PyPI's file host that names this release (pdm.lock with `static_urls`),
+    # so the release is PyPI's and its name public there, whichever index listed it (pypi_file_urls).
+    pypi_files: bool = False
     # `files` are only some of the release's files (pixi.lock records the one it picked per platform), so the
     # package is looked up on its index anyway, and skipped as a private index if it can't be.
     partial_files: bool = False
@@ -149,6 +153,9 @@ class Package:
     project_urls: dict[str, str] | None = None
     home_page: str | None = None
     exclude_newer: datetime | None = field(default=None, repr=False, compare=False)
+    # A date cutoff uv reads in a time zone wheelgap doesn't know (a Dockerfile's build): exclude_newer is the earliest
+    # it can be, and this the latest. A file uploaded between them makes the package unknown (cutoff.zone_window).
+    exclude_newer_until: datetime | None = field(default=None, repr=False, compare=False)
     # Requirements files: the line's sha384 and sha512 `--hash` values (`sha512:<hex>`), which no index digest can be
     # matched against. Beside sha256 ones, they make a target with no fitting listed file `unknown` (check.check).
     other_hashes: frozenset[str] = frozenset()
@@ -677,6 +684,33 @@ def tool_table(data: dict, path: Path | str) -> dict:
     return tool
 
 
+# gh:OWNER/NAME (ghrepo.py) checks a temporary folder that stands for the repository's checkout. The folders above it
+# are this machine's, not the repository's, so the searches that go on past a checkout's root (uv's settings and
+# workspace discovery) stop at it instead of reading files out there. A plain global, not a ContextVar: lookups that
+# run in worker threads must see it too.
+_CEILING: tuple[Path, ...] = ()
+
+
+@contextmanager
+def search_ceiling(root: Path) -> Iterator[None]:
+    """While in this block, nothing above `root` is searched for settings or a workspace."""
+    global _CEILING
+    before = _CEILING
+    _CEILING = (Path(os.path.normpath(root.absolute())), root.resolve())
+    try:
+        yield
+    finally:
+        _CEILING = before
+
+
+def _up_from(folder: Path) -> list[Path]:
+    """`folder` and the folders above it, as far as a search may go (see _CEILING)."""
+    folders = [folder, *folder.parents]
+    if not _CEILING:
+        return folders
+    return [d for d in folders if any(d == c or c in d.parents for c in _CEILING)]
+
+
 # The shared reader of the uv settings uv applies to an input (#810, #811, #812): a project's uv.lock, a script's
 # lock, a pyproject.toml and a script all go through _find_uv_settings and _uv_build_policy, and a pyproject.toml
 # or script's requirements through UvRules.apply as well.
@@ -725,7 +759,7 @@ def _find_uv_settings(folder: Path, own: Path | None = None) -> tuple[Path, dict
     each folder from it up to the filesystem root, its uv.toml, else a pyproject.toml with a [tool.uv] table. uv
     skips a pyproject.toml without one, and one it can't read (`own`, the input's own pyproject.toml, is an error
     instead), and it doesn't stop at a repository root."""
-    for directory in (folder, *folder.parents):
+    for directory in _up_from(folder):
         for name in ("uv.toml", "pyproject.toml"):
             config = directory / name
             if config.is_file() and (settings := _uv_settings_file(config, strict=config == own)) is not None:
@@ -737,7 +771,7 @@ def _refuse_unparseable_workspace_parent(folder: Path, what: Path) -> None:
     """uv sync and uv lock look for a project's workspace through the first pyproject.toml in a folder above it, and
     stop with an error when that one can't be parsed (uv 0.13.1: "Failed to parse"), past a repository root too.
     Settings discovery only warns about it, but the project can't be synced, so refuse rather than answer."""
-    for directory in folder.parents:
+    for directory in _up_from(folder)[1:]:
         candidate = directory / "pyproject.toml"
         if candidate.is_file():
             try:
@@ -1862,8 +1896,48 @@ def _add_once(pkgs: list[Package], seen: dict[tuple[str, str | None], Package], 
             first.skip = "private index"  # pinned to two indexes: no single lookup is safe for both
     if first.locked_requires_python != pkg.locked_requires_python:
         first.locked_requires_python = None  # conflicting entries can't establish a release-wide restriction
+    first.pypi_files = first.pypi_files and pkg.pypi_files  # both entries must place the release on PyPI
     if first.markers is not None:
         first.markers = None if pkg.markers is None else first.markers + pkg.markers
+
+
+PYPI_FILES = "files.pythonhosted.org"
+
+
+def pypi_file_urls(entries: object, pkg: Package) -> bool:
+    """Whether a lock's file entries are all `url`s on PyPI's file host (https, port 443) whose file names are this
+    release's wheels or sdists: what `pdm lock --static-urls` writes for a package from PyPI. PyPI never reuses a
+    file name and only takes a project's own, so those files are PyPI's and so is the name, even when a proxy index
+    listed them. Anything else, including PDM's default `file` entries (names only), says nothing: False."""
+    if not (isinstance(entries, list) and entries and pkg.version):
+        return False
+    try:
+        version = Version(pkg.version)
+    except InvalidVersion:
+        return False
+    for entry in entries:
+        url = entry.get("url") if isinstance(entry, dict) else None
+        if not isinstance(url, str) or not url.isascii() or not url.isprintable() or " " in url:
+            return False
+        try:
+            parts = urlparse(url)
+            if parts.scheme != "https" or parts.hostname != PYPI_FILES or parts.port not in (None, 443):
+                return False
+        except ValueError:  # a malformed port or host
+            return False
+        if parts.username is not None or parts.password is not None or parts.query or parts.params:
+            return False
+        name = unquote(posixpath.basename(parts.path))
+        try:
+            if name.endswith(".whl"):
+                found, found_version, _, _ = parse_wheel_filename(name)
+            else:
+                found, found_version = parse_sdist_filename(name)
+        except (InvalidWheelFilename, InvalidSdistFilename, InvalidVersion):
+            return False
+        if found != pkg.key or found_version != version:
+            return False
+    return True
 
 
 def parse_pdm_lock(path: Path) -> Source:
@@ -1906,6 +1980,7 @@ def parse_pdm_lock(path: Path) -> Source:
                             break
             if entries is not None:
                 pkg.files = [f for f in (_filename(e, path.name, pkg.name) for e in entries) if f]
+                pkg.pypi_files = pypi_file_urls(entries, pkg)
             # Not in either place: leave files as None so the PyPI lookup fills them in.
         requires = p.get("requires_python")
         # Only with inherit_metadata, which records each package's marker (see Package.locked_requires_python).
@@ -2168,7 +2243,7 @@ def _workspace_root(path: Path, data: dict) -> tuple[Path, dict, bool] | None:
     if not isinstance(data.get("project"), dict) or "workspace" in uv or uv.get("managed") is False:
         return None  # a workspace root itself, or a file uv doesn't treat as a workspace project
     project = Path(os.path.normpath(path.absolute())).parent
-    for directory in project.parents:
+    for directory in _up_from(project)[1:]:
         if (root := directory / "pyproject.toml").is_file():
             try:
                 root_data = tomllib.loads(root.read_text(encoding="utf-8-sig"))

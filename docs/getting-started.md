@@ -1,5 +1,19 @@
 # Getting started
 
+## Set it up in one command
+
+**After 0.19.0.** In your repository's root, run:
+
+```bash
+uvx wheelgap@latest init
+```
+
+It finds your lockfile (or requirements file), reads the Pythons and platforms your CI and Dockerfiles already
+name, and shows what it will write before it asks: a `[tool.wheelgap]` table at the end of `pyproject.toml` and a
+GitHub Actions workflow that fails a pull request that adds a wheel gap. It never changes a file or table that's
+already there, and it asks for `-t` rather than guess a platform. `--dry-run` only prints the plan.
+[`wheelgap init`](cli.md#init) has the details; the rest of this page is about running wheelgap by hand.
+
 ## Install and run
 
 With [uv](https://docs.astral.sh/uv/), nothing needs installing:

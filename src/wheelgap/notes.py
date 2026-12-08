@@ -414,7 +414,9 @@ def may_send(pkg: Package, source: Source, private: Collection[str] = frozenset(
     """Whether the package's name may go to the tracker: origin.known_pypi (the rule --conda-forge uses too), with
     one narrowing. known_pypi trusts a pypi.org registry from any lock, but notes take it only from uv.lock and
     pylock.toml; from another lock (a poetry.lock legacy source of pypi.org, say), only the found-on-pypi.org route
-    counts, which those locks never satisfy. The caller has already ruled out another index (origin.other_index).
+    counts, which those locks never satisfy. A pdm.lock entry whose files are all on PyPI's file host
+    (Package.pypi_files) records no registry, so it counts as known_pypi says. The caller has already ruled out
+    another index (origin.other_index).
     `private`: the names another input of the run places elsewhere (origin.private_names), which never go."""
     if not origin.known_pypi(pkg, source, private=private):
         return False

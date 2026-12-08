@@ -24,7 +24,10 @@ and leave out `compare-to`, so any `missing` package fails, not only a new one.
 
 ## GitHub Action
 
-Copy this workflow as it is; it works in public and private repositories:
+**After 0.19.0:** [`wheelgap init`](cli.md#init) writes this workflow for you, with a `[tool.wheelgap]` table of the
+Pythons and platforms your CI and Dockerfiles already name; it shows both and asks first.
+
+Or copy this workflow as it is; it works in public and private repositories:
 
 ```yaml
 # .github/workflows/wheelgap.yml

@@ -47,7 +47,8 @@ from wheelgap.dockerfile import (  # noqa: E402
     _UvFlag,
 )
 
-_SAMPLES = {"-r": "requirements.txt", "-c": "requirements.txt"}  # a FILE: the empty requirements file
+# A FILE: the empty requirements file. A cutoff: a date.
+_SAMPLES = {"-r": "requirements.txt", "-c": "requirements.txt", "--exclude-newer": "2024-05-28"}
 
 
 def _sample(flag: _UvFlag) -> str | None:

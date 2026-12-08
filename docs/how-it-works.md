@@ -34,16 +34,24 @@ and no sdist, or only one `--only-binary` forbids) shows `unknown`, not `missing
 range that has one (see [differences](differences.md#version-ranges)). When no other release the range allows has a file
 pip would take there, or for a pin, it shows `missing`.
 
-Under a `RUN uv pip install` line read with `--dockerfile-inputs`, a range or a bare name is answered by uv's rule as
-well as pip's, for each Python (a bare name resolves per Python there, as a range does). uv checks only the lower
-bound of `Requires-Python`, so it can take a newer release that pip skips for its upper bound, unless that release
-has no file for the Python at all (only wheels for other Pythons), which uv passes over too. Only a release both
-installers pick is checked. When the picks may differ, the requirement is refused and reported `unknown`, naming both
-releases; so is one whose specifier names a pre-release or whose pick is a pre-release, one where pip's pick or a
-newer release in the range has an invalid or unsupported `Requires-Python`, and one whose pick has a file without a
-`Requires-Python` field in the index response: these are refused rather than guessed. The older releases that make a
-target `unknown` rather than `missing` (above) are the ones uv would take: their `Requires-Python` upper bound is
-ignored, and a pre-release counts only when the range names one.
+Under a `RUN uv pip install` line read with `--dockerfile-inputs`, a range or a bare name is answered by uv's rule,
+for each Python (a bare name resolves per Python there, as a range does). uv checks only the lower bound of
+`Requires-Python`, so it can take a newer release that pip skips for its upper bound, unless that release has no file
+for the Python at all (only wheels for other Pythons), which uv passes over too. The release uv picks is the one
+checked: `sktime>=0.1,<0.21` on Python 3.13 is answered for 0.20.1, whose `Requires-Python` is `>=3.8,<3.12`, as uv
+installs it, though pip would install 0.1.0. As for a `uv.lock`, the report says where pip would refuse a file uv
+takes (`pip_refuses` in `--json`). Pre-releases are picked as uv's default (`if-necessary`) picks them: the newest
+final release the range allows, even where the specifier names a pre-release (uv 0.13.10 installs Django 4.2.30 for
+`Django>=4.2,<=5.0rc1`; pip installs 5.0rc1), and the newest pre-release only when the range allows no final release
+(`Django>=5.0a1,<=5.0rc1` is 5.0rc1 for both). A requirement where a final release the range allows can't be
+installed on the Python (its `Requires-Python`, or no file for that Python) while a pre-release can, one where pip's
+pick or a newer release in the range has an invalid or unsupported `Requires-Python`, and one whose pick has a file
+without a `Requires-Python` field in the index response are refused and reported `unknown` rather than guessed. The
+older releases that make a target `unknown` rather than `missing` (above) are the ones uv would take: their
+`Requires-Python` upper bound is ignored, and pre-releases count too, since uv falls back to one once every final
+release the range allows has no file for the target. A line's `--exclude-newer` leaves out each file uploaded at or
+after the cutoff before any of this, as uv does, so `requests>=2.31,<=2.32.3` with `--exclude-newer 2024-05-28` is
+answered for 2.32.2.
 
 Distinct resolutions appear as separate rows in text, Markdown and JSON, each with its selected version and only
 that Python's eligible files. Targets using another resolution show `–` (`n/a` in JSON). Identical resolutions share
@@ -159,7 +167,10 @@ only when wheelgap knows the package is PyPI's. That's one rule, shared by them 
   give, such as a path or Git URL line with no name in a requirements file.
 - **And either** its lock records its index as exactly `https://pypi.org/simple` (a `uv.lock` registry or a
   `pylock.toml` index; a `poetry.lock` legacy source or a `pixi.lock` index with that exact URL counts too, except for
-  `--notes`), **or** this run looked it up and found it on pypi.org, and nothing points pip or uv at another index:
+  `--notes`), **or** every file its `pdm.lock` entry records is a URL on `files.pythonhosted.org` (https on the
+  default port, with no user or query) whose file name is that release's wheel or sdist (see
+  [`poetry.lock` and `pdm.lock`](#poetry-pdm)), **or** this run looked it up and found it on pypi.org, and nothing
+  points pip or uv at another index:
     - **The input names no other index.** That's package names, a requirements file with no `-i`/`--index-url`
       (or `--pypi-url`), `--extra-index-url`, `-f`/`--find-links` or `--no-index` option (in any form pip reads, in
       it or in the files it pulls in with `-r` and `-c`), a `pyproject.toml` with no index or sources in
@@ -172,10 +183,35 @@ only when wheelgap knows the package is PyPI's. That's one rule, shared by them 
       `UV_DEFAULT_INDEX`, `UV_INDEX`, `UV_EXTRA_INDEX_URL`, `UV_FIND_LINKS`, `UV_NO_INDEX`, `UV_CONFIG_FILE` or any
       `UV_INDEX_*`.
 
-So `pdm.lock` entries, `poetry.lock` and `pixi.lock` entries that record no index, `pylock.toml` entries without an
-`index`, and packages from another index are never sent. User and system settings aren't read: a `pip.conf` or
-`pip.ini`, `~/.config/uv/uv.toml`, `/etc/uv/uv.toml` and `.netrc`. If those point pip or uv at a private index, don't
-use these flags (or set one of the variables above).
+So `pdm.lock` entries that record file names only, `poetry.lock` and `pixi.lock` entries that record no index,
+`pylock.toml` entries without an `index`, and packages from another index are never sent. User and system settings
+aren't read: a `pip.conf` or `pip.ini`, `~/.config/uv/uv.toml`, `/etc/uv/uv.toml` and `.netrc`. If those point pip
+or uv at a private index, don't use these flags (or set one of the variables above).
+
+### `poetry.lock` and `pdm.lock` {#poetry-pdm}
+
+Neither lock says which index a PyPI package came from, so wheelgap goes by what each one records (checked against
+Poetry 2.5.2 and PDM 2.29.8):
+
+- **`poetry.lock`:** an entry from PyPI has no `[package.source]` at all, and its `files` keep only `file` and
+  `hash` (Poetry's [locker](https://github.com/python-poetry/poetry/blob/2.5.2/src/poetry/packages/locker.py) drops
+  the URL). Poetry itself always fetches PyPI from pypi.org: its
+  [factory](https://github.com/python-poetry/poetry/blob/2.5.2/src/poetry/factory.py) refuses a `url` for a source
+  named PyPI. But a plugin can swap that repository out, and the lock doesn't show it:
+  [poetry-plugin-pypi-mirror](https://github.com/arcesium/poetry-plugin-pypi-mirror/blob/753fc20a2c41345305344d512da5a725c2790e6c/src/poetry_plugin_pypi_mirror/plugins.py)
+  replaces it with a mirror (`POETRY_PYPI_MIRROR_URL`) and strips the source on purpose, so a lock made through an
+  Artifactory or devpi mirror, which can serve private packages next to PyPI's, looks exactly like a PyPI one.
+  Plugins and Poetry's global config aren't in the project, so wheelgap can't rule them out: a `poetry.lock` entry
+  with no source stays unplaced, and only a legacy source of exactly `https://pypi.org/simple` counts.
+- **`pdm.lock`:** by default each `files` entry is a `file` name and a `hash`, with no index or URL, and the index
+  can come from `pyproject.toml`, `pdm.toml`, PDM's global config or `PDM_PYPI_URL`, which wheelgap can't all see.
+  Those entries stay unplaced. With `pdm lock --static-urls` (`static_urls` in the lock's `strategy`), PDM writes
+  each file's `url` instead ([`format_lockfile`](https://github.com/pdm-project/pdm/blob/2.29.8/src/pdm/project/lockfile/pdmlock.py)).
+  A URL on `files.pythonhosted.org` names a file PyPI hosts. PyPI never reuses a file name and only lets a project
+  upload files with its own name, so when every file of the entry is there, under that release's name, the release
+  is PyPI's and so is the name, whichever index (a proxy, say) listed it. A file anywhere else, or any entry that
+  records a name with no URL, and the package stays unplaced. PDM writes an entry per extras variant, and each has
+  to qualify.
 
 Each flag then adds its own limits:
 

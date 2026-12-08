@@ -21,6 +21,21 @@ from wheelgap import notes, origin, pypi
 from wheelgap.sources import Package, Source, load_inputs
 
 EMPTY: dict[str, str] = {}
+PYPI_SDIST = "https://files.pythonhosted.org/packages/ab/cd/ef/nowheels-0.9.tar.gz"
+PYPI_WHEEL = "https://files.pythonhosted.org/packages/12/34/56/nowheels-0.9-py3-none-any.whl"
+
+
+def pdm_static(*urls: str, file_too: bool = False) -> str:
+    """A pdm.lock as `pdm lock --static-urls` writes it: a url, not a file name, in each files entry."""
+    files = [f'{{url = "{url}", hash = "sha256:00"}}' for url in urls]
+    if file_too:
+        files.append('{file = "nowheels-0.9-py3-none-any.whl", hash = "sha256:00"}')
+    return PDM_LOCK.replace(
+        'strategy = ["cross_platform", "inherit_metadata"]',
+        'strategy = ["cross_platform", "inherit_metadata", "static_urls"]',
+    ).replace('files = [{file = "nowheels-0.9.tar.gz", hash = "sha256:00"}]', f"files = [{', '.join(files)}]")
+
+
 UV_DEFAULT_INDEX = "[[tool.uv.index]]\nname = 'corp'\nurl = 'https://pypi.corp.example/simple'\ndefault = true\n"
 
 
@@ -60,7 +75,31 @@ def package(tmp_path, files, name="nowheels"):
         ({"pylock.toml": pylock("https://pypi.org/simple")}, True),
         ({"pylock.toml": pylock(None)}, False),
         ({"pdm.lock": PDM_LOCK}, False),
+        # pdm lock --static-urls: every file a URL on PyPI's file host that names the release (#702).
+        ({"pdm.lock": pdm_static(PYPI_SDIST)}, True),
+        ({"pdm.lock": pdm_static(PYPI_SDIST, PYPI_WHEEL)}, True),
+        (
+            {"pdm.lock": pdm_static(PYPI_SDIST.replace("/nowheels-0.9", "/NoWheels-0.9"))},
+            True,
+        ),  # an sdist named in its own case
+        ({"pdm.lock": pdm_static(PYPI_SDIST, "https://pkgs.example.com/nowheels-0.9-py3-none-any.whl")}, False),
+        ({"pdm.lock": pdm_static("https://pkgs.example.com/packages/nowheels-0.9.tar.gz")}, False),
+        ({"pdm.lock": pdm_static(PYPI_SDIST.replace("https:", "http:"))}, False),
+        ({"pdm.lock": pdm_static(PYPI_SDIST.replace("https://", "https://user:token@"))}, False),
+        ({"pdm.lock": pdm_static(PYPI_SDIST.replace(".org/", ".org:8443/"))}, False),
+        ({"pdm.lock": pdm_static(PYPI_SDIST + "?x=1")}, False),
+        ({"pdm.lock": pdm_static(PYPI_SDIST.replace("nowheels-0.9.tar.gz", "other-0.9.tar.gz"))}, False),
+        ({"pdm.lock": pdm_static(PYPI_SDIST.replace("nowheels-0.9.tar.gz", "nowheels-1.0.tar.gz"))}, False),
+        ({"pdm.lock": pdm_static(PYPI_SDIST.replace(".tar.gz", ".tar.bz2"))}, False),  # not a name packaging reads
+        ({"pdm.lock": PDM_LOCK.replace("files = [", "files = [{file = 'nowheels-0.9-py3-none-any.whl'}, ")}, False),
+        ({"pdm.lock": pdm_static(PYPI_SDIST, file_too=True)}, False),  # a file entry with no URL
+        ({"pdm.lock": pdm_static(PYPI_SDIST), "pyproject.toml": UV_DEFAULT_INDEX}, True),  # the files say where
+        # PDM writes an entry per extras variant: each must place the release on PyPI.
+        ({"pdm.lock": pdm_static(PYPI_SDIST) + PDM_LOCK.split("\n\n", 1)[1]}, False),
+        ({"pdm.lock": pdm_static(PYPI_SDIST) + pdm_static(PYPI_SDIST).split("\n\n", 1)[1]}, True),
         ({"poetry.lock": POETRY_LOCK}, False),
+        # Poetry records only file names and hashes, and no source for PyPI, nor for a mirror plugin's mirror.
+        ({"poetry.lock": POETRY_LOCK.replace('file = "', f'url = "{PYPI_SDIST}", file = "')}, False),
         # A pyproject.toml, uv.toml or pdm.toml next to the input, or in a folder above it up to the repository root.
         (
             {

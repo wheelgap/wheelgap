@@ -337,6 +337,11 @@ class UvRange:
     python: str
     platform: str
     refusal: str | None = None
+    exclude_newer: str | None = None  # the line's --exclude-newer, given to uv and in the Dockerfile alike
+
+    @property
+    def flags(self) -> list[str]:
+        return ["--exclude-newer", self.exclude_newer] if self.exclude_newer else []
 
     @property
     def target(self) -> Target:
@@ -345,9 +350,13 @@ class UvRange:
 
 UV_RANGES = (
     UvRange("requests>=2.30,<3", "3.13", "linux-x86_64"),
-    UvRange("sktime>=0.1,<0.21", "3.13", "linux-x86_64", "Requires-Python:"),
-    UvRange("Django>=4.2,<=5.0rc1", "3.11", "linux-x86_64", "specifier explicitly names a pre-release"),
+    # uv ignores the Requires-Python upper bound of 0.20.1 (<3.12), where pip would take 0.1.0: checked as uv picks it.
+    UvRange("sktime>=0.1,<0.21", "3.13", "linux-x86_64"),
+    # uv takes a final release first (4.2.30) where the specifier names a pre-release that pip takes (5.0rc1).
+    UvRange("Django>=4.2,<=5.0rc1", "3.11", "linux-x86_64"),
     UvRange("torch>=2.2.2,<=2.3.0", "3.11", "macos-x86_64", "newest matching release has no file for this target"),
+    # uv's exclude-newer, by each file's upload time: 2.32.2, where 2.32.3 (uploaded 29 May 2024) is the newest.
+    UvRange("requests>=2.31,<=2.32.3", "3.13", "linux-x86_64", exclude_newer="2024-05-28"),
 )
 
 
@@ -356,15 +365,6 @@ UV_RANGE_NO_WHEELS = re.compile(
     r"\s*cause: Because .+ (?:has|have) (?:no usable wheels|"
     r"no wheels with a matching (?:Python ABI|Python implementation|platform) tag)"
 )
-
-
-def requires_python_claim(reason: str) -> tuple[str | None, str] | None:
-    """The package and version a Requires-Python refusal says uv selects (no package in the second wording)."""
-    if found := re.search(r"Requires-Python: uv may install (\S+) (\S+), whose", reason):
-        return found[1], found[2]
-    if found := re.search(r"Requires-Python: pip and uv select (\S+), but", reason):
-        return None, found[1]
-    return None
 
 
 def classify_uv_range(requirement: str, returncode: int, stdout: str, stderr: str) -> str | None:
@@ -426,6 +426,7 @@ def run_uv_range(case: UvRange, directory: Path) -> str | None:
         platform,
         "--color",
         "never",
+        *case.flags,
         case.requirement,
     ]
     proc = subprocess.run(cmd, cwd=directory, capture_output=True, text=True, timeout=UV_TIMEOUT, env=uv_env(target))
@@ -443,7 +444,7 @@ def check_uv_range(case: UvRange) -> dict[str, str | None]:
             dockerfile = directory / "Dockerfile"
             dockerfile.write_text(
                 f"FROM --platform=linux/amd64 python:{case.python}-slim\n"
-                f'RUN uv pip install --system "{case.requirement}"\n',
+                f'RUN uv pip install --system {"".join(f"{flag} " for flag in case.flags)}"{case.requirement}"\n',
                 encoding="utf-8",
             )
             # Explicit target overrides the image platform for the macOS case. No Docker daemon is needed.
@@ -482,20 +483,7 @@ def check_uv_range(case: UvRange) -> dict[str, str | None]:
                 outcome["reason"] = f"uv found no solution; wheelgap: {reason or 'unknown without a reason'}"
             elif case.refusal and reason and case.refusal in reason:
                 agrees = True
-
-                if case.refusal == "Requires-Python:":
-                    # Verify the package and version named in the refusal.
-                    claim = requires_python_claim(reason)
-                    try:
-                        agrees = (
-                            claim is not None
-                            and (claim[0] is None or _key(claim[0]) == _key(Requirement(case.requirement).name))
-                            and Version(claim[1]) == Version(selected)
-                        )
-                    except InvalidVersion:
-                        agrees = False
-
-                elif case.refusal == "newest matching release has no file for this target":
+                if case.refusal == "newest matching release has no file for this target":
                     # uv must actually select an older release.
                     agrees = version is not None and Version(selected) < Version(version)
 
@@ -804,7 +792,7 @@ def main(argv: list[str] | None = None) -> int:
         "--json", metavar="FILE", help="also write the results to FILE as JSON: totals, mismatch rate, each difference"
     )
     parser.add_argument(
-        "--uv-ranges-only", action="store_true", help="run only the four built-in uv pip install range cases"
+        "--uv-ranges-only", action="store_true", help="run only the built-in uv pip install range cases"
     )
     args = parser.parse_args(argv)
     if args.uv_ranges_only and (args.installer != "uv" or args.packages or args.target):

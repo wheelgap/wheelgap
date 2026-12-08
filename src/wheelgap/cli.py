@@ -12,6 +12,7 @@ import platform
 import re
 import sys
 import sysconfig
+import tempfile
 import tomllib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -22,7 +23,7 @@ from packaging.markers import InvalidMarker, Marker
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name
 
-from . import __version__, cache, condaforge, fix, gapwheels, lockdown, origin, piwheels, pypi, pytorch, share
+from . import __version__, cache, condaforge, fix, gapwheels, ghrepo, lockdown, origin, piwheels, pypi, pytorch, share
 from . import cutoff as upload_cutoffs
 from . import notes as tracker
 from . import suggest as release_suggest
@@ -110,6 +111,7 @@ from .sources import (
     pythons_outside_lock,
     requirement_to_package,
     restore_uv_python_files,
+    search_ceiling,
     select_pyproject_extras,
     select_pyproject_groups,
     select_uv_dependencies,
@@ -158,6 +160,7 @@ examples:
   wheelgap psycopg2 uvloop -t win-amd64    check packages without a lockfile
   wheelgap requirements.txt --json         machine-readable output for CI
   wheelgap -t alpine-arm64 --explain       show which wheels were rejected, and why
+  wheelgap init                            set up [tool.wheelgap] and a pull request gate workflow
 """
 
 
@@ -309,6 +312,12 @@ def make_parser() -> argparse.ArgumentParser:
         "--dockerfile-context",
         metavar="DIR",
         help="with --dockerfile-inputs, the folder the build context starts from (default: the Dockerfile's folder)",
+    )
+    p.add_argument(
+        "--dockerfile-target",
+        metavar="STAGE",
+        help="with --dockerfile, read the stage that docker build --target STAGE builds instead of the last one "
+        "(nothing after it is read)",
     )
     p.add_argument(
         "--build-arg",
@@ -1208,9 +1217,11 @@ def report_json(
     dockerfile_packages: list[dict[str, object]] | None = None,
     directory_inputs: list[dict[str, object]] | None = None,
     image_unread: bool = False,
+    dockerfile_stage: tuple[str | None] | None = None,
     from_log_notes: list[dict[str, str]] | None = None,
     lockdown_plan: dict[str, object] | None = None,
     tracker_urls: dict[int, str] | None = None,
+    github: dict[str, object] | None = None,
 ) -> str:
     multi_py = len({t.python for t in targets}) > 1
     gaps = [r for r in rows if not r.ok]
@@ -1341,6 +1352,8 @@ def report_json(
     if fix_cells is not None:  # --fix: how many gap cells an upgrade, a gap wheel or nothing fixes
         report["fix_summary"] = fix.counts(fix_cells)
         report["fix_commands"] = fix.commands_json(fix_cells, multi_py)
+    if dockerfile_stage is not None:  # --dockerfile: the --dockerfile-target stage read, or null for the last one
+        report["dockerfile_stage"] = dockerfile_stage[0]
     if dockerfile_inputs is not None:
         report["dockerfile_inputs"] = dockerfile_inputs
     if dockerfile_notes:
@@ -1355,6 +1368,10 @@ def report_json(
         report["from_log_notes"] = from_log_notes
     if lockdown_plan is not None:  # --lockdown: the settings, and what they allow or can't
         report["lockdown"] = lockdown_plan
+    if github is not None:  # gh:OWNER/NAME: the repository, the commit read and the files fetched from its root
+        report["github"] = github
+        for entry in directory_inputs or []:  # the folder was a temporary one, gone by now
+            entry["directory"] = f"gh:{github['repo']}@{github['commit']}"
     return json.dumps(report, indent=2)
 
 
@@ -2403,6 +2420,21 @@ def gap_wheel_fills(
     return fills
 
 
+def _dockerfile_exclude_newer(source: Source, value: str | None) -> None:
+    """--dockerfile-inputs: give the packages of a source a `uv pip install --exclude-newer VALUE` line installs uv's
+    upload cutoff (#643). uv reads a date in the build's time zone, which wheelgap doesn't know: such a cutoff gets the
+    earliest and latest it can be (cutoff.zone_window). A duration counts back from now, with the usual note."""
+    if value is None:
+        return
+    window = upload_cutoffs.zone_window(value)
+    cutoff = window[0] if window else upload_cutoffs.parse_cutoff(value)
+    for package in source.packages:
+        package.exclude_newer = cutoff
+        package.exclude_newer_until = window[1] if window else None
+    if upload_cutoffs.is_duration(value):
+        source.exclude_newer_durations.append(f'exclude-newer = "{value}" is {upload_cutoffs.describe(cutoff)}')
+
+
 def main(argv: list[str] | None = None, *, project: Path | None = None) -> int:
     """The command line. `project`: the folder whose pyproject.toml and .python-version apply when no input names one
     (the MCP server's check_dist passes the dist folder's project, not the server's working directory)."""
@@ -2433,8 +2465,9 @@ def main(argv: list[str] | None = None, *, project: Path | None = None) -> int:
         return _main(argv, project)
 
 
-# Flags that change the output or the exit code, not the check the checker page would rerun.
-SHARE_OUTPUT_FLAGS = ("--json", "--markdown", "--exit-zero")
+# Flags that change the output or the exit code, not the check the checker page would rerun. --fix only adds each
+# gap's way out, which the page's Fix column gives too.
+SHARE_OUTPUT_FLAGS = ("--json", "--markdown", "--exit-zero", "--fix")
 
 
 def share_run(argv: list[str], project: Path | None) -> int:
@@ -2534,11 +2567,70 @@ def _main(argv: list[str], project: Path | None = None) -> int:
             "wheelgap: note: reading ./diff as an input; for the comparison, run python -m wheelgap.diff",
             file=sys.stderr,
         )
+    # `wheelgap init [DIR]`: the config and the CI workflow (init.py), the same way, unless a file or folder here is
+    # called init.
+    if argv[:1] == ["init"] and not Path("init").exists():
+        from .init import main as init_main
+
+        return init_main(argv[1:])
     # `wheelgap lockdown ...`: --lockdown, the same way, unless a file or folder here is called lockdown.
     if argv[:1] == ["lockdown"] and not Path("lockdown").exists():
         argv = [*argv[1:], "--lockdown"]
     parser = make_parser()
     args = parser.parse_args(argv)
+    if any(ghrepo.is_spec(item) for item in args.inputs):
+        return github_run(parser, args, project)
+    return _check(parser, args, project)
+
+
+def github_run(parser: argparse.ArgumentParser, args: argparse.Namespace, project: Path | None) -> int:
+    """`wheelgap gh:OWNER/NAME[@REF]`: fetch the root files `wheelgap DIR` reads into a temporary folder (ghrepo.py),
+    check that folder as `wheelgap DIR` would, and remove it."""
+    spec = next(item for item in args.inputs if ghrepo.is_spec(item))
+    if len(args.inputs) > 1:
+        parser.error(f"{spec} is checked on its own: pass no other input with it")
+    given = [
+        flag
+        for flag, used in (
+            ("--offline", args.offline),
+            ("--dist", bool(args.dist)),
+            ("--dockerfile", args.dockerfile),
+            ("--from-log", args.from_log is not None),
+            ("--suggest-targets", args.suggest_targets is not None),
+            ("--list-targets", args.list_targets),
+            ("--write", args.write),
+        )
+        if used
+    ]
+    if given:
+        why = " (it sends no request, and gh: reads the repository from GitHub)" if given[0] == "--offline" else ""
+        parser.error(f"{spec} can't be used with {', '.join(given)}{why}")
+    try:
+        ghrepo.parse(spec)
+    except ghrepo.GitHubError as e:
+        parser.error(str(e))
+    with tempfile.TemporaryDirectory(prefix="wheelgap-gh-") as folder:
+        root = Path(folder) / "repo"
+        try:
+            with search_ceiling(root):
+                fetched = ghrepo.fetch(spec, root)
+        except ghrepo.GitHubError as e:
+            print(f"wheelgap: error: {e}", file=sys.stderr)
+            return input_error_json(e) if args.json else 2
+        # Always said, --quiet or not: it is what the answer is about.
+        print(
+            f"wheelgap: note: {spec}: {fetched.repo} at commit {fetched.commit} ({fetched.ref}); "
+            f"fetched {', '.join(fetched.files)}",
+            file=sys.stderr,
+        )
+        args.inputs = [str(root)]
+        args.github = fetched.json()
+        # Nothing above the folder is the repository's, so no search for settings goes past it.
+        with contextlib.redirect_stderr(ghrepo.Relabel(sys.stderr, root)), search_ceiling(root):
+            return _check(parser, args, project)
+
+
+def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: Path | None) -> int:
     if args.json and args.markdown:
         parser.error("--json and --markdown can't be used together")
     if args.lockdown and args.markdown:
@@ -2658,6 +2750,12 @@ def _main(argv: list[str], project: Path | None = None) -> int:
         build_args[name] = value  # a later one wins, as in docker build
     if build_args and not args.dockerfile:
         parser.error("--build-arg only sets the ARGs of --dockerfile; pass --dockerfile too")
+    if args.dockerfile_target is not None:
+        if not args.dockerfile:
+            parser.error("--dockerfile-target picks a stage of --dockerfile; pass --dockerfile too")
+        # An empty STAGE (an unset variable in a script) must not quietly mean the last stage.
+        if not args.dockerfile_target.strip():
+            parser.error("--dockerfile-target: STAGE is empty; pass a stage name, as docker build --target takes it")
     if args.suggest and not args.explain:
         parser.error("--suggest only adds to --explain; pass --explain too")
     if args.write_constraints is not None and not (
@@ -2730,7 +2828,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                 f"--dockerfile {args.dockerfile}: is a folder; pass the Dockerfile in it, e.g. {example}"
             )
         try:
-            image = read_dockerfile(path, build_args)
+            image = read_dockerfile(path, build_args, args.dockerfile_target)
         except HeredocSyntaxError as e:
             if args.dockerfile_inputs:
                 # -p and -t don't help --dockerfile-inputs here: say what does, with the line.
@@ -2771,6 +2869,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                 uv_syncs=uv_syncs,
                 report=inputs_report,
                 pythons=docker_pythons or ([image.python_spec] if image is not None else None),
+                target=args.dockerfile_target,
             )
             args.inputs = [str(requirements) for _, requirements in installs]
         if args.clear_cache:
@@ -2840,6 +2939,14 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                     at = args.dockerfile if entry["line"] is None else f"{args.dockerfile}:{entry['line']}"
                     print(f"wheelgap: note: {at}: {entry['message']}", file=sys.stderr)
                 dockerfile_notes += notes
+            if not quiet and args.dockerfile_target is not None:
+                read_from = image if image is not None else unknown_image
+                stage_line = read_from.stage_line if read_from is not None else None
+                at = f" (line {stage_line})" if stage_line else ""
+                print(
+                    f"wheelgap: note: {args.dockerfile}: checked stage {args.dockerfile_target.lower()}{at}",
+                    file=sys.stderr,
+                )
             if not quiet:
                 for install_line, requirements in installs:
                     if (install_line, requirements) in uv_syncs:
@@ -3132,6 +3239,8 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                 )
                 pytorch_listings: dict[str, frozenset[str] | None] = {}  # #958: each index's names
                 for source in sources:
+                    if source.path is not None:
+                        _dockerfile_exclude_newer(source, inputs_report.exclude_newer.get(source.path))
                     if source.path is not None and source.path in inputs_report.projects:
                         # `pip install .[dev]`: the extras the project provides that its install lines ask for.
                         select_pyproject_extras(source, inputs_report.projects[source.path], False)
@@ -3148,8 +3257,8 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                         )
                     if source.path in inputs_report.mirror_files:
                         drop_mirror_index_options(source)
-                for (named_line, named_texts, by_uv), line_files in zip(
-                    inputs_report.named, inputs_report.named_files, strict=True
+                for (named_line, named_texts, by_uv), line_files, named_cutoff in zip(
+                    inputs_report.named, inputs_report.named_files, inputs_report.named_exclude_newer, strict=True
                 ):
                     named_label = f"{args.dockerfile}:{named_line}"
                     if line_files:  # the line's -r files set options for the names too, as pip reads them
@@ -3172,6 +3281,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                         )
                     if any(file in inputs_report.mirror_files for file in line_files):
                         drop_mirror_index_options(named)
+                    _dockerfile_exclude_newer(named, named_cutoff)
                     sources.append(named)
                     if by_uv:
                         uv_named.add(id(named))
@@ -3602,7 +3712,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
     # --dockerfile-inputs: a requirements file that `RUN uv pip install` installs follows uv's rules, not pip's, as
     # a uv.lock checked with --online does just above: uv checks only the lower bound of a file's Requires-Python,
     # so it installs a pin pip refuses (uv 0.13.1 installs sktime==0.20.0, Requires-Python <3.12,>=3.8, on Python
-    # 3.13; pip finds no matching distribution). Every requirement in such a file is pinned (dockerfile_requirements).
+    # 3.13; pip finds no matching distribution). A range there is picked by uv's rule too (pypi._uv_range_pick).
     for source, needed in zip(sources, needed_by_source, strict=True):
         if source.path in uv_files or id(source) in uv_named:
             restore_uv_python_files(needed, pythons)
@@ -4125,6 +4235,9 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                     for line, requirements, by_uv in inputs_report.named
                 ],
                 image_unread=bool(args.dockerfile_inputs) and unknown_image is not None,
+                dockerfile_stage=(args.dockerfile_target and args.dockerfile_target.lower(),)
+                if args.dockerfile
+                else None,
                 directory_inputs=directory_inputs_json(sources),
                 from_log_notes=from_log_notes if args.from_log is not None else None,
                 lockdown_plan=None
@@ -4133,6 +4246,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                     lockdown_plan, len({t.python for t in targets}) > 1, fix_cells, args.lockdown_format
                 ),
                 tracker_urls=tracker_urls,
+                github=getattr(args, "github", None),
             )
         )
         return code

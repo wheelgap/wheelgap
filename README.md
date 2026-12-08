@@ -120,6 +120,9 @@ wheelgap pixi.lock --environment test -p 3.13 -t linux-x86_64,macos-arm64
 # No lockfile? Check packages directly (latest version, or pin one)
 wheelgap psycopg2 uvloop numpy==2.3.4 -t windows,win-arm64
 
+# Someone else's project, straight from GitHub, at a branch, tag or commit (after 0.19.0)
+wheelgap gh:ray-project/ray -p 3.15
+
 # ...and everything they install too, with the path to each gap
 wheelgap mcp==2.3.0 --deps -t win-arm64 --explain
 
@@ -144,6 +147,9 @@ wheelgap --dockerfile Dockerfile --dockerfile-inputs
 
 # ...built with `docker build -f docker/Dockerfile .`? Name the build context too
 wheelgap --dockerfile docker/Dockerfile --dockerfile-inputs --dockerfile-context .
+
+# ...built with `docker build --target runtime`? Read that stage instead of the last one
+wheelgap --dockerfile Dockerfile --dockerfile-target runtime --dockerfile-inputs
 
 # Machine-readable, for scripts and CI
 wheelgap --json > wheelgap.json
@@ -197,7 +203,7 @@ The docs cover [inputs and dependency selection](https://wheelgap.github.io/whee
 
 Installing a package from source runs that package's own build code on your machine, the way an npm install script does. pnpm now refuses those scripts unless you allow them; uv and pip can refuse to build too (uv's `no-build`, pip's `--only-binary :all:`), but turning that on breaks any install that needs a build somewhere you ship. `wheelgap lockdown` works out which packages really have to build on your targets and prints the settings that refuse every other build (the example at the top).
 
-For a requirements file it prints `--only-binary :all:` and the `--no-binary` lines, in the order pip needs. Add `--write` to apply a complete plan: to a uv project's local settings file, or to the requirements file (its `.in` source, if pip-compile generates it). A package with a wheel on some of your targets and a build on others can't be let through exactly, so it's named with `--fix`'s way out instead. `--lockdown-format env` (or `dockerfile`) prints a uv plan as environment variables for a CI job or a Dockerfile instead. Once the settings are in, `wheelgap --fail-on missing` in CI fails any change that adds an index package needing a build. A wheel-only install stops build code from running at install; it doesn't make a package safe. [Details](https://wheelgap.github.io/wheelgap/cli/#lockdown).
+For a requirements file it prints `--only-binary :all:` and the `--no-binary` lines, in the order pip needs; for a `poetry.lock`, the `installer.only-binary` and `installer.no-binary` keys for `poetry.toml` (Poetry 2.2.0 or later); for a `pylock.toml`, the same pip options on the install command (pip 26.3 or later). Add `--write` to apply a complete plan: to a uv project's local settings file, or to the requirements file (its `.in` source, if pip-compile generates it). A package with a wheel on some of your targets and a build on others can't be let through exactly, so it's named with `--fix`'s way out instead. `--lockdown-format env` (or `dockerfile`) prints a uv plan as environment variables for a CI job or a Dockerfile instead. Once the settings are in, `wheelgap --fail-on missing` in CI fails any change that adds an index package needing a build. A wheel-only install stops build code from running at install; it doesn't make a package safe. [Details](https://wheelgap.github.io/wheelgap/cli/#lockdown).
 
 ## Targets
 
@@ -207,7 +213,9 @@ Python versions take a trailing `t` for free-threaded builds (`3.14t`). Use `-p 
 
 ## In CI (GitHub Action)
 
-Copy this workflow as it is; it works in public and private repositories:
+**After 0.19.0:** `uvx wheelgap@latest init` writes this workflow and a `[tool.wheelgap]` table for you, from the Pythons and platforms your CI and Dockerfiles already name; it shows both and asks first, and never changes a file that's already there ([`wheelgap init`](https://wheelgap.github.io/wheelgap/cli/#init)).
+
+Or copy this workflow as it is; it works in public and private repositories:
 
 ```yaml
 # .github/workflows/wheelgap.yml
@@ -281,7 +289,7 @@ wheelgap ships a **`check-wheels` skill** that teaches coding agents to run it, 
 
 **In your project's `AGENTS.md`:** a [copy-paste block](docs/agents.md#for-your-projects-agentsmd) tells Codex, Copilot's coding agent, Cursor, Jules, Amp and other agents that read `AGENTS.md` to run wheelgap when they change dependencies, with nothing to install but uv.
 
-**As an MCP server:** `wheelgap-mcp` lets any agent that speaks the [Model Context Protocol](https://modelcontextprotocol.io/) call wheelgap as a tool, with read-only `check_package`, `check_lockfile`, `check_dockerfile`, `check_dist`, `diff_lockfiles`, `explain_install_failure`, `suggest_targets` and `list_targets` tools. For Claude Code:
+**As an MCP server:** `wheelgap-mcp` lets any agent that speaks the [Model Context Protocol](https://modelcontextprotocol.io/) call wheelgap as a tool, with read-only `check_project`, `check_package`, `check_lockfile`, `lockdown`, `check_dockerfile`, `check_dist`, `diff_lockfiles`, `explain_install_failure`, `suggest_targets` and `list_targets` tools. For Claude Code:
 
 ```bash
 claude mcp add wheelgap -- uvx --from wheelgap wheelgap-mcp

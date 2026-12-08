@@ -740,76 +740,28 @@ def test_classify_uv_range_rejects_bad_plans(returncode, stdout, stderr):
         (0, "2.34.2", "2.32.5", "wheel", None, "disagree", 1),
         (0, "2.34.2", "2.34.2", "missing", None, "disagree", 1),
         (0, "2.34.2", None, "unknown", "offline", "error", 2),
+        # #643: wheelgap follows uv's pick past a Requires-Python upper bound, so it's compared like any other.
+        (1, "0.20.1", "0.20.1", "wheel", None, "match", 0),
+        (1, "0.20.1", "0.1.0", "wheel", None, "disagree", 1),
+        # The refusal wheelgap used to give is no longer an expected one.
         (
             1,
             "0.20.1",
             None,
             "unknown",
             "Requires-Python: uv may install sktime 0.20.1, whose Requires-Python leaves out 3.13; "
-            "pip would install 0.20.0",
-            "expected refusal",
-            0,
-        ),
-        (
-            1,
-            "0.20.1",
-            None,
-            "unknown",
-            "Requires-Python: pip and uv select 0.20.1, but uv admits additional files for Python 3.13",
-            "expected refusal",
-            0,
-        ),
-        (
-            1,
-            "0.20.1",
-            None,
-            "unknown",
-            "Requires-Python: uv may install Sktime 0.20.1, whose Requires-Python leaves out 3.13; "
-            "pip would install 0.20.0",
-            "expected refusal",
-            0,
-        ),
-        # A version that merely starts with uv's pick is still a different release.
-        (
-            1,
-            "0.20.1",
-            None,
-            "unknown",
-            "Requires-Python: uv may install sktime 0.20.10, whose Requires-Python leaves out 3.13; "
-            "pip would install 0.20.0",
-            "disagree",
-            1,
-        ),
-        (
-            1,
-            "0.20.1",
-            None,
-            "unknown",
-            "Requires-Python: pip and uv select 0.20.0, but uv admits additional files for Python 3.13",
-            "disagree",
-            1,
-        ),
-        (
-            1,
-            "0.20.1",
-            None,
-            "unknown",
-            "Requires-Python: uv may install sktime 0.20.0, whose Requires-Python leaves out 3.13; "
-            "pip would install 0.20.0",
-            "disagree",
-            1,
-        ),
-        (
-            1,
-            "0.20.1",
-            None,
-            "unknown",
-            "Requires-Python: uv picks a different release",
-            "disagree",
-            1,
+            "pip would install 0.1.0",
+            "error",
+            2,
         ),
         (1, "0.20.1", None, "unknown", "connection timed out", "error", 2),
-        (2, "4.2.30", None, "unknown", "specifier explicitly names a pre-release", "expected refusal", 0),
+        # #643: wheelgap follows uv's final-release-first pick, so it's compared like any other.
+        (2, "4.2.30", "4.2.30", "wheel", None, "match", 0),
+        (2, "4.2.30", "5.0rc1", "wheel", None, "disagree", 1),
+        (2, "4.2.30", None, "unknown", "specifier explicitly names a pre-release", "error", 2),
+        # #643: uv's exclude-newer is given to uv and written on the Dockerfile's line alike.
+        (4, "2.32.2", "2.32.2", "wheel", None, "match", 0),
+        (4, "2.32.2", "2.32.3", "wheel", None, "disagree", 1),
         (
             3,
             "2.2.2",
@@ -861,11 +813,14 @@ def test_check_uv_range(case_index, selected, version, status, reason, expected,
             assert cmd[cmd.index("--python-version") + 1] == case.python
             assert cmd[cmd.index("--python-platform") + 1] == script.uv_platform(case.target)
             assert cmd[-1] == case.requirement
+            if case.exclude_newer:
+                assert cmd[-3:-1] == ["--exclude-newer", case.exclude_newer]
             return subprocess.CompletedProcess(cmd, 0, "", f"Would install 1 package\n + {name}=={selected}\n")
         assert cmd[:3] == [sys.executable, "-m", "wheelgap"]
         assert cmd[-2:] == ["-t", case.platform]
         dockerfile = Path(cmd[cmd.index("--dockerfile") + 1])
-        assert f'RUN uv pip install --system "{case.requirement}"' in dockerfile.read_text(encoding="utf-8")
+        flags = f"--exclude-newer {case.exclude_newer} " if case.exclude_newer else ""
+        assert f'RUN uv pip install --system {flags}"{case.requirement}"' in dockerfile.read_text(encoding="utf-8")
         row = {
             "name": name,
             "version": version,
