@@ -273,9 +273,9 @@ rpds-py 0.27.0 on musl-armv7l: ● source
   compiler comes with a C/C++ compiler, since f2py's wrappers are C; `--explain` isn't needed for this). scipy also
   gets `a BLAS/LAPACK library`, which no file in its sdist proves (it picks the library from a Meson option) but its
   [build docs](https://github.com/scipy/scipy/blob/1ee04f3df45797f4dd61d74dd55e2807df1324d9/doc/source/dev/building/system_level.rst)
-  name: `libopenblas-dev liblapack-dev pkg-config` on Debian or Ubuntu, `openblas-dev pkgconf` on Alpine, and nothing
-  on RHEL or Amazon Linux, where `openblas-devel` is in CodeReady Linux Builder (PowerTools on RHEL 8), which a fresh
-  image doesn't enable:
+  name: `libopenblas-dev liblapack-dev pkg-config` on Debian or Ubuntu and `openblas-dev pkgconf` on Alpine. On RHEL
+  or Amazon Linux no package is named, because `openblas-devel` is in CodeReady Linux Builder (PowerTools on RHEL 8),
+  which a fresh image doesn't enable, and the line says so instead of the usual closing clause:
 
   ```text
   No fix yet:

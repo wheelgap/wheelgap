@@ -2114,9 +2114,19 @@ BUILD_TOOLS_AND_BLAS = (
     "libxslt for lxml) aren't named"
 )
 
+# The same, where the package needs a BLAS/LAPACK library (scipy) but the distro has no command for it that works in a
+# fresh image (RHEL and Amazon Linux: openblas-devel is in CodeReady Linux Builder, PowerTools on RHEL 8).
+BUILD_TOOLS_BLAS_UNNAMED = (
+    "these are build tools only: it also needs a BLAS/LAPACK library, which isn't named here because openblas-devel "
+    "is in CodeReady Linux Builder (PowerTools on RHEL 8), which a fresh image doesn't enable; other libraries the "
+    "package links against (e.g. libxml2 and libxslt for lxml) aren't named either"
+)
+
 
 def build_clause(packages: SystemPackages) -> str:
     """What a build_packages answer leaves out."""
+    if BLAS in packages.unnamed:
+        return BUILD_TOOLS_BLAS_UNNAMED
     return BUILD_TOOLS_AND_BLAS if BLAS in packages.needs else BUILD_TOOLS_ONLY
 
 

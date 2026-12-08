@@ -1452,6 +1452,8 @@ def test_system_packages_blas_for_scipy(name, targets, command, needs):
     (target,) = targets
     found = build.system_packages(MESON_FORTRAN, target, name)
     assert found is not None and (found.command, found.needs) == (command, needs)
+    # Where scipy's library isn't named (RHEL), the answer says it's needed all the same.
+    assert found.unnamed == ((build.BLAS,) if name == "scipy" and targets is RHEL8 else ())
 
 
 def test_no_system_packages_for_scipy_off_linux():
@@ -2441,12 +2443,16 @@ def test_fix_names_blas_for_a_package_links_names(capsys, tmp_path, fake_pypi, f
         "distro_python": ["python3-dev"],
     }
 
-    # RHEL gets the compiler only, and the usual wording, since no library is named there.
+    # RHEL gets the compiler only, and the line says the library is needed but not named there, and why.
     _, out, _ = run(capsys, lock, *FIX_TARGETS, "--distro", "rhel-9", "--build-info")
     assert (
         "    to build it from source on linux-x86_64, it needs at least a C/C++ compiler: dnf install -y gcc "
-        f"gcc-c++ make on RHEL or Amazon Linux (and python3.13-devel with the distro's own Python); {TOOLS_ONLY}"
+        "gcc-c++ make on RHEL or Amazon Linux (and python3.13-devel with the distro's own Python); these are build "
+        "tools only: it also needs a BLAS/LAPACK library, which isn't named here because openblas-devel is in "
+        "CodeReady Linux Builder (PowerTools on RHEL 8), which a fresh image doesn't enable; other libraries the "
+        "package links against (e.g. libxml2 and libxslt for lxml) aren't named either"
     ) in out
+    assert TOOLS_ONLY not in out
 
 
 def test_cache_roundtrip_fortran():

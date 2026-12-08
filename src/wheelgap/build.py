@@ -291,6 +291,9 @@ class SystemPackages:
     needs: tuple[str, ...]  # RUST, CMAKE, COMPILER, FORTRAN, BLAS, in that order
     # Also needed with the distro's own Python (not with the python:* images, which have the headers): Python.h
     distro_python: tuple[str, ...] = ()
+    # A library LINKS names for the package that this distro has no fresh-image command for (BLAS on RHEL), so the
+    # line can say it's needed but not named, rather than leave it out unsaid.
+    unnamed: tuple[str, ...] = ()
 
 
 # glibc floors read as RHEL 8 / RHEL 9 and their rebuilds (Rocky, Alma) or Amazon Linux 2023 (dnf), rather than Debian
@@ -370,8 +373,11 @@ def system_packages(info: BuildInfo, target: Target, name: str = "") -> SystemPa
     found = {NEEDS.get(canonicalize_name(r.name)) for r in requires_for(info, [target])}
     if info.fortran:  # and a C compiler: f2py's wrappers are C, and Alpine's gfortran doesn't bring musl-dev
         found |= {FORTRAN} if CMAKE in found else {FORTRAN, COMPILER}
+    unnamed: tuple[str, ...] = ()
     if (link := LINKS.get(canonicalize_name(name))) in by_need:
         found.add(link)
+    elif link is not None:
+        unnamed = (link,)
     needs = tuple(need for need in (RUST, CMAKE, COMPILER, FORTRAN, BLAS) if need in found)
     if not needs:
         return None
@@ -380,7 +386,7 @@ def system_packages(info: BuildInfo, target: Target, name: str = "") -> SystemPa
         distro_python = (_dnf_python_headers(target),)
     # Always the headers: a Rust build can compile C through cffi as well (cryptography requires maturin and cffi,
     # and its install docs list python3-dev / python3-devel), and which ones don't isn't proven. Extra for PyO3 alone.
-    return SystemPackages(distro, f"{command} {' '.join(packages)}", packages, needs, distro_python)
+    return SystemPackages(distro, f"{command} {' '.join(packages)}", packages, needs, distro_python, unnamed)
 
 
 def _sdist(pkg: Package) -> str | None:
