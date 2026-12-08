@@ -2210,6 +2210,28 @@ def test_fix_private_package_gets_no_upgrade_lookup(capsys, fake_pypi, gap_wheel
     ) in out
 
 
+@pytest.mark.parametrize(
+    ("entry", "looked_up"),
+    [
+        # pdm lock --static-urls: the files are PyPI's own, so the name may go to pypi.org (#702).
+        ('{url = "https://files.pythonhosted.org/packages/aa/bb/fixme-1.0.tar.gz", hash = "sha256:00"}', True),
+        ('{url = "https://pkgs.example.com/files/fixme-1.0.tar.gz", hash = "sha256:00"}', False),
+        ('{file = "fixme-1.0.tar.gz", hash = "sha256:00"}', False),  # PDM's default: a name and nothing else
+    ],
+)
+def test_fix_pdm_lock_upgrade_lookup_by_its_file_urls(capsys, fake_pypi, gap_wheels, tmp_path, entry, looked_up):
+    (tmp_path / "pdm.lock").write_text(
+        '[metadata]\ngroups = ["default"]\nstrategy = ["cross_platform", "static_urls"]\n\n'
+        f'[[package]]\nname = "fixme"\nversion = "1.0"\nrequires_python = ">=3.9"\nfiles = [{entry}]\n',
+        encoding="utf-8",
+    )
+    code, out, _ = run(capsys, str(tmp_path / "pdm.lock"), "-p", "3.14t", "-t", "win-arm64", "--fix")
+    assert code == 1
+    assert bool([url for url in fake_pypi if url.endswith("/fixme/json")]) is looked_up
+    assert ("Run pdm update fixme for pdm.lock" in out) is looked_up
+    assert ("Newer releases of fixme weren't looked up" in out) is not looked_up
+
+
 def test_fix_with_another_index_makes_no_upgrade_lookup(capsys, fake_pypi, fake_simple, gap_wheels):
     code, out, _ = run(capsys, "fixme==1.0", *BOTH_WINDOWS, "--fix", "--index-url", "https://pkgs.example.com/simple")
     assert code == 1 and not fake_pypi and "->" not in out
