@@ -31,7 +31,7 @@ uv run --group dev pytest
 | `sources.py` | Reads inputs: `uv.lock`, `pylock.toml`, `poetry.lock`, `pdm.lock`, `Pipfile.lock`, `pixi.lock` (with a strict reader for the YAML subset pixi writes), requirements files, conda `environment.yml` files (their `pip:` list, through that YAML reader's `comments=True` mode) |
 | `targets.py` | Targets (Python × platform) and the wheel tags each accepts |
 | `check.py` | The status per package and target (`wheel`, `source`, `missing`, `unknown`, `n/a`, `bundled`) and `--explain` reasons |
-| `pypi.py` | The only HTTP client (`fetch_json`: retries, https-only redirects; `fetch_sdist_pyproject` reads an sdist's `pyproject.toml` as pip would) and the PyPI lookups (`fill`, `fill_all`, `recheck_lock`) |
+| `pypi.py` | The only HTTP client (`fetch_json`: retries, https-only redirects; `fetch_sdist_pyproject` reads an sdist's `pyproject.toml` as pip would; `fetch_github_*` for `gh:` inputs, without a token) and the PyPI lookups (`fill`, `fill_all`, `recheck_lock`) |
 | `cache.py` | The 24-hour on-disk cache of pinned PyPI lookups, `--conda-forge` and `--piwheels` lookups, the tracker's notes and its package list (for the report's tracker links), `--build-info` answers, and the `--fix` gap wheel list for an hour (`--no-cache` and `--online` skip it) |
 | `build.py` | `--explain --build-info`: what a `source` build needs, from the `[build-system]` table of the sdist's `pyproject.toml` (read with `pypi.fetch_sdist_pyproject`) |
 | `dockerfile.py` | `--dockerfile`: reads the final stage's image and platform the way Docker/BuildKit does |
@@ -47,6 +47,7 @@ uv run --group dev pytest
 | `github.py` | `--github-annotations`: GitHub Actions `::error`/`::warning` lines, and each package's line in its input file |
 | `logsafe.py` | Keeps input text from running as a GitHub Actions workflow command: the CLI's and `diff`'s stdout and stderr go through `CommandGuard`; `redact` hides credentials (a URL's userinfo, `--config-setting` values, `*_TOKEN=`...) in input text a message quotes, and `DockerfileError` and `SourceError` apply it themselves |
 | `scan.py` | `python -m wheelgap.scan`: the data behind the [coverage tracker](https://wheelgap.github.io/tracker/) |
+| `ghrepo.py` | `gh:OWNER/NAME[@REF]`: a public GitHub repository's root files that `wheelgap DIR` reads, fetched at one commit (through `pypi.fetch_github_*`, no token) into a temporary folder that is then checked as a directory; refuses what the root alone can't answer |
 | `init.py` | `wheelgap init` (dispatched from `cli.py`): appends `[tool.wheelgap]` to `pyproject.toml` as text and creates `.github/workflows/wheelgap.yml`, from the input `wheelgap DIR` reads and `--suggest-targets`'s Pythons and platforms; never changes an existing file or table |
 | `diff.py` | `python -m wheelgap.diff OLD NEW`: packages that got worse between two lockfiles, and new packages with gaps |
 | `mcp.py` | `wheelgap-mcp` / `python -m wheelgap.mcp` / `wheelgap mcp` (dispatched from `cli.py`): an MCP server over stdio (stdlib JSON-RPC, no MCP SDK) with `check_project`, `check_package`, `check_lockfile`, `lockdown`, `check_dockerfile`, `check_dist`, `diff_lockfiles`, `explain_install_failure`, `suggest_targets` and `list_targets` tools |

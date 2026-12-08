@@ -10,7 +10,8 @@ import shlex
 import subprocess
 import tomllib
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from fnmatch import fnmatchcase
@@ -683,6 +684,33 @@ def tool_table(data: dict, path: Path | str) -> dict:
     return tool
 
 
+# gh:OWNER/NAME (ghrepo.py) checks a temporary folder that stands for the repository's checkout. The folders above it
+# are this machine's, not the repository's, so the searches that go on past a checkout's root (uv's settings and
+# workspace discovery) stop at it instead of reading files out there. A plain global, not a ContextVar: lookups that
+# run in worker threads must see it too.
+_CEILING: tuple[Path, ...] = ()
+
+
+@contextmanager
+def search_ceiling(root: Path) -> Iterator[None]:
+    """While in this block, nothing above `root` is searched for settings or a workspace."""
+    global _CEILING
+    before = _CEILING
+    _CEILING = (Path(os.path.normpath(root.absolute())), root.resolve())
+    try:
+        yield
+    finally:
+        _CEILING = before
+
+
+def _up_from(folder: Path) -> list[Path]:
+    """`folder` and the folders above it, as far as a search may go (see _CEILING)."""
+    folders = [folder, *folder.parents]
+    if not _CEILING:
+        return folders
+    return [d for d in folders if any(d == c or c in d.parents for c in _CEILING)]
+
+
 # The shared reader of the uv settings uv applies to an input (#810, #811, #812): a project's uv.lock, a script's
 # lock, a pyproject.toml and a script all go through _find_uv_settings and _uv_build_policy, and a pyproject.toml
 # or script's requirements through UvRules.apply as well.
@@ -731,7 +759,7 @@ def _find_uv_settings(folder: Path, own: Path | None = None) -> tuple[Path, dict
     each folder from it up to the filesystem root, its uv.toml, else a pyproject.toml with a [tool.uv] table. uv
     skips a pyproject.toml without one, and one it can't read (`own`, the input's own pyproject.toml, is an error
     instead), and it doesn't stop at a repository root."""
-    for directory in (folder, *folder.parents):
+    for directory in _up_from(folder):
         for name in ("uv.toml", "pyproject.toml"):
             config = directory / name
             if config.is_file() and (settings := _uv_settings_file(config, strict=config == own)) is not None:
@@ -743,7 +771,7 @@ def _refuse_unparseable_workspace_parent(folder: Path, what: Path) -> None:
     """uv sync and uv lock look for a project's workspace through the first pyproject.toml in a folder above it, and
     stop with an error when that one can't be parsed (uv 0.13.1: "Failed to parse"), past a repository root too.
     Settings discovery only warns about it, but the project can't be synced, so refuse rather than answer."""
-    for directory in folder.parents:
+    for directory in _up_from(folder)[1:]:
         candidate = directory / "pyproject.toml"
         if candidate.is_file():
             try:
@@ -2215,7 +2243,7 @@ def _workspace_root(path: Path, data: dict) -> tuple[Path, dict, bool] | None:
     if not isinstance(data.get("project"), dict) or "workspace" in uv or uv.get("managed") is False:
         return None  # a workspace root itself, or a file uv doesn't treat as a workspace project
     project = Path(os.path.normpath(path.absolute())).parent
-    for directory in project.parents:
+    for directory in _up_from(project)[1:]:
         if (root := directory / "pyproject.toml").is_file():
             try:
                 root_data = tomllib.loads(root.read_text(encoding="utf-8-sig"))

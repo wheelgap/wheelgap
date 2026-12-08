@@ -8,7 +8,8 @@ wheelgap init [DIR] [-p VER] [-t PLATFORM] [--yes | --dry-run]
 ```
 
 `INPUT` is a lockfile, a requirements file, a `pyproject.toml`, a script with a `# /// script` block (PEP 723), a
-directory, or package specs such as `numpy==2.3.4` (default: the current directory). See [Inputs](inputs.md).
+directory, a public GitHub repository as `gh:OWNER/NAME[@REF]` (**after 0.19.0**), or package specs such as
+`numpy==2.3.4` (default: the current directory). See [Inputs](inputs.md).
 
 Flags that take a list (`-p`, `-t`, `--extra`, `--group`, `--only-group`, `--ignore`, `--advisory`)
 can be repeated; `-p`, `-t`, `--ignore` and `--advisory` also take comma-separated values. Flags win over

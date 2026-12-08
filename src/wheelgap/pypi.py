@@ -340,6 +340,38 @@ def fetch_pytorch_listing(index: str, timeout: float = 10.0, deadline: float | N
     )
 
 
+# gh:OWNER/NAME (#966): a public GitHub repository, read without a token. GitHub's REST API answers for the repository,
+# the commit a ref names and the root's file list (a few requests against the unauthenticated limit of 60 an hour), and
+# raw.githubusercontent.com serves the files themselves at that commit. No Authorization header is ever sent.
+GITHUB_API = "https://api.github.com"
+GITHUB_RAW = "https://raw.githubusercontent.com"
+GITHUB_JSON_MAX_BYTES = 4 * 1024 * 1024  # a root listing is a few kilobytes
+GITHUB_FILE_MAX_BYTES = 16 * 1024 * 1024  # one file
+
+
+def fetch_github_json(path: str, timeout: float = 20.0) -> object:
+    """GET `{GITHUB_API}{path}` (path starts with /repos/), without a token. Tried twice and capped."""
+    return fetch_json(f"{GITHUB_API}{path}", timeout=timeout, attempts=2, max_bytes=GITHUB_JSON_MAX_BYTES)
+
+
+def fetch_github_commit(repo: str, ref: str, timeout: float = 20.0) -> str:
+    """The commit a branch, tag or commit SHA names in `repo` (OWNER/NAME), as GitHub answers it: the commits API with
+    its sha media type, whose answer is only the commit's SHA (the caller checks it's 40 hex digits)."""
+    url = f"{GITHUB_API}/repos/{repo}/commits/{quote(ref, safe='/')}"
+    headers = {"User-Agent": f"wheelgap/{__version__}", "Accept": "application/vnd.github.sha"}
+    body = _request(urllib.request.Request(url, headers=headers), timeout, 2, lambda resp: _read_capped(resp, 1024))
+    return body.decode("ascii", "replace").strip()
+
+
+def fetch_github_file(repo: str, commit: str, path: str, timeout: float = 30.0) -> bytes:
+    """One file of `repo` at `commit`, byte for byte, from raw.githubusercontent.com. Tried twice, and capped at
+    GITHUB_FILE_MAX_BYTES (ResponseTooLarge)."""
+    url = f"{GITHUB_RAW}/{repo}/{commit}/{quote(path)}"
+    headers = {"User-Agent": f"wheelgap/{__version__}", "Accept-Encoding": "gzip"}
+    req = urllib.request.Request(url, headers=headers)
+    return _request(req, timeout, 2, lambda resp: _read_capped(resp, GITHUB_FILE_MAX_BYTES))
+
+
 def _plain(url: str) -> bool:
     """Printable ASCII with no spaces: nothing a terminal would act on, nothing that splits the line."""
     return url.isascii() and url.isprintable() and " " not in url
