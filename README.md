@@ -286,7 +286,7 @@ wheelgap ships a **`check-wheels` skill** that teaches coding agents to run it, 
 
 **In your project's `AGENTS.md`:** a [copy-paste block](docs/agents.md#for-your-projects-agentsmd) tells Codex, Copilot's coding agent, Cursor, Jules, Amp and other agents that read `AGENTS.md` to run wheelgap when they change dependencies, with nothing to install but uv.
 
-**As an MCP server:** `wheelgap-mcp` lets any agent that speaks the [Model Context Protocol](https://modelcontextprotocol.io/) call wheelgap as a tool, with read-only `check_package`, `check_lockfile`, `check_dockerfile`, `check_dist`, `diff_lockfiles`, `explain_install_failure`, `suggest_targets` and `list_targets` tools. For Claude Code:
+**As an MCP server:** `wheelgap-mcp` lets any agent that speaks the [Model Context Protocol](https://modelcontextprotocol.io/) call wheelgap as a tool, with read-only `check_project`, `check_package`, `check_lockfile`, `lockdown`, `check_dockerfile`, `check_dist`, `diff_lockfiles`, `explain_install_failure`, `suggest_targets` and `list_targets` tools. For Claude Code:
 
 ```bash
 claude mcp add wheelgap -- uvx --from wheelgap wheelgap-mcp

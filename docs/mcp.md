@@ -1,8 +1,8 @@
 # Set up wheelgap-mcp in your agent
 
 `wheelgap-mcp` is wheelgap's [MCP](https://modelcontextprotocol.io/) server. It
-runs over stdio and gives an agent nine read-only tools: `check_project`, `check_package`,
-`check_lockfile`, `check_dockerfile`, `check_dist`, `diff_lockfiles`, `explain_install_failure`,
+runs over stdio and gives an agent ten read-only tools: `check_project`, `check_package`,
+`check_lockfile`, `lockdown`, `check_dockerfile`, `check_dist`, `diff_lockfiles`, `explain_install_failure`,
 `suggest_targets` and `list_targets`. Every
 client below starts it with the same command:
 
@@ -20,7 +20,7 @@ too.
 
 ## Tools
 
-All nine are read-only. Package checks look packages up on PyPI, or on a mirror of PyPI's JSON API set with
+All ten are read-only. Package checks look packages up on PyPI, or on a mirror of PyPI's JSON API set with
 `WHEELGAP_INDEX_URL` in the server's environment (not a `/simple` URL).
 Any tool that looks up packages rejects a `/simple` `WHEELGAP_INDEX_URL`
 before making a lookup; before 0.15.0, `check_package`, `explain_install_failure` and `diff_lockfiles`
@@ -72,6 +72,17 @@ the command line. `list_targets` and `suggest_targets` contact nothing. Like whe
   change, or a check the page can't repeat, such as one with `glibc`, `extras` or `offline`). Finding out asks
   `api.github.com` once, without a token, and only when the check could be shared. The tool descriptions tell the
   agent to offer the link to the user, never to post it itself.
+- `lockdown`: the plan [`wheelgap lockdown PATH --json`](cli.md#lockdown) prints, for a project's `uv.lock` or a
+  requirements file: the settings that stop packages from building from source at install time (uv's `no-build`
+  with `no-binary-package`, or pip's `--only-binary :all:` then `--no-binary` lines), naming only the packages that
+  still have to build. It returns the `lockdown` key of `--lockdown --json` as it is (`complete`, `installer`,
+  `file`, `table`, `shared`, `settings`, `targets`, `allowed`, `split`, `unknown`, `missing`, `direct`, `uncovered`,
+  `narrowed`, and `format` with `format`), plus `path` and `notes`. It takes `check_lockfile`'s arguments except
+  `environment`, `pyodide_lock` and `fix` (it looks up each split package's way out itself unless offline), and
+  `format` (`env` or `dockerfile`, as [`--lockdown-format`](cli.md#lockdown-format)). It never writes: the
+  description tells the agent to apply the settings only when `complete` is true, to tell the user what's missing
+  instead when it isn't, and to ask first when `shared` is true. `wheelgap lockdown --write` applies a plan from a
+  shell. An input that already restricts builds is refused, as on the command line.
 - `check_dockerfile`: the answer of
   `wheelgap PATH --dockerfile DOCKERFILE --json` (`PATH` defaults to the
   Dockerfile's folder), plus the `image` it read (`python`, `platform`,
@@ -245,6 +256,29 @@ example `{"no_dev": true, "extras": ["api"]}` for a production install with the 
 leaving the argument out. Other inputs (requirements files, `Pipfile.lock`, `pylock.toml`, `pixi.lock`, a script's
 `# /// script` block) refuse these arguments, and unknown names and incompatible combinations (`only_groups` with
 `extras` on a `uv.lock` or `pyproject.toml`, `no_dev` with `groups: ["dev"]`) return the command line's error.
+
+#### `lockdown`
+
+The same arguments as `check_lockfile`, except `environment`, `pyodide_lock` and `fix`, plus `format`:
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `path` | string | required | Absolute path or `file://` URI of the project's `uv.lock` (or its folder) or a requirements file (a relative path is looked for in the client's roots if it shares them, else in the server's working directory). |
+| `python` | string | `[tool.wheelgap] python`, then `.python-version`, else the server's | Target Python version(s), comma-separated, e.g. '3.13' or '3.12,3.14t' (t = free-threaded); 'next' and 'next-t' mean the newest CPython wheelgap knows. |
+| `targets` | array of strings | `[tool.wheelgap] targets`, then `[tool.uv] required-environments`, else the four default platforms | Platforms, e.g. ['linux-aarch64', 'musl-x86_64', 'win-arm64', 'pyodide'], Docker platforms such as 'linux/arm64', or the groups 'all', 'everything' and 'mobile'. `list_targets` gives every name. |
+| `glibc` | string | `[tool.wheelgap] glibc` or `distro`, else `2.36` | glibc version for `linux-*` targets, e.g. '2.28' for a RHEL 8 image. |
+| `musl` | string | `[tool.wheelgap] musl` or `distro`, else `1.2` | musl version for `musl-*` (Alpine) targets. |
+| `macos` | string | `[tool.wheelgap] macos`, else `14.0` | Oldest macOS version to support. |
+| `ios` | string | `[tool.wheelgap] ios`, else `13.0` | Oldest iOS version to support, e.g. '15.0'. |
+| `android_api` | string | `[tool.wheelgap] android-api`, else `24` | Minimum Android API level to support, e.g. '26'. |
+| `offline` | boolean | `[tool.wheelgap] offline`; left out, a lockfile that lists its files is read without the index (not the same as `false`) | `true` uses only files recorded in the lockfile and never contacts the index. `false` (before, the same as leaving it out) rechecks on the index, as `--online` does, and overrides `offline = true` in the project for this call. Omit to use the project's default. `false` asks the index again for every PyPI package in the lockfile (one request each, cache not read); packages the lock says came from another index keep their locked files. |
+| `dependencies` | boolean | `false` | Plan for everything a requirements file installs in turn, resolved from PyPI's metadata as `--deps` does, not only the lines in it (`uncovered` says when that's left out). Refused for a `uv.lock`, offline and another index. |
+| `extras` | array of strings | `[tool.wheelgap] extras`, else every extra of a `uv.lock` or `poetry.lock`, none of a `pyproject.toml` | Install these extras, as `--extra NAME`: a uv or Poetry project extra, or a `pyproject.toml` `[project] optional-dependencies` group. Not for `pdm.lock`. |
+| `all_extras` | boolean | `false` | Install every extra, as `--all-extras` (`uv.lock`, `poetry.lock`, `pyproject.toml`). |
+| `groups` | array of strings | `[tool.wheelgap] groups`, else every group of a lockfile, none of a `pyproject.toml` | Include these dependency groups, as `--group NAME` (`uv.lock`, Poetry 2.x `poetry.lock`, `pdm.lock`, or `pyproject.toml` `[dependency-groups]`). |
+| `only_groups` | array of strings | none | Check only these dependency groups, as `--only-group NAME`: the project's own dependencies are left out unless a group names them. |
+| `no_dev` | boolean | `false` | Leave out the `dev` group, as `--no-dev` (`uv.lock`, Poetry 2.x `poetry.lock`, `pdm.lock`; refused for `pyproject.toml`, where no group is checked unless selected). |
+| `format` | string | settings-file lines | `env` or `dockerfile`: give `settings` as uv's environment variables, as `--lockdown-format` does. Only for a `uv.lock`. |
 
 #### `check_dockerfile`
 
