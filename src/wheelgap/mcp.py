@@ -18,6 +18,8 @@ Tools (all read-only; they look packages up on PyPI, or the index in WHEELGAP_IN
 - check_project: discover a project's input and its own targets, then check with fixes; no guessed targets.
 - check_package: one package (latest release or a given version) on each target.
 - check_lockfile: what `wheelgap PATH --json` reports, so project config, notes and skipped packages match the CLI.
+- lockdown: the plan `wheelgap lockdown PATH --json` reports: the settings that turn install-time builds off, naming
+  only the packages that must still build. It never writes them.
 - check_dockerfile: what `wheelgap PATH --dockerfile DOCKERFILE --json` reports, plus the image it read; with inputs,
   what `wheelgap --dockerfile DOCKERFILE --dockerfile-inputs --json` reports for the files the Dockerfile installs.
 - check_dist: what `wheelgap --dist DIR --json` reports for the release about to be uploaded, plus the targets
@@ -125,7 +127,8 @@ INSTRUCTIONS = (
     "check_lockfile on a project's uv.lock, poetry.lock, "
     "pdm.lock, pylock.toml, Pipfile.lock or requirements.txt before changing the platforms it deploys to, "
     "check_dockerfile before changing a Dockerfile's FROM line (it reads the image's Python, platform and libc for "
-    "you), check_package before adding a dependency, and diff_lockfiles to see whether a dependency upgrade lost a "
+    "you), check_package before adding a dependency, lockdown when asked to stop dependencies building from source "
+    "at install time, and diff_lockfiles to see whether a dependency upgrade lost a "
     "wheel anywhere (save the old lockfile under its own name first, e.g. `mkdir -p /tmp/old && git show "
     "HEAD:uv.lock > /tmp/old/uv.lock`). When a pip, uv, Poetry or PDM install fails to build a package, pass its "
     "log's text to explain_install_failure, with the Python and platform the install ran on, rather than guessing "
@@ -663,6 +666,70 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+_LOCKDOWN_FORMATS = ("env", "dockerfile")
+# lockdown takes check_lockfile's arguments, except environment (pixi.lock, which it refuses), pyodide_lock (nothing
+# builds on pyodide) and fix (it turns that on itself).
+_LOCKFILE_PROPS = next(t for t in TOOLS if t["name"] == "check_lockfile")["inputSchema"]["properties"]
+TOOLS.insert(
+    [t["name"] for t in TOOLS].index("check_lockfile") + 1,
+    {
+        "name": "lockdown",
+        "title": "Plan settings that turn install-time builds off",
+        "description": (
+            "Plan the installer settings that stop packages from building from source at install time (which runs "
+            "each package's own build code), naming only the packages that still have to build, exactly as "
+            "`wheelgap lockdown PATH --json` does: uv's no-build = true with no-binary-package for a project's "
+            "uv.lock, or pip's --only-binary :all: followed by --no-binary NAME lines for a requirements file. Use it "
+            "when asked to turn install-time builds off, make a project wheel-only, or stop dependencies running "
+            "build code at install. Pass the deployment's Python and platforms (from check_project's targets_from, "
+            "or suggest_targets confirmed with the user): the plan holds only for the targets checked. "
+            "Returns the plan as --lockdown --json's 'lockdown' key has it, plus path and notes: complete, installer "
+            "('uv' or 'pip'), file (where the settings go: a bare name is beside the file checked), table (the TOML "
+            "table to put them in, or null), shared "
+            "(true when file is a parent folder's, so the settings apply to every project under it), settings (the "
+            "lines), targets, allowed (packages that still build), split (a wheel on some targets and a build on "
+            "others: listing one would make it build everywhere, so it isn't, and each has its fix by target), "
+            "unknown (couldn't be looked up), missing, direct, uncovered (why some of what installs wasn't checked: "
+            "pass dependencies: true for a requirements file without hashes) and narrowed. "
+            "This tool changes no files. When complete is false the plan may be incomplete: don't paste or apply the "
+            "settings; tell the user which packages leave it incomplete and why, with each split package's fix. When "
+            "complete is true, put settings in file (under table when it isn't null); if shared is true, ask the user "
+            "first. An input that already restricts builds (no-build, no-binary-package, --only-binary or "
+            "--no-binary lines) is refused: when adding a dependency to such a project, call check_lockfile on the "
+            "updated lock with the same targets instead, where a package that would need a build shows as "
+            "'missing'; to plan again, remove the settings first. Unless offline, it looks up the way out for split "
+            "packages as check_lockfile's fix does. With format 'env' or 'dockerfile' (uv.lock only), settings are "
+            "uv's environment variables instead, as --lockdown-format gives them."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Absolute path or file:// URI of the project's uv.lock (or its folder) or a "
+                    "requirements file (a relative path is looked for in the client's roots if it shares them, else "
+                    "in the server's working directory).",
+                },
+                **{
+                    key: prop
+                    for key, prop in _LOCKFILE_PROPS.items()
+                    if key not in ("path", "environment", "pyodide_lock", "fix")
+                },
+                "format": {
+                    "type": "string",
+                    "enum": list(_LOCKDOWN_FORMATS),
+                    "description": "Give settings as uv's environment variables instead of settings-file lines, as "
+                    "--lockdown-format does: 'env' for plain KEY=value lines (a CI job's environment), 'dockerfile' "
+                    "for ENV lines. Only for a uv.lock. Default: settings-file lines.",
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        "annotations": _READ_ONLY,
+    },
+)
+
 
 PROMPTS: list[dict[str, Any]] = [
     {
@@ -996,14 +1063,22 @@ def _check_lockfile(args: dict[str, Any], *, lockfile: bool = True) -> dict[str,
     """Run the command line itself with --json, so config, notes and skipped packages are exactly the CLI's.
     lockfile=False: for check_project, whose errors can't advise check_lockfile's own arguments."""
     _check_keys("check_lockfile", args)
-    dependencies = _flag(args, "dependencies")
     fix = _flag(args, "fix")
+    if fix and args.get("offline") is True:  # as --offline --fix on the command line, before anything is read
+        raise ToolError("'fix' reads the gap wheel list from wheelgap.github.io, so it can't be used with 'offline'")
+    path, argv = _lockfile_argv(args)
+    if fix:
+        argv.append("--fix")
+    return _run_cli(argv, path, lockfile=lockfile, share=True)
+
+
+def _lockfile_argv(args: dict[str, Any]) -> tuple[Path, list[str]]:
+    """The input and the command line's flags for check_lockfile's arguments (lockdown takes most of them too)."""
+    dependencies = _flag(args, "dependencies")
     raw = _string(args, "path", required=True) or ""
     offline = args.get("offline")
     if offline is not None and not isinstance(offline, bool):
         raise ToolError("'offline' must be true or false")
-    if fix and offline:  # as --offline --fix on the command line, before anything is read
-        raise ToolError("'fix' reads the gap wheel list from wheelgap.github.io, so it can't be used with 'offline'")
     environment = _string(args, "environment")
     path = _existing(raw)
     # --name=value forms, and -- before the path, so no value can be read as another option.
@@ -1027,9 +1102,22 @@ def _check_lockfile(args: dict[str, Any], *, lockfile: bool = True) -> dict[str,
         # tracker's notes (they'd send the tree's names to wheelgap.github.io); the tool needs the paths only, and
         # _run_cli drops --explain's other keys.
         argv += ["--deps", "--explain", "--no-suggest", "--no-notes", "--no-build-info"]
-    if fix:
-        argv.append("--fix")
-    return _run_cli(argv, path, lockfile=lockfile, share=True)
+    return path, argv
+
+
+def _lockdown(args: dict[str, Any]) -> dict[str, Any]:
+    """`wheelgap lockdown PATH --json`: its plan as --json's lockdown key gives it, plus the path and the notes. It
+    only plans: the settings are the agent's (or the user's) to apply, as --write's are on the command line."""
+    _check_keys("lockdown", args)
+    settings_format = _string(args, "format")
+    if settings_format is not None and settings_format not in _LOCKDOWN_FORMATS:
+        raise ToolError(f"'format' must be one of {', '.join(map(repr, _LOCKDOWN_FORMATS))}")
+    path, argv = _lockfile_argv(args)
+    argv.append("--lockdown")  # it turns --fix on itself, unless offline
+    if settings_format is not None:
+        argv.append(f"--lockdown-format={settings_format}")
+    result = _run_cli(argv, path, lockfile=True)
+    return {"path": result["path"], **result["lockdown"], "notes": result["notes"]}
 
 
 def _check_dockerfile(args: dict[str, Any]) -> dict[str, Any]:
@@ -1349,6 +1437,10 @@ _CLI_ADVICE = {
     "--dockerfile-context": "the context argument",
     "--dockerfile-target": "the target argument",
     "--dist": "check_dist",
+    # lockdown's refusals of an input that already restricts builds, and of a format for a requirements file.
+    "run without --lockdown to check the input as it is": "call check_lockfile to check the input as it is",
+    "--lockdown-format": "format",
+    "--lockdown": "lockdown",
     "--ignore": "ignore in [tool.wheelgap]",
     "(--index-url, or index-url in [tool.wheelgap])": "(index-url in [tool.wheelgap])",
     # Over MCP only the [tool.wheelgap] value reaches the URL checks (pypi.check_index_url) and the notes that name
@@ -1489,7 +1581,7 @@ def _run_cli(
             f"{p['name']}: Pyodide ships {p['bundled']}, not the {p['version']} asked for; it counts as bundled, "
             "but micropip may not install that version"
         )
-    if data["skipped"]:
+    if data["skipped"] and "lockdown" not in data:  # lockdown's plan says itself what it allows and can't
         n = len(data["skipped"])
         notes.append(f"{n} package{'s' if n != 1 else ''} weren't checked (see skipped); ok covers the others only")
     result = {
@@ -1516,8 +1608,9 @@ def _run_cli(
     } | ({"blocking_newer_python": data["blocking_newer_python"]} if "blocking_newer_python" in data else {})
     if share:
         result["share_url"] = _share_url(page_args, data)
+    # --lockdown: the plan, exactly as --json gives it (its labels too), for the lockdown tool.
     # --dockerfile-inputs: the files each RUN line read and the lines wheelgap couldn't see into, as --json gives them.
-    for key in ("directory_inputs", "dockerfile_inputs", "dockerfile_warnings"):
+    for key in ("lockdown", "directory_inputs", "dockerfile_inputs", "dockerfile_warnings"):
         if key in data:
             result[key] = data[key]
     # --dist: targets the previous release had a wheel for that this one drops, labelled like results.
@@ -1873,6 +1966,7 @@ _HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "check_project": _check_project,
     "check_package": _check_package,
     "check_lockfile": _check_lockfile,
+    "lockdown": _lockdown,
     "check_dockerfile": _check_dockerfile,
     "check_dist": _check_dist,
     "diff_lockfiles": _diff_lockfiles,
@@ -2281,6 +2375,7 @@ _PATH_ARGUMENTS = {
     "check_project": ("path",),
     "check_package": ("pyodide_lock",),
     "check_lockfile": ("path", "pyodide_lock"),
+    "lockdown": ("path",),
     "check_dockerfile": ("dockerfile", "path", "context"),
     "check_dist": ("path",),
     "diff_lockfiles": ("old", "new"),
