@@ -420,6 +420,9 @@ never a predicted date. Later runs edit that issue as fixes come and go, and clo
 it yourself, it stays closed until a gap gets a fix it didn't have then. It never comments, and opens no more than
 that one issue per lockfile.
 
+`watch` and `dry-run` are new in wheelgap 0.20.0, so the workflow below pins that release; it works once
+0.20.0 is out.
+
 ```yaml
 # .github/workflows/wheelgap-watch.yml
 name: wheelgap watch
@@ -442,7 +445,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: wheelgap/wheelgap@v0.19.0
+      - uses: wheelgap/wheelgap@v0.20.0
         with:
           args: uv.lock -p 3.15 -t linux-x86_64,linux-aarch64  # the lockfile first, then what you wait on
           watch: true
