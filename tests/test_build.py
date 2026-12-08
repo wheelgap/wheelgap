@@ -1426,6 +1426,40 @@ def test_no_system_packages(requires, backend, targets):
     assert build.system_packages(info(requires, backend), target) is None
 
 
+MESON_FORTRAN = build.BuildInfo((build.Requirement("meson-python"),), "mesonpy", False, False, fortran=True)
+
+
+@pytest.mark.parametrize(
+    ("name", "targets", "command", "needs"),
+    [
+        # scipy's build docs name OpenBLAS and LAPACK, and pkg-config for Meson to find them; nothing in its sdist
+        # proves them (the library comes from a Meson option).
+        (
+            "scipy",
+            LINUX,
+            f"{APT} build-essential gfortran libopenblas-dev liblapack-dev pkg-config",
+            (build.COMPILER, build.FORTRAN, build.BLAS),
+        ),
+        ("SciPy", MUSL, f"{APK} build-base gfortran openblas-dev pkgconf", (build.COMPILER, build.FORTRAN, build.BLAS)),
+        # Not on RHEL: openblas-devel is in CodeReady Linux Builder / PowerTools, which a fresh image doesn't enable.
+        ("scipy", RHEL8, f"{DNF} gcc gcc-c++ make gcc-gfortran", (build.COMPILER, build.FORTRAN)),
+        # numpy builds without BLAS (allow-noblas), and a package LINKS doesn't name gets no library either.
+        ("numpy", LINUX, f"{APT} build-essential gfortran", (build.COMPILER, build.FORTRAN)),
+        ("", LINUX, f"{APT} build-essential gfortran", (build.COMPILER, build.FORTRAN)),
+    ],
+)
+def test_system_packages_blas_for_scipy(name, targets, command, needs):
+    (target,) = targets
+    found = build.system_packages(MESON_FORTRAN, target, name)
+    assert found is not None and (found.command, found.needs) == (command, needs)
+    # Where scipy's library isn't named (RHEL), the answer says it's needed all the same.
+    assert found.unnamed == ((build.BLAS,) if name == "scipy" and targets is RHEL8 else ())
+
+
+def test_no_system_packages_for_scipy_off_linux():
+    assert build.system_packages(MESON_FORTRAN, WINDOWS[0], "scipy") is None
+
+
 FIX_TARGETS = ("-p", "3.13", "-t", "linux-x86_64,musl-x86_64,win-amd64", "--color", "never", "--fix")
 CARGO = "it needs at least a Rust toolchain: "
 RUSTUP = "or rustup from https://rustup.rs where the distro's Rust is older than the package needs"
@@ -2378,6 +2412,47 @@ def test_cli_explain_and_fix_with_fortran_sdist(capsys, tmp_path, fake_pypi, fak
         f"`{DNF} gcc gcc-c++ make gcc-gfortran` on RHEL or Amazon Linux "
         f"(and `python3.13-devel` with the distro's own Python); {TOOLS_ONLY}"
     ) in out_md
+
+
+def test_fix_names_blas_for_a_package_links_names(capsys, tmp_path, fake_pypi, fake_files, monkeypatch):
+    monkeypatch.setitem(build.LINKS, "nowheels", build.BLAS)  # as for scipy, without a scipy release to serve
+    pyproject = b'[build-system]\nrequires = ["setuptools", "cython>=3"]\nbuild-backend = "setuptools.build_meta"\n'
+    fake_files.files["nowheels-0.9.tar.gz"] = nowheels_sdist(tmp_path, pyproject)
+    lock = uv_lock(tmp_path)
+    blas_too = (
+        "these are build tools and a BLAS/LAPACK library: other libraries the package links against (e.g. libxml2 "
+        "and libxslt for lxml) aren't named"
+    )
+
+    _, out, _ = run(capsys, lock, *FIX_TARGETS, "--build-info")
+    assert (
+        "    to build it from source on linux-x86_64, it needs at least a C/C++ compiler and a BLAS/LAPACK library: "
+        f"{APT} build-essential libopenblas-dev liblapack-dev pkg-config on Debian or Ubuntu ({HEADERS}); {blas_too}"
+    ) in out
+    assert (
+        "    to build it from source on musl-x86_64, it needs at least a C/C++ compiler and a BLAS/LAPACK library: "
+        f"{APK} build-base openblas-dev pkgconf on Alpine ({HEADERS}); {blas_too}"
+    ) in out
+
+    _, out, _ = run(capsys, lock, *FIX_TARGETS, "--build-info", "--json")
+    assert json.loads(out)["packages"][0]["fix"]["musl-x86_64"]["build_packages"] == {
+        "distro": "Alpine",
+        "command": f"{APK} build-base openblas-dev pkgconf",
+        "packages": ["build-base", "openblas-dev", "pkgconf"],
+        "needs": ["a C/C++ compiler", "a BLAS/LAPACK library"],
+        "distro_python": ["python3-dev"],
+    }
+
+    # RHEL gets the compiler only, and the line says the library is needed but not named there, and why.
+    _, out, _ = run(capsys, lock, *FIX_TARGETS, "--distro", "rhel-9", "--build-info")
+    assert (
+        "    to build it from source on linux-x86_64, it needs at least a C/C++ compiler: dnf install -y gcc "
+        "gcc-c++ make on RHEL or Amazon Linux (and python3.13-devel with the distro's own Python); these are build "
+        "tools only: it also needs a BLAS/LAPACK library, which isn't named here because openblas-devel is in "
+        "CodeReady Linux Builder (PowerTools on RHEL 8), which a fresh image doesn't enable; other libraries the "
+        "package links against (e.g. libxml2 and libxslt for lxml) aren't named either"
+    ) in out
+    assert TOOLS_ONLY not in out
 
 
 def test_cache_roundtrip_fortran():

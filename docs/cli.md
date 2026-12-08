@@ -878,7 +878,8 @@ With `--explain`, also say what each `source` build needs (`build needs: at leas
 a root `meson.build` or `CMakeLists.txt` requires Fortran. With `--fix`, also say which
 distro packages to install to build a gap with no fix on a Linux target (`apk add --no-cache build-base` on Alpine,
 `apt-get update && apt-get install -y build-essential` on Debian or Ubuntu, `dnf install -y gcc gcc-c++ make` on RHEL
-or Amazon Linux, read from a glibc 2.28 or 2.34 floor, adding `gfortran` or `gcc-gfortran`, with the C compiler's packages, when Fortran is required);
+or Amazon Linux, read from a glibc 2.28 or 2.34 floor, adding `gfortran` or `gcc-gfortran`, with the C compiler's packages, when Fortran is required,
+and for scipy, whose build docs name one, a BLAS/LAPACK library on Alpine, Debian and Ubuntu);
 only those gaps' sdists are read then.
 When the sdist it read has no compiled-language files and builds with a plain backend, the table marks its `source`
 cells `source*` (with a footnote under the table, in `--markdown` too), the summary says how many of the packages that
