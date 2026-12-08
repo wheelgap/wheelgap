@@ -111,6 +111,7 @@ from .sources import (
     pythons_outside_lock,
     requirement_to_package,
     restore_uv_python_files,
+    search_ceiling,
     select_pyproject_extras,
     select_pyproject_groups,
     select_uv_dependencies,
@@ -2588,7 +2589,8 @@ def github_run(parser: argparse.ArgumentParser, args: argparse.Namespace, projec
     with tempfile.TemporaryDirectory(prefix="wheelgap-gh-") as folder:
         root = Path(folder) / "repo"
         try:
-            fetched = ghrepo.fetch(spec, root)
+            with search_ceiling(root):
+                fetched = ghrepo.fetch(spec, root)
         except ghrepo.GitHubError as e:
             print(f"wheelgap: error: {e}", file=sys.stderr)
             return input_error_json(e) if args.json else 2
@@ -2600,7 +2602,8 @@ def github_run(parser: argparse.ArgumentParser, args: argparse.Namespace, projec
         )
         args.inputs = [str(root)]
         args.github = fetched.json()
-        with contextlib.redirect_stderr(ghrepo.Relabel(sys.stderr, root)):
+        # Nothing above the folder is the repository's, so no search for settings goes past it.
+        with contextlib.redirect_stderr(ghrepo.Relabel(sys.stderr, root)), search_ceiling(root):
             return _check(parser, args, project)
 
 

@@ -1,14 +1,16 @@
 """`wheelgap gh:OWNER/NAME[@REF]` (src/wheelgap/ghrepo.py), against a fake GitHub: no network."""
 
+import http.client
 import json
 import sys
+import tempfile
 import urllib.error
 from pathlib import Path
 
 import pytest
 from conftest import FIXTURES
 
-from wheelgap import cli, ghrepo, pypi
+from wheelgap import cli, ghrepo, pypi, sources
 
 SHA = "a" * 40
 OTHER_SHA = "b" * 40
@@ -298,6 +300,34 @@ def test_gh_temporary_folder_is_removed(github, monkeypatch, capsys):
     github.add("acme/empty", {"README.md": b""})
     cli.main(["gh:acme/empty", "-p", "3.13", "-t", "linux-x86_64"])
     assert len(made) == 2 and not any(root.parent.exists() for root in made)
+
+
+def test_gh_reads_nothing_above_its_temporary_folder(github, tmp_path, monkeypatch, capsys):
+    # uv's settings and workspace search goes past a checkout's root; above gh:'s folder is this machine, not the repo.
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    (outer / "pyproject.toml").write_text('secret = "not closed\n', encoding="utf-8")
+    (outer / "uv.toml").write_text("no-build = true\n", encoding="utf-8")
+    monkeypatch.setattr(tempfile, "tempdir", str(outer))
+    github.add("acme/app", {"uv.lock": UV_LOCK, "pyproject.toml": b'[project]\nname = "app"\nversion = "1"\n'})
+
+    code = cli.main(["gh:acme/app", "-p", "3.13", "-t", "linux-x86_64"])
+
+    captured = capsys.readouterr()
+    assert code == 1, captured.err  # nativeext builds from source there, as in the first test
+    assert "outer" not in captured.err + captured.out and "no-build" not in captured.err + captured.out
+    assert sources._CEILING == ()
+
+
+def test_gh_a_response_cut_short_is_an_error_not_a_traceback(github, monkeypatch, capsys):
+    github.add("acme/app", {"uv.lock": UV_LOCK})
+
+    def cut_short(repo, commit, path, timeout=30.0):
+        raise http.client.IncompleteRead(b"partial")
+
+    monkeypatch.setattr(pypi, "fetch_github_file", cut_short)
+    assert cli.main(["gh:acme/app", "-p", "3.13", "-t", "linux-x86_64"]) == 2
+    assert "couldn't read uv.lock in acme/app" in capsys.readouterr().err
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a Windows file name can't hold ':'")

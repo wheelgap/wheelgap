@@ -15,6 +15,7 @@ lookups somewhere else. Nothing in the files runs. No token is sent, so only pub
 
 from __future__ import annotations
 
+import http.client
 import re
 import sys
 import tomllib
@@ -89,7 +90,8 @@ def _ask(call, what: str, missing: str):
         raise GitHubError(f"GitHub answered HTTP {e.code} for {what}") from None
     except pypi.ResponseTooLarge:
         raise GitHubError(f"{what}: the answer is too large to read") from None
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+    # HTTPException and EOFError: a response cut short (IncompleteRead, a gzip stream that stops early).
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException, EOFError) as e:
         raise GitHubError(f"couldn't read {what} from GitHub: {getattr(e, 'reason', None) or e}") from None
 
 
@@ -107,8 +109,9 @@ def _entries(tree: object, what: str) -> list[dict]:
 def _wanted(folder: str, name: str) -> bool:
     if folder:  # requirements/
         return name.endswith(REQUIREMENTS_SUFFIXES)
-    other_requirements = name.startswith("requirements") and name.endswith(REQUIREMENTS_SUFFIXES)
-    return name in INPUTS or name in SETTINGS or other_requirements
+    # requirements*.lock too: `wheelgap DIR` names one beside a pyproject.toml it read (other_requirements).
+    other_requirements = name.startswith("requirements") and name.endswith((*REQUIREMENTS_SUFFIXES, ".lock"))
+    return name in INPUTS or name in SETTINGS or (other_requirements and not name.endswith(".py.lock"))
 
 
 def fetch(spec: str, root: Path) -> Fetched:
@@ -248,7 +251,7 @@ def _outside_include(root: Path) -> str | None:
     environment variable, before anything reads it: the error for a file that can't be parsed would quote it."""
     resolved = root.resolve()
     for path in sorted(root.rglob("*")):
-        if not path.is_file() or not (path.suffix in REQUIREMENTS_SUFFIXES or path.name == "requirements.lock"):
+        if not path.is_file() or not (path.suffix in REQUIREMENTS_SUFFIXES or path.name.startswith("requirements")):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for value in _include_values(text):
@@ -277,7 +280,10 @@ def verify(root: Path, at: str) -> None:
         raise GitHubError(f"no input at the root of {at}. gh: reads only the root: clone it to check a subfolder")
     name = found.path.relative_to(root).as_posix()
     if (why := _nothing_to_check(source)) is not None:
-        raise GitHubError(f"{name} at {at} has nothing to check ({why}), so there's no answer to give")
+        raise GitHubError(
+            f"{name} at {at} has nothing to check ({why}), so there's no answer to give. gh: reads only the root: "
+            "clone the repository to check an input in a subfolder"
+        )
     resolved = root.resolve()
     for path in (*source.read_files, *source.constraint_paths):
         if not (root / path).resolve().is_relative_to(resolved):
