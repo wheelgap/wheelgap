@@ -1124,6 +1124,23 @@ def test_poetry_lock_gets_poetry_toml_keys(capsys, tmp_path):
     assert "is the gate" not in out
 
 
+def test_poetry_lock_package_from_another_index_with_no_files_is_unknown(capsys, tmp_path):
+    # A source that gave Poetry no hashes leaves `files = []`, so the package isn't looked up. It still comes from an
+    # index, so only-binary covers it: it isn't one Poetry builds whatever the keys say, and whether it builds is
+    # unknown.
+    private = _poetry_package(
+        "corp-internal", "1.0", source='type = "legacy"\nurl = "https://pypi.corp.example/simple"\nreference = "corp"'
+    )
+    lock = _poetry_project(tmp_path, POETRY_LOCK[1], private)
+    code, out, _ = run(capsys, "lockdown", lock, *LINUX_WIN, "--offline")
+    assert code == 1
+    assert "! Not complete: couldn't look up corp-internal, so wheelgap can't say whether it builds." in out
+    assert "whatever these keys say" not in out
+    code, out, _ = run(capsys, "lockdown", lock, *LINUX_WIN, "--offline", "--json")
+    plan = json.loads(out)["lockdown"]
+    assert (plan["unknown"], plan["direct"]) == (["corp-internal"], [])
+
+
 def test_poetry_lock_with_nothing_to_build(capsys, tmp_path):
     lock = _poetry_project(tmp_path, POETRY_LOCK[1])
     code, out, _ = run(capsys, "lockdown", lock, *LINUX_WIN, "--offline")

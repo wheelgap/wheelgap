@@ -235,13 +235,13 @@ def _source_trees(source: Source) -> list[Build]:
     path. One the lock doesn't say is a wheel counts as a build."""
     if source.path is None:
         return []
-    key = "package" if source.kind == POETRY else "packages"
+    key, kinds = ("package", _POETRY_SOURCE_TREES) if source.kind == POETRY else ("packages", _PYLOCK_SOURCE_TREES)
     tables: dict[tuple[str, object], list[dict]] = {}
     for t in _lock_tables(source, key):
         tables.setdefault((canonicalize_name(str(t.get("name", ""))), t.get("version")), []).append(t)
     out: list[Build] = []
     for p in _packages(source):
-        if not p.skip:
+        if p.skip not in kinds:  # a package skipped as a private index is from an index: the settings cover it
             continue
         where: list[object] = []
         for t in tables.get((p.key, p.version), []):
@@ -722,6 +722,9 @@ def plan(source: Source, rows: list[Row], targets: list[Target]) -> Plan:
     elif source.kind == POETRY:
         # Poetry builds them whatever its settings say, so no setting lists them.
         out.direct = _source_trees(source)
+        # A package from another index that wasn't looked up (a source that gave Poetry no hashes, so the lock
+        # records no files): only-binary covers it, and whether it has wheels isn't known.
+        out.unknown += sorted({p.name for p in _packages(source) if p.skip == "private index"} - set(out.unknown))
     elif source.kind == PYLOCK:
         # pip builds them anyway; uv pip only with --no-binary NAME, which pip doesn't mind for them: so listed.
         listed = {canonicalize_name(b.name) for b in out.allowed}
