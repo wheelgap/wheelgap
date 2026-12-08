@@ -2443,8 +2443,9 @@ def main(argv: list[str] | None = None, *, project: Path | None = None) -> int:
         return _main(argv, project)
 
 
-# Flags that change the output or the exit code, not the check the checker page would rerun.
-SHARE_OUTPUT_FLAGS = ("--json", "--markdown", "--exit-zero")
+# Flags that change the output or the exit code, not the check the checker page would rerun. --fix only adds each
+# gap's way out, which the page's Fix column gives too.
+SHARE_OUTPUT_FLAGS = ("--json", "--markdown", "--exit-zero", "--fix")
 
 
 def share_run(argv: list[str], project: Path | None) -> int:
