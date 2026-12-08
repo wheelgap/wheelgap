@@ -92,6 +92,19 @@ def test_share_prints_the_checker_link_for_a_public_repo(project, github, capsys
     assert calls == ["https://api.github.com/repos/Owner/Name"]
 
 
+def test_share_link_with_fix(project, github, capsys):
+    """--fix only adds each gap's way out (the page's Fix column), so the check is still the one the link reruns."""
+    calls, answers = github
+    answers["https://api.github.com/repos/Owner/Name"] = PUBLIC
+    project()
+    assert main(["--share", "--fix", "--exit-zero", "-p", "3.13", "-t", "linux-x86_64"]) == 0
+    out = capsys.readouterr()
+    assert out.out.splitlines()[-1] == f"{CHECKER}?repo=Owner/Name&lock=uv.lock&py=3.13&t=linux-x86_64"
+    assert [url for url in calls if url.startswith("https://api.github.com/")] == [
+        "https://api.github.com/repos/Owner/Name"
+    ]
+
+
 @pytest.mark.parametrize("output", ["--markdown", "--json"])
 def test_share_with_json_or_markdown_prints_the_link_on_stderr(project, github, capsys, output):
     calls, answers = github
