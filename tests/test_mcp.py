@@ -101,6 +101,7 @@ def test_tools_list_has_valid_schemas():
         "check_project",
         "check_package",
         "check_lockfile",
+        "lockdown",
         "check_dockerfile",
         "check_dist",
         "diff_lockfiles",
@@ -259,6 +260,127 @@ def test_check_project_unreadable_ci_is_not_a_verdict(fake_pypi, gap_wheels, tmp
     assert data["ok"] is None
     assert any("CI files couldn't be read" in note for note in data["notes"])
     assert fake_pypi == []
+
+
+CHECKER = "https://wheelgap.github.io/tracker/check/"
+GITHUB_API = "https://api.github.com/repos/Owner/Name"
+
+
+@pytest.fixture
+def checkout(tmp_path, fixtures, fake_pypi, monkeypatch):
+    """A git checkout of the uvproj fixture (plus FILES), committed and fetched as origin/main, with origin at REMOTE
+    (none when None). `asked` lists the GitHub API URLs looked up; `answers` maps them to GitHub's JSON."""
+    from test_share import commit, git
+
+    from wheelgap import pypi
+
+    asked: list[str] = []
+    answers: dict[str, object] = {GITHUB_API: {"private": False, "default_branch": "main"}}
+    fake = pypi.fetch_json  # fake_pypi's, for everything else
+
+    def fetch_json(url, *args, **kwargs):
+        if url.startswith("https://api.github.com/"):
+            asked.append(url)
+            if isinstance(answers[url], Exception):
+                raise answers[url]
+            return answers[url]
+        return fake(url, *args, **kwargs)
+
+    monkeypatch.setattr(pypi, "fetch_json", fetch_json)
+
+    def make(files: dict[str, str] | None = None, remote: str | None = "git@github.com:Owner/Name.git") -> Path:
+        work = project_lockfile(tmp_path, fixtures)
+        for name, text in (files or {}).items():
+            (work / name).write_text(text, encoding="utf-8")
+        git(work, "init", "-q")
+        git(work, "add", "-A")
+        commit(work, "-qm", "c")
+        if remote is not None:
+            git(work, "remote", "add", "origin", remote)
+            git(work, "update-ref", "refs/remotes/origin/main", "HEAD")
+        return work
+
+    make.asked = asked  # type: ignore[attr-defined]
+    make.answers = answers  # type: ignore[attr-defined]
+    return make
+
+
+def share_url(*calls: dict) -> list:
+    replies = run(init(), *calls)[1:]
+    return [reply["result"]["structuredContent"]["share_url"] for reply in replies]
+
+
+def test_check_lockfile_share_url_for_a_public_repo(checkout):
+    folder = checkout()
+    link = f"{CHECKER}?repo=Owner/Name&lock=uv.lock&py=3.13&t=linux-x86_64"
+    assert share_url(
+        call("check_lockfile", path=str(folder), python="3.13", targets=["linux-x86_64"]),
+        call("check_lockfile", 2, path=str(folder / "uv.lock"), python="3.13", targets=["linux/amd64"], fix=True),
+    ) == [link, link]
+    assert checkout.asked == [GITHUB_API, GITHUB_API]
+
+
+def test_check_project_share_url_for_a_public_repo(checkout, gap_wheels):
+    config = '[tool.wheelgap]\npython = ["3.13", "3.14"]\ntargets = ["linux-x86_64", "win-arm64"]\n'
+    folder = checkout({"pyproject.toml": config})
+    (_, reply) = run(init(), call("check_project", path=str(folder)))
+    data = reply["result"]["structuredContent"]
+    assert data["share_url"] == f"{CHECKER}?repo=Owner/Name&lock=uv.lock&py=3.13,3.14&t=linux-x86_64,win-arm64"
+    assert gap_wheels.calls == 1  # check_project's fix: true doesn't stop the link, as with --share --fix
+    assert checkout.asked == [GITHUB_API]
+
+
+@pytest.mark.parametrize(
+    ("case", "arguments", "asks"),
+    [
+        ("private", {}, True),
+        ("no answer", {}, True),
+        ("edited", {}, True),
+        ("unpushed", {}, True),
+        ("no remote", {}, False),
+        ("gitlab", {}, False),
+        ("config", {}, False),
+        ("offline", {"offline": True}, False),
+        ("glibc", {"glibc": "2.28"}, False),
+        ("no_dev", {"no_dev": True}, False),
+        ("pyodide", {"targets": ["pyodide"]}, False),
+        ("patch", {"python": "3.13.1"}, False),
+        ("mirror", {}, False),
+    ],
+)
+def test_check_lockfile_share_url_is_null_where_share_gives_no_link(checkout, monkeypatch, case, arguments, asks):
+    """A private, local or non-repeatable check: null, in the cases `wheelgap --share` prints a note instead, and
+    GitHub is asked only when its answer could give a link."""
+    files = {"pyproject.toml": '[tool.wheelgap]\nglibc = "2.28"\n'} if case == "config" else None
+    remote = {"no remote": None, "gitlab": "https://gitlab.com/Owner/Name.git"}.get(
+        case, "git@github.com:Owner/Name.git"
+    )
+    folder = checkout(files, remote)
+    if case == "mirror":  # the page reads PyPI, so a run against a mirror isn't the check it would repeat
+        monkeypatch.setenv("WHEELGAP_INDEX_URL", "https://mirror.example.com/pypi")
+    if case == "private":
+        checkout.answers[GITHUB_API] = {"private": True, "default_branch": "main"}
+    elif case == "no answer":
+        checkout.answers[GITHUB_API] = OSError("rate limited")
+    elif case in ("edited", "unpushed"):
+        lock = folder / "uv.lock"
+        lock.write_text(lock.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        if case == "unpushed":
+            from test_share import commit
+
+            commit(folder, "-qam", "c2")
+    target = {"python": "3.13", "targets": ["linux-x86_64"]} | arguments
+    (result,) = share_url(call("check_lockfile", path=str(folder), **target))
+    assert result is None
+    assert checkout.asked == ([GITHUB_API] if asks else [])
+
+
+def test_check_project_share_url_is_null_without_a_verdict(checkout):
+    folder = checkout({"pyproject.toml": '[tool.wheelgap]\npython = "3.13"\n'})
+    (_, reply) = run(init(), call("check_project", path=str(folder)))
+    data = reply["result"]["structuredContent"]
+    assert data["ok"] is None and data["share_url"] is None
+    assert checkout.asked == []
 
 
 @pytest.mark.parametrize("setting", ['glibc = "2.39"', 'distro = "ubuntu-24.04"'])
@@ -735,6 +857,102 @@ def test_check_lockfile_reports_only_gaps(fake_pypi, fixtures):
         "nativeext": {"3.13 linux-x86_64": "source"},
         "puresdist": {"3.13 linux-x86_64": "source"},
     }
+
+
+def lockdown_json(capsys, *argv: str) -> dict:
+    """`wheelgap lockdown ARGV --json`'s plan, as the command line prints it."""
+    code = cli.main(["lockdown", *argv, "--json"])
+    assert code in (0, 1)
+    return json.loads(capsys.readouterr().out)["lockdown"]
+
+
+@pytest.mark.parametrize("offline", [True, None])
+def test_lockdown_returns_the_command_lines_plan(fake_pypi, gap_wheels, tmp_path, capsys, offline):
+    from test_lockdown import FASTLIB, _app, _pkg, _uv_project
+
+    # sdistonly builds everywhere (allowed); fastlib has a wheel on Linux only (split: the plan is incomplete).
+    lock = _uv_project(tmp_path, _app("sdistonly", "fastlib"), _pkg("sdistonly", "1.0"), FASTLIB)
+    args = {"python": "3.13", "targets": ["linux-x86_64", "win-amd64"]} | ({"offline": True} if offline else {})
+    (_, reply) = run(init(), call("lockdown", path=str(tmp_path), **args))
+    assert reply["result"]["isError"] is False
+    data = reply["result"]["structuredContent"]
+    # It turns the fix lookups on itself, as the command line does, unless offline.
+    assert gap_wheels.calls == (0 if offline else 1)
+    assert (data["split"][0]["fix"] is None) == bool(offline)
+    flags = ["-p", "3.13", "-t", "linux-x86_64,win-amd64", *(["--offline"] if offline else [])]
+    assert {k: v for k, v in data.items() if k not in ("path", "notes")} == lockdown_json(capsys, lock, *flags)
+    assert data["path"] == str(tmp_path.resolve())
+    assert data["complete"] is False
+    assert data["settings"] == 'no-build = true\nno-binary-package = ["sdistonly"]\n'
+    assert [b["name"] for b in data["split"]] == ["fastlib"]
+    assert not any("weren't checked" in note for note in data["notes"])  # the plan says what it doesn't cover
+
+
+def test_lockdown_never_writes(fake_pypi, tmp_path):
+    from test_lockdown import _app, _pkg, _uv_project
+
+    _uv_project(tmp_path, _app("sdistonly"), _pkg("sdistonly", "1.0"))
+    before = {f.name: f.read_bytes() for f in tmp_path.iterdir()}
+    (_, reply) = run(init(), call("lockdown", path=str(tmp_path / "uv.lock"), python="3.13", offline=True))
+    data = reply["result"]["structuredContent"]
+    assert data["complete"] is True
+    assert (data["file"], data["table"], data["shared"]) == ("pyproject.toml", "[tool.uv]", False)
+    assert {f.name: f.read_bytes() for f in tmp_path.iterdir()} == before
+
+
+def test_lockdown_requirements_file_and_format(fake_pypi, tmp_path):
+    from test_lockdown import _app, _pkg, _uv_project
+
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("nativeext==1.0\n", encoding="utf-8")
+    (tmp_path / "uv").mkdir()
+    lock = _uv_project(tmp_path / "uv", _app("sdistonly"), _pkg("sdistonly", "1.0"))
+    (_, plain, env, refused, bad) = run(
+        init(),
+        call("lockdown", path=str(requirements), python="3.13", targets=["linux-x86_64"]),
+        call("lockdown", 2, path=lock, python="3.13", offline=True, format="dockerfile"),
+        call("lockdown", 3, path=str(requirements), python="3.13", format="env"),
+        call("lockdown", 4, path=str(requirements), python="3.13", format="yaml"),
+    )
+    data = plain["result"]["structuredContent"]
+    assert data["installer"] == "pip" and data["file"] == "requirements.txt"
+    assert data["settings"].startswith("--only-binary :all:\n")
+    assert data["uncovered"] is not None  # only the file's own lines were checked: pass dependencies: true
+    assert data["complete"] is False
+    assert env["result"]["structuredContent"]["settings"] == 'ENV UV_NO_BUILD=1\nENV UV_NO_BINARY_PACKAGE="sdistonly"\n'
+    assert env["result"]["structuredContent"]["format"] == "dockerfile"
+    message = refused["result"]["content"][0]["text"]
+    assert refused["result"]["isError"] is True
+    assert message.startswith("format env writes uv's environment variables, so it takes a uv.lock")
+    assert "--lockdown" not in message
+    assert bad["result"]["isError"] is True and "'format' must be one of" in bad["result"]["content"][0]["text"]
+
+
+@pytest.mark.parametrize(
+    ("files", "arguments", "error"),
+    [
+        (
+            {"pyproject.toml": '[project]\nname = "app"\nversion = "0"\n[tool.uv]\nno-build = true\n'},
+            {},
+            "pyproject.toml sets no-build",
+        ),
+        ({}, {"fix": True}, "unknown argument(s): fix"),
+        ({}, {"environment": "default"}, "unknown argument(s): environment"),
+    ],
+)
+def test_lockdown_refusals(fake_pypi, tmp_path, files, arguments, error):
+    from test_lockdown import _app, _pkg, _uv_project
+
+    lock = _uv_project(tmp_path, _app("sdistonly"), _pkg("sdistonly", "1.0"))
+    for name, text in files.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    (_, reply) = run(init(), call("lockdown", path=lock, python="3.13", offline=True, **arguments))
+    assert reply["result"]["isError"] is True
+    message = reply["result"]["content"][0]["text"]
+    assert error in message
+    assert "--lockdown" not in message
+    if files:
+        assert "call check_lockfile to check the input as it is" in message
 
 
 @pytest.mark.usefixtures("index")
@@ -1437,6 +1655,23 @@ def test_check_dockerfile_build_args_replace_the_defaults(fake_pypi, tmp_path, f
     assert data["image"]["platform"] == "musl-x86_64"
     assert data["targets"] == ["3.13 musl-x86_64"]
     assert all("-p/-t" not in note and "default of ARG" not in note for note in data["notes"])
+
+
+def test_check_dockerfile_target_reads_that_stage(fake_pypi, tmp_path, fixtures):
+    # #888: as --dockerfile-target, the stage docker build --target builds, and nothing after it.
+    text = "FROM python:3.13-alpine AS runtime\nFROM python:3.12-slim AS test\nFROM bse\n"
+    dockerfile = dockerfile_project(tmp_path, fixtures, text)
+    (_, reply) = run(init(), call("check_dockerfile", dockerfile=str(dockerfile), target="Runtime"))
+    data = reply["result"]["structuredContent"]
+    assert data["image"]["stage"] == "runtime"
+    assert data["image"]["platform"] == "musl-x86_64"
+    assert data["targets"] == ["3.13 musl-x86_64"]
+    (_, reply) = run(init(), call("check_dockerfile", dockerfile=str(dockerfile), target="prod"))
+    assert reply["result"]["isError"]
+    assert "no stage is named prod (the stages are runtime, test)" in reply["result"]["content"][0]["text"]
+    (_, reply) = run(init(), call("check_dockerfile", dockerfile=str(dockerfile), target=" "))
+    assert reply["result"]["isError"]
+    assert "'target' is empty" in reply["result"]["content"][0]["text"]
 
 
 def test_check_dockerfile_build_args_must_be_strings(tmp_path, fixtures):
@@ -3443,6 +3678,34 @@ def test_explain_install_failure_build_packages_fortran(fake_pypi, fake_files, t
             "distro_python": ["python3.13-devel"],
         },
     }
+
+
+def test_explain_install_failure_build_packages_blas(fake_pypi, fake_files, tmp_path, monkeypatch):
+    # As for scipy, whose build docs name OpenBLAS and LAPACK: the note says a library is named too, where it is.
+    from wheelgap import build
+
+    monkeypatch.setitem(build.LINKS, "nowheels", build.BLAS)
+    pyproject = b'[build-system]\nrequires = ["meson-python"]\nbuild-backend = "mesonpy"\n'
+    path = tmp_path / "nowheels-0.9.tar.gz"
+    with tarfile.open(path, "w:gz") as tar:
+        entry = tarfile.TarInfo("nowheels-0.9/pyproject.toml")
+        entry.size = len(pyproject)
+        tar.addfile(entry, io.BytesIO(pyproject))
+    fake_files.files["nowheels-0.9.tar.gz"] = path.read_bytes()
+    result = explain_failure(
+        log=install_log("uv-ansi.log"), python="3.13", targets=["musl-armv7l", "linux-x86_64"], build_info=True
+    )["structuredContent"]
+    (pkg,) = result["packages"]
+    assert {label: p["command"] for label, p in pkg["build_packages"].items()} == {
+        "3.13 musl-armv7l": "apk add --no-cache build-base openblas-dev pkgconf",
+        "3.13 linux-x86_64": "apt-get update && apt-get install -y build-essential libopenblas-dev liblapack-dev "
+        "pkg-config",
+    }
+    assert pkg["build_packages"]["3.13 musl-armv7l"]["needs"] == ["a C/C++ compiler", "a BLAS/LAPACK library"]
+    assert [note for note in result["notes"] if note.startswith("build_packages")] == [
+        "build_packages: these are build tools and a BLAS/LAPACK library: other libraries the package links against "
+        "(e.g. libxml2 and libxslt for lxml) aren't named"
+    ]
 
 
 def test_explain_install_failure_build_packages_says_why_another_index_gives_none(fake_pypi, fake_files, monkeypatch):

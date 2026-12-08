@@ -600,6 +600,96 @@ def test_scratch_after_stages_keeps_the_usual_error(tmp_path):
         read_dockerfile(_dockerfile(tmp_path, text))
 
 
+@pytest.mark.parametrize("target", ["runtime", "RunTime"])
+def test_dockerfile_target_reads_that_stage(tmp_path, target):
+    # #888: docker build --target runtime builds the first stage; the stages after it, even ones wheelgap would
+    # refuse as the final image, aren't read. Names match case-insensitively, as BuildKit's do.
+    text = (
+        "FROM python:3.13-alpine AS base\nFROM base AS RunTime\nRUN pip install six\n"
+        "FROM python:3.12-slim AS test\nFROM bse\nFROM scratch\n"
+    )
+    image = read_dockerfile(_dockerfile(tmp_path, text), target=target)
+    assert image == ImageTarget("3.13", "musl-x86_64", musl="1.2")
+    assert image.stage_line == 2
+    assert read_dockerfile(_dockerfile(tmp_path, text), target="test") == ImageTarget(
+        "3.12", "linux-x86_64", glibc="2.41"
+    )
+    assert read_dockerfile(_dockerfile(tmp_path, text), target="test").stage_line == 4
+    assert read_dockerfile(_dockerfile(tmp_path, "FROM python:3.13\n")).stage_line is None
+
+
+def test_dockerfile_target_reads_global_args_and_build_args(tmp_path):
+    text = "ARG PY=3.12\nFROM python:${PY}-slim AS runtime\nFROM python:${OTHER}-slim AS test\n"
+    image = read_dockerfile(_dockerfile(tmp_path, text), {"PY": "3.13"}, target="runtime")
+    assert image == ImageTarget("3.13", "linux-x86_64", glibc="2.41")
+    assert image.build_args == (("PY", "3.13"),)
+
+
+@pytest.mark.parametrize(
+    ("text", "target", "error"),
+    [
+        (
+            "FROM python:3.13 AS base\nFROM base AS runtime\nFROM runtime\n",
+            "Test",
+            r"--dockerfile-target Test: no stage is named test \(the stages are base, runtime\)",
+        ),
+        ("FROM python:3.13\nFROM python:3.12\n", "runtime", r"no stage is named runtime \(the Dockerfile has no named"),
+        # An unnamed stage can't be chosen: BuildKit's --target takes a name only.
+        ("FROM python:3.13\nFROM python:3.12 AS test\n", "0", r"no stage is named 0 \(the stages are test\)"),
+        # Which of two stages of the same name a build picks isn't certain.
+        (
+            "FROM python:3.13 AS runtime\nFROM python:3.12 AS RUNTIME\n",
+            "runtime",
+            r"two stages are named runtime \(lines 1 and 2\)",
+        ),
+        # A FROM whose name can't be read may be the stage asked for.
+        ("FROM python:3.13 AS base\nFROM --platform python:3.12 AS runtime\n", "runtime", "--platform needs a value"),
+    ],
+)
+def test_dockerfile_target_that_isnt_a_stage_is_an_error(tmp_path, text, target, error):
+    path = _dockerfile(tmp_path, text)
+    with pytest.raises(DockerfileError, match=error):
+        read_dockerfile(path, target=target)
+    with pytest.raises(DockerfileError, match=error):
+        dockerfile_requirements(path, target=target)
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        "RUN cat <<EOF\nnever ends\n",  # an unterminated heredoc
+        "RUN cat <<A <<B\nA\nFROM python:3.12\n",  # the second heredoc never ends: its body runs to the end
+    ],
+)
+def test_dockerfile_target_still_parses_the_whole_file(tmp_path, after):
+    # #888: docker build --target parses the whole Dockerfile, so a syntax error after the stage still fails it.
+    path = _context(tmp_path, "FROM python:3.13-slim AS runtime\nCOPY requirements.txt .\n" + _INSTALL + after)
+    with pytest.raises(DockerfileError, match="unterminated heredoc"):
+        read_dockerfile(path, target="runtime")
+    with pytest.raises(DockerfileError, match="unterminated heredoc"):
+        dockerfile_requirements(path, target="runtime")
+
+
+@pytest.mark.parametrize(
+    ("after", "error"),
+    [
+        ("FROM python:3.12 AS 1bad\n", "invalid stage name '1bad'"),
+        ("FROM --foo=bar python:3.12\n", "unknown flag '--foo=bar'"),
+        ("FROM --platform python:3.12\n", "--platform needs a value"),
+        ("FROM python:3.12 AS a b\n", "expected 'IMAGE' or 'IMAGE AS NAME'"),
+    ],
+)
+def test_dockerfile_target_still_rejects_a_bad_from_after_it(tmp_path, after, error):
+    # BuildKit parses every FROM before it picks the --target stage, so one it rejects after the stage fails the
+    # build too, as it does without --dockerfile-target.
+    path = _context(tmp_path, "FROM python:3.13-slim AS runtime\nCOPY requirements.txt .\n" + _INSTALL + after)
+    for target in ("runtime", None):
+        with pytest.raises(DockerfileError, match=re.escape(error)):
+            read_dockerfile(path, target=target)
+        with pytest.raises(DockerfileError, match=re.escape(error)):
+            dockerfile_requirements(path, target=target)
+
+
 _HEREDOC_LIKE_LINES = [
     "RUN echo $((1<<SHIFT))",
     'RUN python -c "print(1<<n)"',
@@ -4409,7 +4499,7 @@ _UV_RUN = "FROM python:3.13\nWORKDIR /app\nCOPY {} ./\nRUN uv pip install --syst
     "requires_python, expected_code",
     [
         (None, 0),
-        (">=3.8,<3.12", 1),
+        (">=3.8,<3.12", 0),
     ],
 )
 def test_cli_dockerfile_inputs_uv_range_end_to_end(
@@ -4458,15 +4548,218 @@ def test_cli_dockerfile_inputs_uv_range_end_to_end(
     package = json.loads(captured.out)["packages"][0]
     assert package["name"] == "uvclirange"
 
+    assert package["version"] == "2.0"
+    assert package["error"] is None
+    assert package["results"] == {"linux-x86_64": "wheel"}
     if requires_python is None:
-        assert package["version"] == "2.0"
-        assert package["error"] is None
-        assert package["results"] == {"linux-x86_64": "wheel"}
+        assert "pip_refuses" not in package
+        assert "pip would refuse" not in captured.err
     else:
-        assert package["results"] == {"linux-x86_64": "unknown"}
-        assert "uv may install uvclirange 2.0" in package["error"]
-        assert "pip would install 1.0" in package["error"]
-        assert "Requires-Python" in package["error"]
+        # #643: uv takes 2.0, ignoring its Requires-Python upper bound, where pip would take 1.0. The answer is uv's,
+        # and says pip refuses that release, as for a pin.
+        assert package["pip_refuses"] == {"uvclirange-2.0-py3-none-any.whl": "requires Python >=3.8,<3.12"}
+        assert "note: 1 package is checked as uv installs it, though pip would refuse it" in captured.err
+        assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--no-cache", "--explain"]) == 0
+        assert (
+            "uvclirange 2.0 on linux-x86_64: checked as uv installs it (uv checks the Requires-Python lower bound); "
+            "pip refuses it: requires Python >=3.8,<3.12"
+        ) in capsys.readouterr().out
+
+
+def test_cli_dockerfile_inputs_uv_range_takes_a_final_release_first(tmp_path, capsys, fake_pypi, monkeypatch):
+    # #643: Django>=4.2,<=5.0rc1 installs 4.2.30 under uv 0.13.10 and 5.0rc1 under pip, on one image.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "djangolike",
+        {
+            "4.2.30": [{"filename": "djangolike-4.2.30-py3-none-any.whl", "requires_python": ">=3.8"}],
+            "5.0rc1": [{"filename": "djangolike-5.0rc1-py3-none-any.whl", "requires_python": ">=3.10"}],
+        },
+    )
+    path = _context(
+        tmp_path,
+        "FROM python:3.11\nWORKDIR /app\nCOPY uv.txt pip.txt ./\nRUN uv pip install --system -r uv.txt\n"
+        "RUN pip install -r pip.txt\n",
+        ["uv.txt", "pip.txt"],
+    )
+    for name in ("uv.txt", "pip.txt"):
+        (tmp_path / name).write_text("djangolike>=4.2,<=5.0rc1\n", encoding="utf-8")
+
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"]) == 0
+    packages = json.loads(capsys.readouterr().out)["packages"]
+    assert sorted((p["version"], p["error"]) for p in packages) == [("4.2.30", None), ("5.0rc1", None)]
+
+
+# requests' own upload times (2.32.2 on 21 May 2024, 2.32.3 on 29 May): uv 0.13.1 installs 2.32.2 for
+# requests>=2.31,<=2.32.3 with --exclude-newer 2024-05-28, and 2.32.3 without it.
+_REQUESTS_LIKE = {
+    "2.31.0": [
+        {
+            "filename": "requestslike-2.31.0-py3-none-any.whl",
+            "upload_time_iso_8601": "2023-05-22T15:12:42.313790Z",
+            "requires_python": ">=3.8",
+        }
+    ],
+    "2.32.2": [
+        {
+            "filename": "requestslike-2.32.2-py3-none-any.whl",
+            "upload_time_iso_8601": "2024-05-21T18:51:29.562156Z",
+            "requires_python": ">=3.8",
+        }
+    ],
+    "2.32.3": [
+        {
+            "filename": "requestslike-2.32.3-py3-none-any.whl",
+            "upload_time_iso_8601": "2024-05-29T15:37:47.027275Z",
+            "requires_python": ">=3.8",
+        },
+        {
+            "filename": "requestslike-2.32.3.tar.gz",
+            "upload_time_iso_8601": "2024-05-29T15:37:49.536140Z",
+            "requires_python": ">=3.8",
+        },
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    ("flag", "version", "error"),
+    [
+        ("", "2.32.3", None),
+        ("--exclude-newer 2024-05-28", "2.32.2", None),
+        ("--exclude-newer=2024-05-29T13:00:00Z", "2.32.2", None),
+        ("--exclude-newer '2024-05-29T15:37:48+00:00'", "2.32.3", None),  # its wheel, not yet its sdist
+        ("--exclude-newer 2024-05-30T00:00:00Z", "2.32.3", None),
+        # A date ends at midnight in the build's time zone: 2.32.3's wheel is before it from UTC-8 westwards (with
+        # TZ=Etc/GMT-14 uv 0.13.1 installs 2.32.2, with TZ=UTC 2.32.3), so the answer is unknown.
+        ("--exclude-newer 2024-05-29", None, "depending on the time zone it runs in"),
+    ],
+)
+def test_cli_dockerfile_inputs_uv_exclude_newer(tmp_path, capsys, fake_pypi, monkeypatch, flag, version, error):
+    # #643: a uv line's --exclude-newer, applied to each file's upload time, for a range in a -r file and on the line.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "requestslike", _REQUESTS_LIKE)
+    path = _context(
+        tmp_path,
+        f"FROM python:3.12\nWORKDIR /app\nCOPY uv.txt ./\nRUN uv pip install --system {flag} -r uv.txt\n"
+        f"RUN uv pip install --system {flag} 'requestslike>=2.31,<=2.32.3'\n",
+        ["uv.txt"],
+    )
+    (tmp_path / "uv.txt").write_text("requestslike>=2.31,<=2.32.3\n", encoding="utf-8")
+
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    packages = json.loads(capsys.readouterr().out)["packages"]
+    assert len(packages) == 2
+    for package in packages:
+        assert package["version"] == version
+        assert (package["error"] is None) if error is None else (error in package["error"])
+
+
+def test_cli_dockerfile_inputs_uv_exclude_newer_pin_uploaded_after(tmp_path, capsys, fake_pypi, monkeypatch):
+    # A pin uploaded after the cutoff is unknown, since uv won't install it; each install keeps its own cutoff, on
+    # one RUN too.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "requestslike", _REQUESTS_LIKE)
+    monkeypatch.setitem(
+        FAKE_INDEX, "otherlike", {"1.0": [{"filename": "otherlike-1.0-py3-none-any.whl", "requires_python": None}]}
+    )
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nRUN uv pip install --system otherlike && "
+        "uv pip install --system --exclude-newer 2024-05-28T00:00:00Z requestslike==2.32.3\n",
+    )
+
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    packages = {p["name"]: p for p in json.loads(capsys.readouterr().out)["packages"]}
+    assert packages["otherlike"]["error"] is None  # no cutoff, so no upload time needed
+    assert "2.32.3 was uploaded after exclude-newer" in packages["requestslike"]["error"]
+
+
+def test_cli_dockerfile_inputs_uv_exclude_newer_date_message_gives_its_span(tmp_path, capsys, fake_pypi, monkeypatch):
+    # A date is read in the build's time zone, so the message gives the span it can fall in, not one end of it.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "requestslike", _REQUESTS_LIKE)
+    path = _context(
+        tmp_path, "FROM python:3.12\nRUN uv pip install --system --exclude-newer 2024-05-28 requestslike==2.32.3\n"
+    )
+
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    (package,) = json.loads(capsys.readouterr().out)["packages"]
+    assert package["error"] == (
+        "2.32.3 was uploaded after exclude-newer (between 2024-05-28T10:00:00Z and 2024-05-29T12:00:00Z, by the "
+        "build's time zone), so uv won't install it"
+    )
+
+
+def test_cli_dockerfile_inputs_uv_exclude_newer_duration_note(tmp_path, capsys, fake_pypi, monkeypatch):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "requestslike", _REQUESTS_LIKE)
+    path = _context(tmp_path, "FROM python:3.12\nRUN uv pip install --system --exclude-newer '3 days' requestslike\n")
+
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    out = capsys.readouterr()
+    assert json.loads(out.out)["packages"][0]["version"] == "2.32.3"
+    assert "a duration counts back from the time of this run" in out.err
+    assert 'exclude-newer = "3 days" is ' in out.err
+
+
+def test_cli_dockerfile_inputs_uv_exclude_newer_without_upload_time(tmp_path, capsys, fake_pypi, monkeypatch):
+    # A file of unknown age makes the package unknown, not assumed old enough.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(
+        FAKE_INDEX, "agelesslike", {"1.0": [{"filename": "agelesslike-1.0-py3-none-any.whl", "requires_python": None}]}
+    )
+    path = _context(tmp_path, "FROM python:3.12\nRUN uv pip install --system --exclude-newer 2024-05-28 agelesslike\n")
+
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    package = json.loads(capsys.readouterr().out)["packages"][0]
+    assert "has no valid upload_time_iso_8601" in package["error"]
+
+
+@pytest.mark.parametrize(
+    ("run", "message"),
+    [
+        (
+            "RUN uv pip install --system --exclude-newer 1month -r requirements.txt",
+            "--exclude-newer must be a date, a timestamp or a duration uv reads",
+        ),
+        (
+            "RUN uv pip install --system --exclude-newer 2024-05-28 -r requirements.txt\n"
+            "RUN uv pip install --system --exclude-newer 2024-05-29 -r requirements.txt",
+            "installed again with another --exclude-newer than on line 4",
+        ),
+        (
+            "RUN uv pip install --system -r requirements.txt\n"
+            "RUN uv pip install --system --exclude-newer 2024-05-29 -r requirements.txt",
+            "installed again with another --exclude-newer than on line 4",
+        ),
+        ("RUN uv pip install --system --exclude-newer-package requests=2024-05-28 -r requirements.txt", "only reads"),
+    ],
+)
+def test_dockerfile_requirements_refuses_exclude_newer_it_cant_read(tmp_path, run, message):
+    path = _context(tmp_path, f"FROM python:3.12\nWORKDIR /app\nCOPY requirements.txt ./\n{run}\n")
+    with pytest.raises(DockerfileError, match=re.escape(message)):
+        dockerfile_requirements(path, uv_installs=set())
+
+
+def test_dockerfile_requirements_reads_exclude_newer(tmp_path):
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nWORKDIR /app\nCOPY requirements.txt ./\n"
+        "RUN uv pip install --system --exclude-newer=2024-05-28 -r requirements.txt six\n",
+    )
+    report = InputsReport()
+    assert dockerfile_requirements(path, uv_installs=set(), report=report) == [(4, tmp_path / "requirements.txt")]
+    assert report.exclude_newer == {tmp_path / "requirements.txt": "2024-05-28"}
+    assert report.named == [(4, ["six"], True)]
+    assert report.named_exclude_newer == ["2024-05-28"]
 
 
 def test_cli_dockerfile_inputs_uv_bare_name_end_to_end(tmp_path, capsys, fake_pypi, monkeypatch):
@@ -4607,7 +4900,7 @@ def test_dockerfile_requirements_refuses_pip_only_flags_on_a_uv_line(tmp_path, f
         r"--no-editable, --no-editable-package NAME, --refresh-package NAME, --reinstall-package NAME, --link-mode, "
         r"--output-format, --color, "
         r"--keyring-provider, --break-system-packages, --no-break-system-packages, --strict, "
-        r"--no-python-downloads, --system-certs and --no-deps for uv"
+        r"--no-python-downloads, --system-certs, --no-deps and --exclude-newer DATE for uv"
     )
     with pytest.raises(DockerfileError, match=message):
         dockerfile_requirements(path, uv_installs=set())
@@ -8689,6 +8982,90 @@ def test_cli_dockerfile_inputs_reads_a_multi_stage_dockerfile(tmp_path, capsys, 
         f"! {path} lines 9, 10, 11 run commands wheelgap can't see into, or copy files from another stage or image: "
         "any Python packages they bring are not in this answer."
     )
+
+
+_TARGET_DOCKERFILE = (
+    "FROM python:3.13-slim AS runtime\nCOPY requirements.txt .\nRUN pip install -r requirements.txt\n\n"
+    "FROM runtime AS test\nCOPY requirements-dev.txt .\nRUN pip install -r requirements-dev.txt\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("dockerfile", "files", "named"),
+    [
+        # #888: the example in the issue. The stage after the target isn't read.
+        (_TARGET_DOCKERFILE, [3], []),
+        (_TARGET_DOCKERFILE + "RUN poetry install\n", [3], []),
+        # The stages the target is built on are read, as for the final stage.
+        (_BASE + "RUN pip install six\nFROM base AS runtime\n" + _INSTALL + "FROM python:3.12\n", [6], [4]),
+        # A stage before the target that it isn't built on isn't read. An ONBUILD in the target runs only in a
+        # stage built FROM it, which isn't.
+        ("FROM python:3.12 AS other\nRUN poetry install\n" + _BASE + "FROM base AS runtime\n" + _INSTALL, [7], []),
+        (_BASE + "FROM base AS runtime\n" + _INSTALL + "ONBUILD RUN pip install six\nFROM runtime\n", [5], []),
+    ],
+)
+def test_dockerfile_requirements_reads_the_target_stage(tmp_path, dockerfile, files, named):
+    path = _context(tmp_path, dockerfile, files=("requirements.txt", "requirements-dev.txt"))
+    report = InputsReport()
+    found = dockerfile_requirements(path, report=report, target="Runtime")
+    assert [line for line, _ in found] == files
+    assert [line for line, _, _ in report.named] == named
+    assert report.warnings == []
+
+
+def test_dockerfile_requirements_target_stage_without_an_install_names_it(tmp_path):
+    path = _context(tmp_path, _BASE + "FROM base AS runtime\nRUN echo hi\nFROM runtime\n" + _INSTALL)
+    with pytest.raises(DockerfileError, match=r"stage runtime \(line 4\), like the 1 it builds on, has no `RUN pip"):
+        dockerfile_requirements(path, target="runtime")
+
+
+def test_cli_dockerfile_target(tmp_path, capsys, fake_pypi):
+    path = _context(tmp_path, _TARGET_DOCKERFILE, files=("requirements.txt", "requirements-dev.txt"))
+    (tmp_path / "requirements-dev.txt").write_text("nowheels==0.9\n", encoding="utf-8")
+    argv = ["--dockerfile", str(path), "--dockerfile-inputs", "--json"]
+    assert main([*argv, "--dockerfile-target", "RUNTIME"]) == 0
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert data["dockerfile_stage"] == "runtime"
+    assert [p["name"] for p in data["packages"]] == ["purewheel"]
+    assert [entry["file"] for entry in data["dockerfile_inputs"]] == ["requirements.txt"]
+    assert f"wheelgap: note: {path}: checked stage runtime (line 1)\n" in captured.err
+    # Without it, the last stage, as docker build builds it: both files, and a null stage.
+    assert main(argv) == 1
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert data["dockerfile_stage"] is None
+    assert [entry["file"] for entry in data["dockerfile_inputs"]] == ["requirements.txt", "requirements-dev.txt"]
+    assert "checked stage" not in captured.err
+    # The image is read from the target stage, with or without --dockerfile-inputs.
+    lockfile = tmp_path / "requirements-lock.txt"
+    lockfile.write_text("purewheel==3.1\n", encoding="utf-8")
+    other = _dockerfile(tmp_path, "FROM python:3.12-alpine AS runtime\nFROM python:3.13-slim\n")
+    assert main([str(lockfile), "--dockerfile", str(other), "--dockerfile-target", "runtime", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert [(t["python"], t["platform"]) for t in data["targets"]] == [("3.12", "musl-x86_64")]
+    assert data["dockerfile_stage"] == "runtime"
+    assert main([str(lockfile), "--json"]) == 0
+    assert "dockerfile_stage" not in json.loads(capsys.readouterr().out)
+
+
+def test_cli_dockerfile_target_errors(tmp_path, capsys, fake_pypi):
+    path = _context(tmp_path, _TARGET_DOCKERFILE, files=("requirements.txt", "requirements-dev.txt"))
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--dockerfile-target", "prod"]) == 2
+    err = capsys.readouterr().err
+    assert (
+        f"wheelgap: error: {path}: --dockerfile-target prod: no stage is named prod (the stages are runtime, test)"
+        in (err)
+    )
+    for argv, error in [
+        (["requirements.txt", "--dockerfile-target", "runtime"], "--dockerfile-target picks a stage of --dockerfile"),
+        (["--dockerfile", str(path), "--dockerfile-target", " "], "--dockerfile-target: STAGE is empty"),
+    ]:
+        with pytest.raises(SystemExit) as e:
+            main(argv)
+        assert e.value.code == 2
+        assert error in capsys.readouterr().err
+    assert fake_pypi == []
 
 
 def test_cli_dockerfile_inputs_reads_a_final_stage_that_uninstalls_pip(tmp_path, capsys, fake_pypi):

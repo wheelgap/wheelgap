@@ -181,7 +181,8 @@ the same way by its `[[metadata.targets]]`; see [pdm.lock](inputs.md#pdmlock).
 
 `--dockerfile PATH` takes the Python, the platform and the glibc or musl version from the image of the Dockerfile's
 final stage, such as `python:3.13-alpine` or `ghcr.io/astral-sh/uv:0.13.7-python3.13-trixie-slim`, following named
-stages like `FROM base AS runtime` back to the image they start from. `-p`, `-t`, `--glibc` and `--musl` on the
+stages like `FROM base AS runtime` back to the image they start from. For a build that stops at an earlier stage
+(`docker build --target runtime`), pass [`--dockerfile-target runtime`](cli.md#dockerfile-target). `-p`, `-t`, `--glibc` and `--musl` on the
 command line still win, and the image wins over `[tool.wheelgap]`. `-p` and `-t` together are also
 enough for an image wheelgap can't read (`FROM ubuntu:24.04`, `nvidia/cuda`, a build argument with no value): the
 run checks the targets given, with a note on [what that leaves unknown](cli.md#dockerfile).
