@@ -526,6 +526,133 @@ server instead, put it under `mcpServers` in `~/.gemini/settings.json` (or a pro
 
 Docs: [Gemini CLI extensions](https://geminicli.com/docs/extensions/).
 
+## Zed
+
+Open **Settings** > **AI** > **MCP Servers**, click **Add Server** and choose
+**Add Local Server**, or run `zed: open settings file` and add `wheelgap` under
+`context_servers` (keep any servers already there):
+
+```json
+{
+  "context_servers": {
+    "wheelgap": {
+      "command": "uvx",
+      "args": ["--from", "wheelgap", "wheelgap-mcp"],
+      "env": {}
+    }
+  }
+}
+```
+
+Back in **Settings** > **AI** > **MCP Servers**, the dot next to `wheelgap`
+turns green ("Server is active") once it has started. Docs:
+[Zed MCP](https://zed.dev/docs/ai/mcp).
+
+## Windsurf (Devin Desktop)
+
+Windsurf is now called Devin Desktop. Its MCP servers live in
+`~/.config/devin/mcp_config.json` (`%APPDATA%\devin\mcp_config.json` on Windows)
+for every project, or in `.devin/mcp_config.json` in a project to share them with
+your team:
+
+```json
+{
+  "mcpServers": {
+    "wheelgap": {
+      "command": "uvx",
+      "args": ["--from", "wheelgap", "wheelgap-mcp"]
+    }
+  }
+}
+```
+
+Then open **Customize** > **MCPs** in the Agents window and refresh the
+**This computer** list to see `wheelgap`. Docs:
+[Devin Desktop MCP](https://docs.devin.ai/desktop/cascade/mcp) and its
+[config format](https://docs.devin.ai/cli/extensibility/mcp/configuration).
+
+## Cline
+
+In the Cline extension, click the **MCP Servers** icon at the top of the Cline
+panel, open the **Configure** tab and click **Configure MCP Servers**. That
+opens `cline_mcp_settings.json`; add `wheelgap` under `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "wheelgap": {
+      "command": "uvx",
+      "args": ["--from", "wheelgap", "wheelgap-mcp"],
+      "disabled": false
+    }
+  }
+}
+```
+
+With the Cline CLI, one command does it (its file is
+`~/.cline/data/settings/cline_mcp_settings.json`, or whatever
+`CLINE_MCP_SETTINGS_PATH` names):
+
+```bash
+cline mcp add wheelgap --yes -- uvx --from wheelgap wheelgap-mcp
+```
+
+`cline mcp` then lists the configured servers and whether each is enabled. Docs:
+[Cline MCP configuration](https://docs.cline.bot/mcp/configuring-mcp-servers).
+
+## JetBrains AI Assistant and Junie
+
+**AI Assistant:** open **Settings** > **Tools** > **AI Assistant** > **Model
+Context Protocol (MCP)**, click **Add**, choose **STDIO** and paste:
+
+```json
+{
+  "mcpServers": {
+    "wheelgap": {
+      "command": "uvx",
+      "args": ["--from", "wheelgap", "wheelgap-mcp"]
+    }
+  }
+}
+```
+
+Choose whether it's for every project or only this one, click **OK**, then
+**Apply** to start it. The **Status** column shows whether it connected, and
+clicking the status icon lists its tools.
+
+**Junie:** put the same JSON in `.junie/mcp/mcp.json` at the project root to
+share it with your team, or in `~/.junie/mcp/mcp.json` to have it in every
+project. Run `/mcp` in Junie: `wheelgap` should show as **Active**, and
+`/mcp wheelgap` lists its tools.
+
+Docs: [AI Assistant MCP](https://www.jetbrains.com/help/ai-assistant/mcp.html)
+and [Junie MCP](https://junie.jetbrains.com/docs/junie-cli-mcp-configuration.html).
+
+## Amp
+
+```bash
+amp mcp add wheelgap -- uvx --from wheelgap wheelgap-mcp
+```
+
+Or add it under `amp.mcpServers` in `~/.config/amp/settings.json` (every
+project) or `.amp/settings.json` (this project):
+
+```json
+{
+  "amp.mcpServers": {
+    "wheelgap": {
+      "command": "uvx",
+      "args": ["--from", "wheelgap", "wheelgap-mcp"]
+    }
+  }
+}
+```
+
+Amp won't run a server from a project's `.amp/settings.json` until you approve
+it: the CLI asks the first time, `amp mcp doctor` shows `awaiting approval`
+until then, and `amp mcp approve wheelgap` approves it. Docs:
+[Amp MCP](https://ampcode.com/docs/customize/mcp).
+
 ## Try it
 
 Open a project that has a `uv.lock` and ask:
