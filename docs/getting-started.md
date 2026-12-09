@@ -41,6 +41,20 @@ a directory, or package names. [Inputs](inputs.md#which-file-is-read) has the de
 `@latest` makes uv fetch the newest release: plain `uvx wheelgap` can reuse an older copy that uv installed or
 cached. Pin one (`uvx wheelgap@0.19.0`) when the result must not change between runs.
 
+### With Poetry
+
+If you use Poetry 2, the plugin adds a `poetry wheelgap` command that checks your `poetry.lock`:
+
+```bash
+poetry self add poetry-plugin-wheelgap
+poetry wheelgap -p 3.15 -t linux-x86_64,win-arm64
+```
+
+It takes wheelgap's arguments, reads `[tool.wheelgap]` from `pyproject.toml`, and exits with wheelgap's exit code,
+so `poetry wheelgap --fail-on missing` works as a CI step. Poetry keeps a few options for itself (`-q`, `--no-cache`,
+...): put those after `--`. The [plugin's README](https://github.com/wheelgap/wheelgap/tree/main/integrations/poetry)
+has the details.
+
 ## Pick your Python and platforms
 
 With no flags and no configuration, wheelgap checks the Python it runs on (or the one in a `.python-version` file next

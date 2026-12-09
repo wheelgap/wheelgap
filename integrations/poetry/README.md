@@ -10,11 +10,11 @@ $ poetry wheelgap -p 3.15 -t linux-x86_64,win-arm64
 
 It needs Poetry 2.
 
-> This plugin isn't on PyPI yet. Until it is, install it from this repository:
->
-> ```bash
-> poetry self add "poetry-plugin-wheelgap @ git+https://github.com/wheelgap/wheelgap.git#subdirectory=integrations/poetry"
-> ```
+Install it into Poetry's own environment:
+
+```bash
+poetry self add poetry-plugin-wheelgap
+```
 
 ## What it checks
 
