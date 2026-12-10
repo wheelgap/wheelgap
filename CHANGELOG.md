@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The CI guide now shows how to add a default-branch workflow badge for wheel coverage.
 - `wheelgap init --no-action` writes a read-only PR gate with hash-pinned wheels and plain shell steps instead of the wheelgap Action.
 - `--fix` for a `uv.lock` no longer raises a requirement's lower bound to a release whose `Requires-Python` leaves out an older Python the lock covers, which left that Python with no release and the lock unresolvable: `pandas>=2.1.1,<3` became `pandas>=3.0.6` for a project that still supports Python 3.10, while pandas 3 needs 3.11. It lifts the cap instead (`pandas>=2.1.1,<4`) and adds `--upgrade-package` to `uv lock`, so uv keeps 2.3.3 on 3.10 and locks pandas 3 from 3.11 on. The watch issue's fix follows. When uv doesn't resolve as it does by default (a `resolution`, `fork-strategy` or `prerelease = "allow"` setting), no edit is named, and the advice says to split the requirement with a `python_version` marker. (#1040, closes #1038, thanks [@maoji-y](https://github.com/maoji-y))
 - `--dockerfile-inputs` reads `UV_EXCLUDE_NEWER` in a Dockerfile ENV or a direct `RUN UV_EXCLUDE_NEWER=… uv pip install` prefix. As in uv, the flag overrides the environment, a prefix only applies to its own install, and an empty value without the flag is invalid. Unknown values and copied uv settings still stop the check. (#1033, closes #1024, thanks [@dongheun89](https://github.com/dongheun89))

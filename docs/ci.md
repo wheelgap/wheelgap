@@ -149,6 +149,46 @@ or not `comment: true` posts it.
 The step's result is wheelgap's exit code: [`--fail-on missing`](cli.md#fail-on), [`--ignore`](cli.md#ignore) and
 [`--exit-zero`](cli.md#exit-zero) in `args` work as they do on the command line.
 
+### Workflow status badge
+
+Add the workflow badge to your README, replacing `OWNER`, `REPO`, the workflow filename and the branch
+with your own values:
+
+```markdown
+[![wheelgap](https://github.com/OWNER/REPO/actions/workflows/wheelgap.yml/badge.svg?branch=main)](https://github.com/OWNER/REPO/actions/workflows/wheelgap.yml)
+```
+
+A pull-request-only workflow gives the default-branch badge no status. Keep the
+`pull_request` trigger and add a push to your default branch and a weekly schedule.
+The schedule runs on the default branch and picks up upstream wheel changes even when
+your repository has no new commits:
+
+```yaml
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 6 * * 1'
+```
+
+On a push or scheduled run, check the whole lockfile. `compare-to: base` requires a
+`pull_request` event, and `comment: true` needs a pull request to post to. If you use
+the pull-request gate above in the same workflow, make those inputs conditional:
+
+```yaml
+          compare-to: ${{ github.event_name == 'pull_request' && 'base' || '' }}
+          comment: ${{ github.event_name == 'pull_request' && 'true' || 'false' }}
+```
+
+Keep the checkout history for the PR comparison. The whole-lockfile check only needs
+`contents: read`. If you want PR comments, grant `pull-requests: write` only to the PR
+job, or omit `comment` and use the job summary with read-only permissions.
+
+A passing badge means no gap matched the configured `--fail-on` statuses. A failing
+badge means the check found a gap that trips that setting, or the workflow errored.
+A badge with no status means the workflow has not run on the selected branch.
+
 ### Without the Action {#without-the-action}
 
 Use `wheelgap init --no-action --yes` if you want the pull request gate without the wheelgap GitHub Action.
