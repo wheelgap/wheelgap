@@ -14,6 +14,7 @@ It never changes a status, the summary or the exit code.
 from __future__ import annotations
 
 import datetime as dt
+import math
 import re
 from dataclasses import dataclass
 
@@ -30,7 +31,7 @@ _NAME = re.compile(r"[A-Z0-9]|[A-Z0-9][A-Z0-9._-]*[A-Z0-9]", re.IGNORECASE | re.
 # A link goes onto the terminal and into Markdown: https only, and nothing that could end a line, a code span or a
 # link, or start a workflow command.
 _URL = re.compile(
-    r"https://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~%!$&'*+,;=:@/-]*)?(?:[?#][A-Za-z0-9._~%!$&'*+,;=:@/?-]*)?",
+    r"https://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~%!$&'*+,;=:/-]*)?(?:[?#][A-Za-z0-9._~%!$&'*+,;=:/?-]*)?",
     re.ASCII,
 )
 _URL_MAX = 300
@@ -76,36 +77,36 @@ def _optional(entry: dict, key: str, read) -> tuple[bool, object]:
 
 
 def _days(value: object) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _MAX_RELEASE_DAYS:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
-    return value
+    rounded = round(value)
+    if not 1 <= rounded <= _MAX_RELEASE_DAYS:
+        return None
+    return rounded
 
 
 def _entry(e: object) -> dict[str, State] | None:
-    """One package's states by target key, or None if any field isn't exactly what's expected. A target whose state
-    wheelgap doesn't know is left out, so a newer feed's new state says nothing instead of something wrong."""
+    """One package's states by target key, or None if the package entry itself isn't a mapping with a targets dict.
+    A bad optional field is dropped on its own, and a bad target or unknown state is left out without dropping the
+    rest."""
     if not isinstance(e, dict) or not isinstance(e.get("targets"), dict):
         return None
-    ok_release, last_release = _optional(e, "last_release", _date)
-    ok_days, days = _optional(e, "median_release_days", _days)
-    if not (ok_release and ok_days):
-        return None
+    _, last_release = _optional(e, "last_release", _date)
+    _, days = _optional(e, "median_release_days", _days)
     out: dict[str, State] = {}
     for key, raw in e["targets"].items():
         if not (isinstance(key, str) and _TARGET.fullmatch(key)) or not isinstance(raw, dict):
-            return None
+            continue
         state = raw.get("state")
-        if not isinstance(state, str):
-            return None
-        if state not in STATES:
+        if not isinstance(state, str) or state not in STATES:
             continue
         ok_url, url = _optional(raw, "url", _url)
         ok_date, when = _optional(raw, "date", _date)
         ok_ask, ask = _optional(raw, "where_to_ask", _url)
         if not (ok_url and ok_date and ok_ask):
-            return None
+            continue
         if state in (REQUESTED, PR_OPEN, MERGED) and url is None:
-            return None  # the feed's own rule: each of these states can be traced to a link
+            continue  # the feed's own rule: each of these states can be traced to a link
         out[key] = State(state, url, when, ask, last_release, days)  # type: ignore[arg-type]
     return out
 
@@ -176,8 +177,14 @@ def text(name: str, state: State) -> str | None:
         return f"an open pull request adds this wheel{active}: {state.url}"
     merged = f" on {_day(state.date)}" if state.date else ""
     said = f"a change that adds this wheel was merged{merged} but isn't released yet: {state.url}"
-    if state.median_release_days is not None:
-        said += f"; {name} usually releases every ~{state.median_release_days} days"
+    stale_cadence = (
+        state.last_release is not None
+        and state.median_release_days is not None
+        and (dt.date.today() - state.last_release).days > 3 * state.median_release_days
+    )
+    if state.median_release_days is not None and not stale_cadence:
+        unit = "day" if state.median_release_days == 1 else "days"
+        said += f"; {name} usually releases every ~{state.median_release_days} {unit}"
         if state.last_release:
             said += f" (last on {_day(state.last_release)})"
     return said
