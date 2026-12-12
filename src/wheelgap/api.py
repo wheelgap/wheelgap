@@ -349,6 +349,8 @@ def check_packages(
         )
         resolve_deps(source, targets)
         fill_all(source.packages, workers=workers, pythons=pythons)
+        if uv := {canonicalize_name(n) for n in uv_names}:
+            restore_uv_python_files([p for p in source.packages if canonicalize_name(p.name) in uv], pythons)
         rows = [r for r in check([source], targets) if r.needed]
         issues = explain_issues_urls(rows, [source])
         return [

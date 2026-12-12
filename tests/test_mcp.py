@@ -3865,6 +3865,15 @@ def test_explain_install_failure_slow_install_checks_what_it_built(fake_pypi, na
     ]
 
 
+def test_explain_install_failure_a_failed_install_reports_only_the_failure(fake_pypi):
+    # #1062: a log with a failed build is read as before, with no built or from_log_notes keys.
+    result = explain_failure(log=install_log("pip23-laggard.log"), python="3.13", targets=["win-amd64"])
+    assert result["isError"] is False
+    data = result["structuredContent"]
+    assert "built" not in data and "from_log_notes" not in data
+    assert not any("built these from source" in note for note in data["notes"])
+
+
 def test_explain_install_failure_slow_uv_install_takes_uvs_requires_python_rule(fake_pypi):
     # #1062: a package uv builds is checked under uv's Requires-Python rule. fixme 1.2's wheel says <3.14, which pip
     # refuses on 3.14 (so the sdist is built) but uv installs, so the wheel is the answer, as --from-log gives it.

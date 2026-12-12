@@ -595,7 +595,8 @@ TOOLS: list[dict[str, Any]] = [
             "version the log names (pip's lines, else an exact pin on a pip install line in the log; with no version "
             "anywhere, the latest release, with a note saying so), as check_package does with explain: true. "
             "A slow install's log (no failed build, but packages built from source on the way, as wheelgap --from-log "
-            "reads it) is checked the same way, with built: true and from_log_notes (sdist-only builds, by kind): "
+            "reads it) is checked the same way (at most 100 built packages), with built: true and from_log_notes "
+            "(sdist-only builds, by kind): "
             "those packages built and installed, they didn't fail. "
             "Returns targets, ok (true only if every failed package installs without "
             "building on every target), packages (one entry per failed package, in the order the log names them, "
@@ -1751,7 +1752,8 @@ def _explain_install_failure(args: dict[str, Any]) -> dict[str, Any]:
     if on_pypy:
         notes.append(
             "the install log's build ran on PyPy, and wheelgap checks CPython wheels only: the answers are for "
-            "CPython and don't say why the build failed there (PyPy wheels carry pp tags, such as pp311, not cp ones)"
+            f"CPython and don't say why {'it built from source' if slow else 'the build failed'} there (PyPy wheels "
+            "carry pp tags, such as pp311, not cp ones)"
         )
     unversioned = {canonicalize_name(name) for name, version in failures if version is None}
     for r in results:
