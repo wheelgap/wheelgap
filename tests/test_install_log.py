@@ -863,6 +863,34 @@ def test_a_pinned_log_has_empty_from_log_notes(capsys, fake_pypi):
     assert json.loads(out)["from_log_notes"] == []
 
 
+def test_from_log_json_says_failed_or_built(capsys, fake_pypi):
+    _, out, _ = run(capsys, *from_log("pip23-laggard.log", "-t", "win-amd64", "--json"))
+    assert json.loads(out)["from_log"] == {"kind": "failed"}
+    _, out, _ = run(capsys, *from_log("uv-built.log", "-t", "linux-x86_64", "--json"))
+    assert json.loads(out)["from_log"] == {"kind": "built"}
+
+
+def test_from_log_json_has_no_from_log_without_from_log(capsys, fake_pypi):
+    # A plain package check: no log was read, so neither key belongs in the report.
+    _, out, _ = run(capsys, "laggard==1.0", "-p", "3.13", "-t", "win-amd64", "--json", "--no-cache")
+    report = json.loads(out)
+    assert "from_log" not in report and "from_log_notes" not in report
+
+
+@pytest.mark.parametrize(
+    "name,target,line",
+    [
+        ("pip23-laggard.log", "win-amd64", "The install log has failed builds"),
+        ("uv-built.log", "linux-x86_64", "The install log built these from source"),
+    ],
+)
+def test_from_log_markdown_says_failed_or_built_under_the_heading(capsys, fake_pypi, name, target, line):
+    _, out, _ = run(capsys, *from_log(name, "-t", target, "--markdown"))
+    lines = out.splitlines()
+    assert line in lines
+    assert lines.index(line) > next(i for i, text in enumerate(lines) if text.startswith("### wheelgap:"))
+
+
 def test_uv_failures_are_read_when_buildkit_steps_interleave():
     # uv names the version on its failure line, so other steps' lines in between don't matter.
     text = "#7 1.0 Resolved 1 package\n#8 1.1 Collecting other==1.0\n#7 2.0 × Failed to build `nowheels==0.9`\n"

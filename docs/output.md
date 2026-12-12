@@ -693,6 +693,10 @@ check, each with its `file` and `why` (`[]` in the usual case), and `other_requi
 `compiled`, whether it looks like `pip-compile`, `uv pip compile` or `uv export` output that pins everything (a hint
 for which to check next, never used to choose; those come first), and `[]` otherwise. The key is absent when no input was a directory. See
 [Which file is read](inputs.md#which-file-is-read).
+`from_log` (with [`--from-log`](cli.md#from-log) only) says whether the log was a failed install or a slow one:
+`{"kind": "failed"}` when the packages checked failed to build, or `{"kind": "built"}` when there was no failed
+build and they were built from source on the way. The key is absent without `--from-log`. `--markdown` says the same
+in one line under the heading: "The install log has failed builds" or "The install log built these from source".
 `from_log_notes` (with [`--from-log`](cli.md#from-log) only, `[]` in the usual case) lists each
 failed package checked at its latest release because the log doesn't name its version, one object each: `name`,
 `version` (the release checked), `kind` (`latest`) and the `message` the note on stderr has. In a slow install's log

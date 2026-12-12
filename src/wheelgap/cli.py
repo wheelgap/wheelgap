@@ -1236,6 +1236,7 @@ def report_json(
     directory_inputs: list[dict[str, object]] | None = None,
     image_unread: bool = False,
     dockerfile_stage: tuple[str | None] | None = None,
+    from_log_kind: str | None = None,
     from_log_notes: list[dict[str, str]] | None = None,
     lockdown_plan: dict[str, object] | None = None,
     tracker_urls: dict[int, str] | None = None,
@@ -1384,6 +1385,8 @@ def report_json(
         report["dockerfile_warnings"] = dockerfile_warnings
     if directory_inputs:  # an input was a directory: the file read from each, and why
         report["directory_inputs"] = directory_inputs
+    if from_log_kind is not None:  # --from-log: a failed install, or a slow one that built from source
+        report["from_log"] = {"kind": from_log_kind}
     if from_log_notes is not None:  # --from-log: what it assumed, and versions the log doesn't name
         report["from_log_notes"] = from_log_notes
     if lockdown_plan is not None:  # --lockdown: the settings, and what they allow or can't
@@ -1772,6 +1775,7 @@ def render_markdown(
     fix_hint: str | None = None,
     not_covered: list[str] | None = None,
     tracker_urls: dict[int, str] | None = None,
+    from_log_kind: str | None = None,
 ) -> list[str]:
     """The same report as the text output, as GitHub-flavoured Markdown (for a job summary or a PR comment).
     `not_covered` says what a --dockerfile-inputs answer doesn't cover (dockerfile_qualifiers): the headline then
@@ -1802,6 +1806,13 @@ def render_markdown(
         out = [
             f"### wheelgap: every package has a wheel for {'all ' if n_t > 1 else ''}{n_t} target{'s' * (n_t > 1)}"
             + apart_from_ignored(rows),
+            "",
+        ]
+    if from_log_kind is not None:  # --from-log: say whether the log was a failed install or a slow one
+        out += [
+            "The install log has failed builds"
+            if from_log_kind == "failed"
+            else "The install log built these from source",
             "",
         ]
     pys = ", ".join(dict.fromkeys(t.python for t in targets))
@@ -3135,6 +3146,7 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
                 config["python"] = [sync_python]
         from_log_text: str | None = None
         from_log_assumed: str | None = None  # the note on what --from-log assumed, also in from_log_notes
+        from_log_kind: str | None = None  # --from-log: "failed", or "built" for a slow install (#1067)
         if args.from_log is not None and not args.dockerfile and not (args.python and args.target):
             from_log_text = read_log(args.from_log)
             logged = log_install_target(from_log_text, need_python=not args.python, need_platform=not args.target)
@@ -3318,6 +3330,7 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
                 if e.kind != NO_FAILURE or not (built := built_packages(log_text)):
                     raise
                 failures = [(name, version) for name, version, _ in built]
+            from_log_kind = "built" if built else "failed"
             on_pypy = ran_on_pypy(log_text)
             from_uv = uv_failed_names(log_text)  # uv's failed builds follow uv's Requires-Python rule (restored below)
             from_uv |= {canonicalize_name(name) for name, _, by_uv in built if by_uv}
@@ -4440,6 +4453,7 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
                 if args.dockerfile
                 else None,
                 directory_inputs=directory_inputs_json(sources),
+                from_log_kind=from_log_kind if args.from_log is not None else None,
                 from_log_notes=from_log_notes if args.from_log is not None else None,
                 lockdown_plan=None
                 if lockdown_plan is None
@@ -4484,6 +4498,7 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
                         fix_hint=fix_hint,
                         not_covered=not_covered,
                         tracker_urls=tracker_urls,
+                        from_log_kind=from_log_kind if args.from_log is not None else None,
                     ),
                     *fix.markdown_lines(fix_cells or [], multi_py, unlooked, fix_issues),
                     *gapwheels.markdown_lines(
