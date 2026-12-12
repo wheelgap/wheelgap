@@ -87,7 +87,8 @@ def _days(value: object) -> int | None:
 
 def _entry(e: object) -> dict[str, State] | None:
     """One package's states by target key, or None if the package entry itself isn't a mapping with a targets dict.
-    A bad optional field is dropped on its own, and a bad target or unknown state is left out without dropping the rest."""
+    A bad optional field is dropped on its own, and a bad target or unknown state is left out without dropping the
+    rest."""
     if not isinstance(e, dict) or not isinstance(e.get("targets"), dict):
         return None
     _, last_release = _optional(e, "last_release", _date)
