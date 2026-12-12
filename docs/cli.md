@@ -813,7 +813,7 @@ A wheel that would fit but whose release was yanked is named with the reason `ya
 ### `--from-log` {#from-log}
 
 `--from-log FILE` reads a failed pip, uv, Poetry or PDM install log (`-` reads stdin), finds the
-packages that failed to build, and checks each one as `--explain --suggest` does: why no wheel fits, and the release
+packages that failed to build (or, in a slow install's log, the packages it built from source), and checks each one as `--explain --suggest` does: why no wheel fits, and the release
 that has one. When `-p` isn't given, the Python is read from the log: uv's own `Using CPython 3.13.1 interpreter at:`
 line (or a uv-managed Python's `Using CPython 3.12.15`; `+freethreaded` reads as `3.14t`), uv pip's `Using Python
 3.12.3 environment at:` line, or a pip build folder such as `build/lib.linux-x86_64-cpython-313` or
@@ -831,6 +831,23 @@ If the log names no Python, or more than one, it's an error.
 ```bash
 wheelgap --from-log install.log -p 3.13 -t win-arm64
 pip install -r requirements.txt 2>&1 | wheelgap --from-log - -p 3.13 -t win-arm64
+```
+
+It reads a slow install too: one that works, but builds packages from source on the way, which on an emulated arm64
+Docker build can take many minutes. When the log has no failed build, `--from-log` checks the packages it built
+instead: uv's `Built NAME==VERSION` lines, and pip's `Created wheel for NAME: filename=...` for a package the log
+collects from an index (a column-0 `Collecting NAME` line), once the install finishes (uv's `Installed N packages`,
+pip's `Successfully installed`, or `Successfully built NAME` for `pip wheel`). A run's own error line after that
+(`error:`, `ERROR:`, `×`) makes the log a failed one instead, so give it the install's output rather than a whole CI
+job's if a later step prints one. A local project, an editable install and a URL (uv's
+`Built NAME @ file:///...`, pip's `Processing ./src`, `Collecting NAME @ https://...`) are the project itself, so they
+aren't checked. A package built at two versions is an error, as is a log that built more than 100 (an install that
+refused wheels). A note names what was built, and another each built release that publishes no wheel for any Python
+or platform, only its sdist, since no Python or platform change helps those (in `--json` as
+[`from_log_notes`](output.md#json) with `kind` `sdist-only`). A log with a failed build is read for its failures only.
+
+```bash
+docker buildx build --platform linux/arm64 --progress=plain . 2>&1 | wheelgap --from-log - -t linux-aarch64 --fix
 ```
 
 It reads pip's summary at the end (`Failed to build NAME`; pip 24.1 to 25.1's `Failed to build installable wheels for
