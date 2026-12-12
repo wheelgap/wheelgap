@@ -28,7 +28,11 @@ the standard library and that file, never wheelgap.
   issue, an open pull request, merged but not released), each with the line `wheelgap --fix` prints. The state marker
   remembers each one's state, and an open issue is edited when one moves, as quietly as for a fix. They never open,
   reopen or close the issue: that stays with the gaps that have a fix. A run whose report has no upstream state at
-  all (the feed couldn't be read) leaves an issue as it is on that account, rather than drop what it listed.
+  all (the feed couldn't be read) leaves an issue as it is on that account, rather than drop what it listed, and
+  when it edits the issue for a fix it keeps the list the issue had.
+- The list gives way to the fixes when the issue would be too long for GitHub (#1056): it is shortened to fewer
+  items and "and N more", or left out, and the state marker remembers only what the body shows, so the same
+  shortened list on the next run is no change.
 """
 
 from __future__ import annotations
@@ -55,6 +59,10 @@ WHAT_FIXES = ("upgrade", "gap_wheel")
 # upstream.STATES: where a gap with no fix stands upstream, as `wheelgap --fix --json` reports it.
 UPSTREAM_STATES = ("none", "requested", "pr-open", "merged-unreleased", "released")
 MAX_WAITING = 50  # list items; past that, a count
+WAITING_HEAD = "<p>No fix yet, and where each wheel stands upstream:</p>"
+# One line of the waiting list as waiting_lines writes it; a list carried over from the issue must be only these.
+_WAITING_ITEM = re.compile(r"<li><code>[^<>]*</code>(?: <code>[^<>]*</code>)? for <code>[^<>]*</code>: [^<>]*</li>")
+_WAITING_MORE = re.compile(r"<li>and [0-9]+ more</li>")
 FOOTER = (
     "<p>A scheduled wheelgap run keeps this issue up to date: it edits it as fixes come and go, and closes it when no "
     "gap with a fix is left. It never comments.</p>"
@@ -173,16 +181,20 @@ def read_state(body: object) -> dict[str, str]:
     return gaps
 
 
-def read_upstream(body: object) -> dict[str, str]:
-    """The last run's upstream state per waiting gap, from the same marker; {} for a body written before #1030, or
-    for anything but what this file wrote."""
+def _marker_state(body: object) -> dict:
     if not isinstance(body, str) or not (found := STATE.search(body)):
         return {}
     try:
         state = json.loads(base64.b64decode(found.group(1), validate=True).decode("utf-8"))
     except (binascii.Error, ValueError, UnicodeDecodeError):
         return {}
-    waiting = state.get("upstream") if isinstance(state, dict) and state.get("v") == 1 else None
+    return state if isinstance(state, dict) and state.get("v") == 1 else {}
+
+
+def read_upstream(body: object) -> dict[str, str]:
+    """The last run's upstream state per waiting gap the issue shows, from the same marker; {} for a body written
+    before #1030, or for anything but what this file wrote."""
+    waiting = _marker_state(body).get("upstream")
     if not isinstance(waiting, dict) or not all(
         isinstance(k, str) and v in UPSTREAM_STATES for k, v in waiting.items()
     ):
@@ -190,10 +202,20 @@ def read_upstream(body: object) -> dict[str, str]:
     return waiting
 
 
-def state_line(gaps: dict[str, dict], waiting: dict[str, dict] | None = None) -> str:
+def read_upstream_more(body: object) -> int:
+    """How many waiting gaps the issue's list left out ("and N more"), from the marker; 0 when it left none out."""
+    more = _marker_state(body).get("upstream_more")
+    return more if isinstance(more, int) and not isinstance(more, bool) and more > 0 else 0
+
+
+def state_line(gaps: dict[str, dict], waiting: dict[str, dict] | None = None, more: int = 0) -> str:
+    """The hidden state: each gap with a fix, and each waiting gap the body shows with how many it left out. A
+    body that shows none leaves the waiting keys out, so it reads as before #1030."""
     state: dict[str, object] = {"v": 1, "gaps": {key: fix_summary(entry["fix"]) for key, entry in gaps.items()}}
-    if waiting:  # left out when there is none, so a body without them is what it was before #1030
+    if waiting:
         state["upstream"] = {key: entry["state"] for key, entry in waiting.items()}
+    if waiting and more:
+        state["upstream_more"] = more
     encoded = base64.b64encode(json.dumps(state, sort_keys=True).encode("utf-8")).decode("ascii")
     return f"<!-- wheelgap-watch-state {encoded} -->"
 
@@ -217,10 +239,11 @@ def decide(
     issue: dict | None,
     unsure: set[str] | frozenset[str] = frozenset(),
     waiting: dict[str, dict] | None = None,
+    more: int = 0,
 ) -> str:
     """What to do with the issue: create, edit, reopen, close or none. `unsure`: keys this run can't answer for.
-    `waiting`: the gaps with no fix whose upstream state the report gives; a state that moved edits an open issue,
-    and nothing else."""
+    `waiting`: the waiting gaps the body will show, and `more` how many it leaves out; a state that moved, or a
+    shorter or longer list, edits an open issue, and nothing else."""
     now = {key: fix_summary(entry["fix"]) for key, entry in current.items()}
     if issue is None:
         return "create" if now else "none"
@@ -233,8 +256,9 @@ def decide(
         if now != before:
             return "edit"
         moved = {key: entry["state"] for key, entry in (waiting or {}).items()}
+        old = issue.get("body")
         # No upstream state at all this time reads as "the feed couldn't be read", not as "every state is gone".
-        return "edit" if moved and moved != read_upstream(issue.get("body")) else "none"
+        return "edit" if moved and (moved != read_upstream(old) or more != read_upstream_more(old)) else "none"
     # Closed: by this run when nothing was left, or by a person. Either way, only something new reopens it.
     return "reopen" if set(now) - set(before) else "none"
 
@@ -272,9 +296,10 @@ def title(n: int) -> str:
     return f"wheelgap: {n} gap{'s' * (n != 1)} now {'has' if n == 1 else 'have'} a fix"
 
 
-def waiting_lines(waiting: dict[str, dict]) -> list[str]:
+def waiting_lines(waiting: dict[str, dict], more: int = 0) -> list[str]:
     """The gaps with no fix and where each stands upstream, as inert HTML: the line `wheelgap --fix` prints, escaped
-    whole (its link is plain text). A released one has no line: the next check finds the wheel itself."""
+    whole (its link is plain text), and "and N more" for the `more` left out. A released one has no line: the next
+    check finds the wheel itself."""
     items = []
     for entry in waiting.values():
         if entry["text"] is None:
@@ -284,11 +309,47 @@ def waiting_lines(waiting: dict[str, dict]) -> list[str]:
             f"<li>{ac.code(entry['name'])}{version} for {ac.code(entry['target'])}: "
             f"{ac.esc(entry['text'], ac.MAX_MESSAGE)}</li>"
         )
+    if more:
+        items.append(f"<li>and {more} more</li>")
     if not items:
         return []
-    if len(items) > MAX_WAITING:
-        items = [*items[: MAX_WAITING - 1], f"<li>and {len(items) - MAX_WAITING + 1} more</li>"]
-    return ["", "<p>No fix yet, and where each wheel stands upstream:</p>", "<ul>", *items, "</ul>"]
+    return ["", WAITING_HEAD, "<ul>", *items, "</ul>"]
+
+
+def shortened(waiting: dict[str, dict], keep: int) -> tuple[dict[str, dict], int]:
+    """The waiting gaps up to the `keep`-th one with a line, and how many with a line that leaves out. Released
+    gaps have no line, so they cost nothing and stay in."""
+    shown: dict[str, dict] = {}
+    lines = 0
+    for key, entry in waiting.items():
+        if entry["text"] is not None:
+            if lines == keep:
+                continue
+            lines += 1
+        shown[key] = entry
+    return shown, sum(entry["text"] is not None for entry in waiting.values()) - lines
+
+
+def kept_list(old_body: object) -> list[str] | None:
+    """The waiting list an issue's body already shows, to keep on a run that edits it with no upstream state: the
+    lines exactly as waiting_lines wrote them, or None for anything else (an edited body is not carried over)."""
+    if not isinstance(old_body, str) or not read_upstream(old_body):
+        return None
+    lines = old_body.split("\n")
+    try:
+        start = lines.index(WAITING_HEAD)
+    except ValueError:
+        return None
+    if start < 1 or lines[start - 1] != "" or start + 1 >= len(lines) or lines[start + 1] != "<ul>":
+        return None
+    out = ["", WAITING_HEAD, "<ul>"]
+    for line in lines[start + 2 :]:
+        if line == "</ul>":
+            return [*out, line]
+        if not (_WAITING_ITEM.fullmatch(line) or _WAITING_MORE.fullmatch(line)):
+            return None
+        out.append(line)
+    return None
 
 
 def body(
@@ -297,11 +358,21 @@ def body(
     lockfile: str,
     head: str,
     waiting: dict[str, dict] | None = None,
+    more: int = 0,
+    kept: tuple[list[str], dict[str, str], int] | None = None,
 ) -> str:
-    """The issue's body, markers first; the rest inert HTML, as action_compare.py writes its report."""
+    """The issue's body, markers first; the rest inert HTML, as action_compare.py writes its report. `waiting` is
+    shown with `more` left out; `kept` is a list carried over from the issue as it was (its lines, its states and
+    its count left out), for a run with no upstream state of its own."""
     at = f" at {ac.code(head)}" if head else ""
-    listed = waiting if current else None  # a closed issue lists nothing, so it remembers no upstream state either
-    out = [marker(lockfile), state_line(current, listed), f"### {title(len(current))}", ""]  # fixed text and a count
+    if not current:  # a closed issue lists nothing, so it remembers no upstream state either
+        waiting, more, kept = None, 0, None
+    if kept is not None:
+        lines, states, more = kept
+        listed: dict[str, dict] | None = {key: {"state": state} for key, state in states.items()}
+    else:
+        lines, listed = waiting_lines(waiting or {}, more), waiting
+    out = [marker(lockfile), state_line(current, listed, more), f"### {title(len(current))}", ""]  # fixed, a count
     if not current:
         out += [
             f"<p>Checked {ac.code(lockfile)}{at}. No gap in it has a fix right now, so this issue is closed. The "
@@ -345,7 +416,7 @@ def body(
         items.append(f"<li>{ac.GAP_WHEEL_NOTE}</li>")
     if items:
         out += ["", "<p>How to fix:</p>", "<ul>", *items, "</ul>"]
-    out += waiting_lines(waiting or {})
+    out += lines
     out += ["", FOOTER]
     return "\n".join(out)
 
@@ -372,12 +443,34 @@ def run(args: argparse.Namespace) -> int:
     current = fixed_gaps(data)
     unsure = unsure_gaps(data)
     waiting = waiting_gaps(data)
-    action = decide(current, issue, unsure, waiting)
     previous = read_state(issue.get("body")) if issue is not None else {}
-    text = body(current, previous, args.lockfile, head[:7], waiting)
+    old = issue.get("body") if issue is not None else None
+    kept = None
+    if not waiting and (lines := kept_list(old)) is not None:
+        kept = (lines, read_upstream(old), read_upstream_more(old))  # the feed wasn't read: keep what it showed
+
+    def draft(shown, more, carried):
+        # Sized as if every fix were new since the last check, the longest the table gets: how much of the list
+        # fits then depends on the report alone, so a second run with the same report shortens it the same way.
+        return body(current, {}, args.lockfile, head[:7], shown, more, carried)
+
+    # The list gives way to the fixes: fewer items and "and N more" until the issue fits, else none at all.
+    lines_total = sum(entry["text"] is not None for entry in waiting.values())
+    keep = lines_total if lines_total <= MAX_WAITING else MAX_WAITING - 1
+    shown, more = shortened(waiting, keep)
+    text = draft(shown, more, kept)
+    while len(text) > ac.MAX_COMMENT and (kept is not None or shown or more):
+        if kept is not None or keep == 0:
+            kept, shown, more = None, {}, 0
+        else:
+            keep //= 2
+            shown, more = shortened(waiting, keep)
+        text = draft(shown, more, kept)
     if len(text) > ac.MAX_COMMENT:
         print("wheelgap: watch: the issue would be too long for GitHub; the log has the check.")
         return 2
+    text = body(current, previous, args.lockfile, head[:7], shown, more, kept)  # never longer than the draft
+    action = decide(current, issue, unsure, shown, more)
     payload: dict[str, object] = {"title": title(len(current)), "body": text}
     if action == "reopen":
         payload["state"] = "open"
