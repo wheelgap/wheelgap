@@ -3258,8 +3258,11 @@ def _assert_matches_output_schema(data):
                 "uv_may_fork": {"drops", "blocked", "try", "try_in"},
                 "held_back": {"newer", "held_by"},
             }
+            # A no-fix cell also says where the wheel stands upstream, when the tracker's feed does (#1030).
+            optional = {"none": {"upstream"}}
             for entry in pkg["fix"].values():
-                assert set(entry) == {"kind"} | keys[entry["kind"]] | by_reason.get(entry.get("reason"), set())
+                expected = {"kind"} | keys[entry["kind"]] | by_reason.get(entry.get("reason"), set())
+                assert set(entry) - optional.get(entry["kind"], set()) == expected
                 if entry["kind"] == "upgrade":  # how in pieces, the code ones alternating with the prose
                     assert "".join(p["text"] for p in entry["how_parts"]) == entry["how"]
                     assert all(p["text"] for p in entry["how_parts"])

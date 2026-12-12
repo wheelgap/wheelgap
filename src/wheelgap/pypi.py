@@ -303,6 +303,17 @@ def fetch_gap_wheels(timeout: float = 10.0) -> dict:
     return fetch_json(GAP_WHEELS_URL, timeout=timeout, attempts=2, max_bytes=GAP_WHEELS_MAX_BYTES)
 
 
+# --fix: where each missing wheel stands upstream, from the coverage tracker (see upstream.py, #1030).
+UPSTREAM_STATUS_URL = "https://wheelgap.github.io/tracker/data/upstream-status.json"
+UPSTREAM_STATUS_MAX_BYTES = 8 * 1024 * 1024
+
+
+def fetch_upstream_status(timeout: float = 10.0) -> dict:
+    """--fix: the whole upstream status feed, in one request that names no package. Tried twice, and capped at
+    UPSTREAM_STATUS_MAX_BYTES; the caller checks every entry (upstream.parse)."""
+    return fetch_json(UPSTREAM_STATUS_URL, timeout=timeout, attempts=2, max_bytes=UPSTREAM_STATUS_MAX_BYTES)
+
+
 # The coverage tracker's list of the packages it has a page for, for the report's links to those pages (see
 # notes.load_packages). About 130 KB for its 5,000 packages.
 TRACKER_PACKAGES_URL = "https://wheelgap.github.io/tracker/data/packages.json"

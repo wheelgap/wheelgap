@@ -1041,7 +1041,8 @@ Following the usual output, say how to fix each gap cell (a package on a target,
 2. **Gap wheel**: when no newer release has the wheel, an unofficial wheel of the pinned version from wheelgap's gap
    wheel index, as below. When both exist, the upgrade comes first and the gap wheel is listed as the fallback
    ("if you can't upgrade NAME"); the gap wheel section opens with "As a fallback" when `--fix` names an upgrade.
-3. **No fix yet**, with the reason (no newer release has a wheel; every one that has drops a wheel elsewhere, naming
+3. **No fix yet**, with the reason and, where the tracker knows it, [where the wheel stands
+   upstream](output.md#upstream-status) (no newer release has a wheel; every one that has drops a wheel elsewhere, naming
    what the nearest one drops; `--no-binary`; or, with `--deps` or for a uv.lock, a package whose newer release with
    the wheel another package in the resolved tree rules out, naming that package and its requirement to upgrade or
    relax instead, which for a uv.lock is only when it can't be upgraded with the gap package as above: it isn't from

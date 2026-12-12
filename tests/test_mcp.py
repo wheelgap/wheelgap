@@ -1984,6 +1984,17 @@ def test_check_lockfile_fix_says_when_no_gap_wheel_fits(fake_pypi, gap_wheels, t
     )
 
 
+def test_check_lockfile_fix_says_where_a_gap_stands_upstream(fake_pypi, gap_wheels, upstream_status, tmp_path):
+    """#1030: the MCP's fix cells are --json --fix's, so an agent gets the tracker's upstream state too."""
+    pull = "https://github.com/example/nowheels/pull/9"
+    upstream_status.add("nowheels", "3.14t", "pr-open", url=pull)
+    (_, reply) = run(init(), call("check_lockfile", path=nowheels_requirements(tmp_path), fix=True, **FT_WIN_ARM))
+    data = reply["result"]["structuredContent"]
+    found = json.dumps(data)
+    assert '"state": "pr-open"' in found and f"an open pull request adds this wheel: {pull}" in found
+    assert upstream_status.calls == 1
+
+
 def test_check_lockfile_fix_refreshes_a_cached_list_that_fills_nothing(fake_pypi, gap_wheels, tmp_path, monkeypatch):
     import urllib.error
 

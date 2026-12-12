@@ -23,7 +23,21 @@ from packaging.markers import InvalidMarker, Marker
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name
 
-from . import __version__, cache, condaforge, fix, gapwheels, ghrepo, lockdown, origin, piwheels, pypi, pytorch, share
+from . import (
+    __version__,
+    cache,
+    condaforge,
+    fix,
+    gapwheels,
+    ghrepo,
+    lockdown,
+    origin,
+    piwheels,
+    pypi,
+    pytorch,
+    share,
+    upstream,
+)
 from . import cutoff as upload_cutoffs
 from . import notes as tracker
 from . import suggest as release_suggest
@@ -2325,6 +2339,34 @@ def gap_wheel_candidates(
     return candidates, wanted, source_of, private
 
 
+def upstream_states(
+    cells: list[fix.Cell],
+    targets: list[Target],
+    sources: list[Source],
+    index_url: str | None,
+    *,
+    read_cache: bool = True,
+    write_cache: bool = True,
+) -> list[fix.Cell]:
+    """--fix: the cells, with where the wheel stands upstream on each gap that no newer release and no gap wheel fixes
+    (#1030). The tracker's feed is read in one request that names no package, only when such a gap belongs to a
+    package that is positively PyPI's (the gap wheel rule, gapwheels.eligible), and never when packages come from
+    another index. A feed that can't be fetched or read says nothing, with no note: the answer is the same as without
+    it, and nothing here changes a status or the exit code."""
+    if origin.other_index(index_url) is not None:
+        return cells
+    rows = fix.upstream_rows(cells)
+    if not rows:
+        return cells
+    _, wanted, _, _ = gap_wheel_candidates(rows, targets, sources, index_url)
+    if not wanted:
+        return cells
+    feed = upstream.load(read_cache=read_cache, write_cache=write_cache)
+    if feed is None:
+        return cells
+    return fix.with_upstream(cells, feed, {id(r) for r in wanted})
+
+
 def gap_wheel_fills(
     gaps: list[Row],
     targets: list[Target],
@@ -4110,6 +4152,14 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
                 f"({which}), so it can't say whether {'they hold' if n != 1 else 'it holds'} an upgrade back",
                 file=sys.stderr,
             )
+        fix_cells = upstream_states(
+            fix_cells,
+            targets,
+            sources,
+            index_url,
+            read_cache=not (args.no_cache or args.online),
+            write_cache=not args.no_cache,
+        )
         if look_up_build and build_info is None:  # --fix alone: only the sdists of gaps with no fix (#814)
             build_info = build_lookups(fix.buildable_rows(fix_cells))
         if build_info:

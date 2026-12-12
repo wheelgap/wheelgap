@@ -127,6 +127,11 @@ The same folder also keeps, for 24 hours each:
 - `--deps` reads of each wheel's metadata file (its `Requires-Dist` lines), keyed by a hash of the file's URL, so a
   repeat `--deps` run asks the index only for the release lists. Failed reads aren't cached.
 
+For 6 hours:
+
+- `--fix`'s upstream status feed (where a missing wheel stands upstream, which the tracker rebuilds nightly), once it
+  has been read and has the expected shape.
+
 And for 1 hour:
 
 - `--fix`'s gap wheel list, once it has been read and has at least one usable entry (short enough to catch freshly
@@ -227,6 +232,8 @@ Each flag then adds its own limits:
 - **`--fix`** follows the rule as it is, with a note naming the packages it didn't check, and is refused with
   `--offline` (or `offline = true`). Its gap wheel list is one request that names no package, but it suggests
   installing from another index, so the rule decides which packages it may suggest that for. Its
+  upstream status feed is one request that names no package too, read only when a package the rule accepts has a
+  gap no newer release fixes, and what it says is shown only for those packages. Its
   upgrade lookups send the names `--suggest` would, by the same rule, and its section says in one line which packages'
   releases weren't looked up, and why. The settings it can't read matter more here: pip treats every
   index alike, so with a private index in `pip.conf` a private package with the same name and version as one on the

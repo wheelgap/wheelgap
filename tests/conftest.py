@@ -431,6 +431,38 @@ def gap_wheels(monkeypatch) -> FakeGapWheels:
     return fake
 
 
+class FakeUpstreamStatus:
+    """The upstream status feed --fix reads (pypi.fetch_upstream_status), served in place of the tracker's."""
+
+    def __init__(self):
+        self.doc: object = {"schema": 1, "packages": {}}  # what the fetch returns, or an exception it raises
+        self.calls = 0
+
+    def add(self, name: str, target: str, state: str, *, package: dict | None = None, **fields) -> None:
+        """One package's state for a target key ("3.14t" or "3.14t win-arm64"); `package`: its own fields."""
+        entry = self.doc["packages"].setdefault(name, {"targets": {}})  # type: ignore[index]
+        entry.update(package or {})
+        entry["targets"][target] = {"state": state, **fields}
+
+    def fetch(self, timeout=10.0):
+        self.calls += 1
+        if isinstance(self.doc, BaseException):
+            raise self.doc
+        return self.doc
+
+
+@pytest.fixture(autouse=True)
+def upstream_status(monkeypatch) -> FakeUpstreamStatus:
+    """Every test gets an empty upstream status feed, so --fix never reaches the network; .calls counts the
+    fetches."""
+    from wheelgap import pypi
+
+    fake = FakeUpstreamStatus()
+    fake.real = pypi.fetch_upstream_status  # type: ignore[attr-defined]  # for a test of the fetch itself
+    monkeypatch.setattr(pypi, "fetch_upstream_status", fake.fetch)
+    return fake
+
+
 @pytest.fixture
 def fake_pypi(monkeypatch, tracker):
     import urllib.error

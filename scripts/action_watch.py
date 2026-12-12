@@ -24,6 +24,11 @@ the standard library and that file, never wheelgap.
   `unknown`) leaves the issue as it is: a lookup that failed once mustn't close it, or drop a fix that's still there.
 - Each row carries the evidence for its fix, never a date: the release's files on PyPI, or the gap wheel's download
   URL and its sha256.
+- Under the table, the gaps with no fix that the report knows the upstream state of (#1030: nobody has asked, an open
+  issue, an open pull request, merged but not released), each with the line `wheelgap --fix` prints. The state marker
+  remembers each one's state, and an open issue is edited when one moves, as quietly as for a fix. They never open,
+  reopen or close the issue: that stays with the gaps that have a fix. A run whose report has no upstream state at
+  all (the feed couldn't be read) leaves an issue as it is on that account, rather than drop what it listed.
 """
 
 from __future__ import annotations
@@ -47,6 +52,9 @@ MAX_ROWS = 100  # table rows; past that, a count
 GAP_WHEEL_URL = re.compile(r"https://github\.com/wheelgap/wheels/releases/download/gap-wheels/[A-Za-z0-9_.%+!-]+\.whl")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 WHAT_FIXES = ("upgrade", "gap_wheel")
+# upstream.STATES: where a gap with no fix stands upstream, as `wheelgap --fix --json` reports it.
+UPSTREAM_STATES = ("none", "requested", "pr-open", "merged-unreleased", "released")
+MAX_WAITING = 50  # list items; past that, a count
 FOOTER = (
     "<p>A scheduled wheelgap run keeps this issue up to date: it edits it as fixes come and go, and closes it when no "
     "gap with a fix is left. It never comments.</p>"
@@ -114,6 +122,30 @@ def fixed_gaps(data: dict) -> dict[str, dict]:
     return out
 
 
+def waiting_gaps(data: dict) -> dict[str, dict]:
+    """By key, each gap with no fix whose upstream state the report gives (#1030), in the report's order. Anything
+    but the states wheelgap writes is left out."""
+    out: dict[str, dict] = {}
+    for pkg in data["packages"]:
+        for target, fix in pkg["fix"].items():
+            if not (isinstance(target, str) and isinstance(fix, dict) and fix.get("kind") == "none"):
+                continue
+            upstream = fix.get("upstream")
+            if isinstance(upstream, dict) and upstream.get("state") in UPSTREAM_STATES:
+                text = upstream.get("text")
+                out.setdefault(
+                    gap_key(pkg["name"], target),
+                    {
+                        "name": pkg["name"],
+                        "version": pkg.get("version"),
+                        "target": target,
+                        "state": upstream["state"],
+                        "text": text if isinstance(text, str) else None,
+                    },
+                )
+    return out
+
+
 def unsure_gaps(data: dict) -> set[str]:
     """Keys this run can't answer for: a gap whose releases weren't looked up, or a target whose status is unknown."""
     out: set[str] = set()
@@ -141,8 +173,27 @@ def read_state(body: object) -> dict[str, str]:
     return gaps
 
 
-def state_line(gaps: dict[str, dict]) -> str:
-    state = {"v": 1, "gaps": {key: fix_summary(entry["fix"]) for key, entry in gaps.items()}}
+def read_upstream(body: object) -> dict[str, str]:
+    """The last run's upstream state per waiting gap, from the same marker; {} for a body written before #1030, or
+    for anything but what this file wrote."""
+    if not isinstance(body, str) or not (found := STATE.search(body)):
+        return {}
+    try:
+        state = json.loads(base64.b64decode(found.group(1), validate=True).decode("utf-8"))
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return {}
+    waiting = state.get("upstream") if isinstance(state, dict) and state.get("v") == 1 else None
+    if not isinstance(waiting, dict) or not all(
+        isinstance(k, str) and v in UPSTREAM_STATES for k, v in waiting.items()
+    ):
+        return {}
+    return waiting
+
+
+def state_line(gaps: dict[str, dict], waiting: dict[str, dict] | None = None) -> str:
+    state: dict[str, object] = {"v": 1, "gaps": {key: fix_summary(entry["fix"]) for key, entry in gaps.items()}}
+    if waiting:  # left out when there is none, so a body without them is what it was before #1030
+        state["upstream"] = {key: entry["state"] for key, entry in waiting.items()}
     encoded = base64.b64encode(json.dumps(state, sort_keys=True).encode("utf-8")).decode("ascii")
     return f"<!-- wheelgap-watch-state {encoded} -->"
 
@@ -161,8 +212,15 @@ def pick(listing: list, login: str, lockfile: str) -> dict | None:
     return None
 
 
-def decide(current: dict[str, dict], issue: dict | None, unsure: set[str] | frozenset[str] = frozenset()) -> str:
-    """What to do with the issue: create, edit, reopen, close or none. `unsure`: keys this run can't answer for."""
+def decide(
+    current: dict[str, dict],
+    issue: dict | None,
+    unsure: set[str] | frozenset[str] = frozenset(),
+    waiting: dict[str, dict] | None = None,
+) -> str:
+    """What to do with the issue: create, edit, reopen, close or none. `unsure`: keys this run can't answer for.
+    `waiting`: the gaps with no fix whose upstream state the report gives; a state that moved edits an open issue,
+    and nothing else."""
     now = {key: fix_summary(entry["fix"]) for key, entry in current.items()}
     if issue is None:
         return "create" if now else "none"
@@ -172,7 +230,11 @@ def decide(current: dict[str, dict], issue: dict | None, unsure: set[str] | froz
             return "none"  # a gap it lists couldn't be looked up this time: keep it, rather than say it's gone
         if not now:
             return "close"
-        return "edit" if now != before else "none"
+        if now != before:
+            return "edit"
+        moved = {key: entry["state"] for key, entry in (waiting or {}).items()}
+        # No upstream state at all this time reads as "the feed couldn't be read", not as "every state is gone".
+        return "edit" if moved and moved != read_upstream(issue.get("body")) else "none"
     # Closed: by this run when nothing was left, or by a person. Either way, only something new reopens it.
     return "reopen" if set(now) - set(before) else "none"
 
@@ -210,10 +272,36 @@ def title(n: int) -> str:
     return f"wheelgap: {n} gap{'s' * (n != 1)} now {'has' if n == 1 else 'have'} a fix"
 
 
-def body(current: dict[str, dict], previous: dict[str, str], lockfile: str, head: str) -> str:
+def waiting_lines(waiting: dict[str, dict]) -> list[str]:
+    """The gaps with no fix and where each stands upstream, as inert HTML: the line `wheelgap --fix` prints, escaped
+    whole (its link is plain text). A released one has no line: the next check finds the wheel itself."""
+    items = []
+    for entry in waiting.values():
+        if entry["text"] is None:
+            continue
+        version = f" {ac.code(entry['version'])}" if isinstance(entry["version"], str) else ""
+        items.append(
+            f"<li>{ac.code(entry['name'])}{version} for {ac.code(entry['target'])}: "
+            f"{ac.esc(entry['text'], ac.MAX_MESSAGE)}</li>"
+        )
+    if not items:
+        return []
+    if len(items) > MAX_WAITING:
+        items = [*items[: MAX_WAITING - 1], f"<li>and {len(items) - MAX_WAITING + 1} more</li>"]
+    return ["", "<p>No fix yet, and where each wheel stands upstream:</p>", "<ul>", *items, "</ul>"]
+
+
+def body(
+    current: dict[str, dict],
+    previous: dict[str, str],
+    lockfile: str,
+    head: str,
+    waiting: dict[str, dict] | None = None,
+) -> str:
     """The issue's body, markers first; the rest inert HTML, as action_compare.py writes its report."""
     at = f" at {ac.code(head)}" if head else ""
-    out = [marker(lockfile), state_line(current), f"### {title(len(current))}", ""]  # fixed text and a count
+    listed = waiting if current else None  # a closed issue lists nothing, so it remembers no upstream state either
+    out = [marker(lockfile), state_line(current, listed), f"### {title(len(current))}", ""]  # fixed text and a count
     if not current:
         out += [
             f"<p>Checked {ac.code(lockfile)}{at}. No gap in it has a fix right now, so this issue is closed. The "
@@ -257,6 +345,7 @@ def body(current: dict[str, dict], previous: dict[str, str], lockfile: str, head
         items.append(f"<li>{ac.GAP_WHEEL_NOTE}</li>")
     if items:
         out += ["", "<p>How to fix:</p>", "<ul>", *items, "</ul>"]
+    out += waiting_lines(waiting or {})
     out += ["", FOOTER]
     return "\n".join(out)
 
@@ -282,9 +371,10 @@ def run(args: argparse.Namespace) -> int:
         issue = pick(ac.comments(f.read()), args.login, args.lockfile)
     current = fixed_gaps(data)
     unsure = unsure_gaps(data)
-    action = decide(current, issue, unsure)
+    waiting = waiting_gaps(data)
+    action = decide(current, issue, unsure, waiting)
     previous = read_state(issue.get("body")) if issue is not None else {}
-    text = body(current, previous, args.lockfile, head[:7])
+    text = body(current, previous, args.lockfile, head[:7], waiting)
     if len(text) > ac.MAX_COMMENT:
         print("wheelgap: watch: the issue would be too long for GitHub; the log has the check.")
         return 2

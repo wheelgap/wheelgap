@@ -499,7 +499,9 @@ constraints of requirements.txt relaxed`). A package whose targets need differen
 each target's release. In Markdown, the what-to-run line and the note that wheelgap doesn't resolve are paragraphs of
 their own. A gap with neither goes under `No fix yet:`, one line per package with the reason per target (for a release
 that drops a wheel elsewhere, what the nearest newer one has none for) and, where no newer release has a wheel,
-`ask for a wheel: URL` when wheelgap knows the package's issue tracker; a uv.lock's gap that uv may fix by locking a
+`ask for a wheel: URL` when wheelgap knows the package's issue tracker, and under it an `upstream:` line when the
+[coverage tracker](https://wheelgap.github.io/tracker/)'s feed says where the wheel stands (see
+[Where a missing wheel stands upstream](#upstream-status)); a uv.lock's gap that uv may fix by locking a
 release per Python goes under `Maybe, with uv:` instead, with `uv lock --upgrade-package NAME` to try (`uv lock
 --script SCRIPT --upgrade-package NAME` for a script's lock), unless your own requirement leaves that release out
 (`(pyproject.toml's numpy<2.5 leaves out 2.5.2)` on the `No fix yet:` line); on a
@@ -559,6 +561,32 @@ nowheels 0.9 on win-arm64: ● source
     pip install --extra-index-url https://wheelgap.github.io/wheels/simple/ nowheels==0.9
 ```
 
+<a id="upstream-status"></a>
+**Where a missing wheel stands upstream.** For a gap that no newer release and no gap wheel fixes, `--fix` adds one
+line under the package when the tracker's feed has it (the package, link and dates here are made up):
+
+```text
+No fix yet:
+  examplepkg 2.14.2: no newer release has a wheel for linux-x86_64
+    upstream: a change that adds this wheel was merged on 2 Dec 2026 but isn't released yet: https://github.com/example/examplepkg/pull/12; examplepkg usually releases every ~60 days (last on 3 Oct 2026)
+```
+
+The states are `none` (no issue or pull request asks for the wheel yet, with where to ask when the feed knows),
+`requested` (an open issue asks), `pr-open` (an open pull request adds it, with its last activity),
+`merged-unreleased` (merged, not released; with the package's usual days between releases when it has enough releases
+to say) and `released`, which adds no line: the next check finds the wheel itself. A state is looked up for the exact
+target first (`3.14 win-arm64`) and then for its Python (`3.14`). `--json --fix` has the same in the cell's
+`upstream`: `state`, `text` (the line above without its `upstream:` label, `null` where the text adds none), `url`,
+`date` (the merge, or a pull request's last activity), `where_to_ask`, `last_release` and
+`median_release_days`, each `null` where the feed doesn't say; the key is absent when the feed says nothing about the
+cell, and present with `"state": "released"` where the text adds no line.
+
+The feed is one request that names no package, made only when such a gap belongs to a package wheelgap can tell is
+PyPI's ([the origin rule](how-it-works.md#pypi-origin)), never with `--offline`, `--index-url` or a mirror, and kept in
+the [cache](how-it-works.md#cache) for 6 hours. It never changes a status, the summary or the exit code. A feed that
+can't be fetched, has a schema or a state wheelgap doesn't know, or doesn't have the package or target adds nothing,
+with no note: wheelgap doesn't guess where a wheel stands.
+
 The gap wheel list is read once and kept in the [cache](how-it-works.md#cache) for an hour (only a list with at least
 one usable entry), with or without `--explain`; `--no-cache` neither reads nor saves it. A cached list that fills none
 of the run's gaps is read again before wheelgap says no wheel fits.
@@ -597,7 +625,8 @@ values have `kind` and that kind's keys:
   `gap_wheel` (the fallback:
   `null`, or `wheel`, `url`, `sha256` and `unofficial: true`);
 - `"gap_wheel"`: `wheel`, `url`, `sha256` and `unofficial: true`;
-- `"none"`: `reason` (`no_newer_release`, `loses_wheel`, `uv_may_fork`, `not_looked_up`, `no_binary` or, with
+- `"none"`: only when the tracker's feed says where the wheel stands, `upstream` (see
+  [Where a missing wheel stands upstream](#upstream-status)); and `reason` (`no_newer_release`, `loses_wheel`, `uv_may_fork`, `not_looked_up`, `no_binary` or, with
   `--deps` or for a `uv.lock`, `held_back`: another package in the resolved tree or the lock requires a range that rules out the newer release
   with the wheel; for a `uv.lock`, only when that package can't be upgraded with it, or the release of the gap
   package uv would land on with it has no wheel there, as [`--fix`](cli.md#fix) describes; otherwise the fix is an

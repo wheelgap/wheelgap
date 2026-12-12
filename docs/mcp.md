@@ -367,7 +367,9 @@ No arguments.
 - `gap_wheel_about`: the page on how the wheels are built and checked;
 - each entry of `gaps` gets `fix`, by target (labelled like `results`): its way out, as
   [`packages[].fix`](output.md#fix) of `--json --fix`: `upgrade` (a newer release has the wheel, with `version` and
-  `how`) first, then `gap_wheel`, else `none` with a `reason`; and `fix_summary` counts them.
+  `how`) first, then `gap_wheel`, else `none` with a `reason` and, when the tracker knows it, `upstream`:
+  [where the wheel stands upstream](output.md#upstream-status), with the sentence to pass on in `text`; and
+  `fix_summary` counts them.
   `fix_commands` carries the same structured upgrade advice as the CLI, with full Python and platform labels in
   `targets` and `expect`. Entries without `command` require manual action; verify the expected versions before
   running subsequent steps. See [JSON output](output.md#fix).

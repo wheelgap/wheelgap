@@ -33,7 +33,7 @@ from packaging.specifiers import InvalidSpecifier, Specifier, SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
-from . import cache, gapwheels, pypi
+from . import cache, gapwheels, pypi, upstream
 from .build import BLAS, RUST, BuildInfo, SystemPackages, system_packages
 from .check import (
     ABI3_ON_FREETHREADED,
@@ -82,6 +82,8 @@ class Cell:
     version: str | None = None  # UPGRADE: the release to move to (HELD_BACK: the newer release with the wheel)
     fill: gapwheels.Fill | None = None  # an unofficial gap wheel of the pinned version (for UPGRADE, the fallback)
     reason: str | None = None  # NONE: one of the reasons above
+    # NONE with NO_NEWER: where the wheel stands upstream, when the tracker's feed says (upstream.py, #1030)
+    upstream: upstream.State | None = None
     abi3_only: bool = False  # NONE, on a free-threaded target: the release has abi3 wheels for its platform only
     # LOSES and UV_MAY_FORK: the nearest newer release with a wheel for the target, and the targets it has none for
     drops: tuple[str, tuple[Target, ...]] | None = None
@@ -614,6 +616,43 @@ def buildable_rows(cells: list[Cell]) -> list[Row]:
     """The rows with a cell with_build can answer for: --fix --build-info reads only these rows' sdists, not those of
     packages an upgrade or a gap wheel already fixes."""
     return list({id(c.row): c.row for c in cells if _buildable(c)}.values())
+
+
+def upstream_rows(cells: list[Cell]) -> list[Row]:
+    """The rows with a cell with_upstream can answer for: a gap no newer release and no gap wheel fixes. A wheel a
+    newer release has (held back, or dropped elsewhere) and a --no-binary package aren't waiting on upstream."""
+    return list({id(c.row): c.row for c in cells if c.kind == NONE and c.reason == NO_NEWER}.values())
+
+
+def with_upstream(
+    cells: list[Cell], feed: dict[str, dict[str, upstream.State]], allowed: Collection[int]
+) -> list[Cell]:
+    """The cells, with `upstream` set on each one with no fix because no newer release has the wheel, where the
+    tracker's feed has the package and the target. `allowed`: id() of the rows whose package is positively PyPI's;
+    the feed is about PyPI's packages, so it says nothing about any other."""
+    out = []
+    for c in cells:
+        if c.kind == NONE and c.reason == NO_NEWER and id(c.row) in allowed:
+            found = upstream.look_up(feed, c.row.package.key, c.target)
+            if found is not None:
+                c = replace(c, upstream=found)
+        out.append(c)
+    return out
+
+
+def _upstream_lines(name: str, cs: list[Cell], multi_py: bool) -> list[str]:
+    """What the feed says about a no-fix package, one line per distinct state, naming its targets when they differ."""
+    by_state: dict[upstream.State, list[Cell]] = {}
+    for c in cs:
+        if c.upstream is not None:
+            by_state.setdefault(c.upstream, []).append(c)
+    lines = []
+    for state, group in by_state.items():
+        said = upstream.text(name, state)
+        if said is not None:
+            where = f" ({_labels(group, multi_py)})" if len(by_state) > 1 else ""
+            lines.append(f"upstream{where}: {said}")
+    return lines
 
 
 def with_build(cells: list[Cell], build_info: dict[int, BuildInfo]) -> list[Cell]:
@@ -2522,6 +2561,7 @@ def _lines(
             for (name, pinned, _), cs in _by_package([c for c in cells if c.kind == NONE and c.reason in which]).items()
             for line in [
                 item + _none_line(name, pinned, cs, multi_py, issues_urls.get(id(cs[0].row.package)), code),
+                *(f"{' ' * len(item)}  {u}" for u in _upstream_lines(name, cs, multi_py)),
                 *(f"{' ' * len(item)}  {b}" for b in _build_lines(cs, multi_py, code)),
             ]
         ]
@@ -2683,6 +2723,8 @@ def to_json(cell: Cell) -> dict[str, object]:
         "abi3_only": cell.abi3_only,
         "build_packages": None if cell.build is None else build_json(cell.build),
     }
+    if cell.upstream is not None:  # only when the tracker's feed says where the wheel stands (#1030)
+        out["upstream"] = upstream.to_json(cell.row.package.name, cell.upstream)
     if cell.reason == HELD_BACK:  # what the text's no-fix line names: the newer release, and what rules it out
         out["newer"] = cell.version
         out["held_by"] = [{"package": p, "requires": req} for p, req in dict.fromkeys(cell.held)]

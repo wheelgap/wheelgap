@@ -591,6 +591,13 @@ never a predicted date. Later runs edit that issue as fixes come and go, and clo
 it yourself, it stays closed until a gap gets a fix it didn't have then. It never comments, and opens no more than
 that one issue per lockfile.
 
+Under the fixes, the issue also lists the gaps that still have none where the
+[coverage tracker](https://wheelgap.github.io/tracker/) knows how the wheel stands upstream, with the line
+[`--fix` prints](output.md#upstream-status): nobody has asked yet, an open issue, an open pull request, or merged but
+not released. When one of those moves, the issue is edited in the same quiet way. Those gaps alone never open, reopen
+or close the issue: that stays with the gaps that have a fix. A run that can't read the tracker's feed leaves the
+issue as it is on that account. (Not in a release yet.)
+
 `watch` and `dry-run` are new in wheelgap 0.20.0, so the workflow below pins that release; it works once
 0.20.0 is out.
 

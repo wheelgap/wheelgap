@@ -27,6 +27,7 @@ from packaging.utils import canonicalize_name
 
 MAX_AGE = 24 * 60 * 60  # seconds: new wheels for an existing release show up within a day
 GAP_WHEELS_MAX_AGE = 60 * 60  # seconds: new gap wheels are published often, but an hour avoids CI stampedes
+UPSTREAM_STATUS_MAX_AGE = 6 * 60 * 60  # seconds: the tracker rebuilds the feed nightly
 GAP_WHEELS_RECHECK_AGE = 5 * 60  # seconds: don't re-fetch an empty-fill cached list fetched minutes ago
 PRUNE_EVERY = 24 * 60 * 60  # seconds between two prunes of expired entries
 # The only files prune() and clear() ever delete: entries (_path's names) and leftovers of an interrupted save.
@@ -255,6 +256,20 @@ def save_gap_wheels(url: str, doc: dict) -> None:
     """Store the gap wheel list read from `url`, once gapwheels.parse has accepted it (a failed fetch saves nothing,
     so it never replaces the last good list)."""
     _save(f"gap-wheels-v1 {url}", "list", "schema-1", "document", doc)
+
+
+def load_upstream_status(url: str, max_age: float | None = None) -> dict | None:
+    """--fix: the upstream status feed read from `url` (pypi.UPSTREAM_STATUS_URL), or None for a miss.
+    upstream.parse checks it again."""
+    age = UPSTREAM_STATUS_MAX_AGE if max_age is None else max_age
+    doc = _load(f"upstream-status-v1 {url}", "feed", "schema-1", "document", max_age=age)
+    return doc if isinstance(doc, dict) and doc.get("schema") == 1 and isinstance(doc.get("packages"), dict) else None
+
+
+def save_upstream_status(url: str, doc: dict) -> None:
+    """Store the upstream status feed read from `url`, once upstream.parse has accepted it (a failed fetch saves
+    nothing, so it never replaces the last good feed)."""
+    _save(f"upstream-status-v1 {url}", "feed", "schema-1", "document", doc)
 
 
 def load_pytorch_names(index: str, max_age: float = MAX_AGE) -> frozenset[str] | None:
