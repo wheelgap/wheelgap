@@ -3831,6 +3831,60 @@ def test_explain_install_failure_log_with_no_failure_is_an_error(fake_pypi):
     assert fake_pypi == []
 
 
+@pytest.mark.parametrize(
+    "name,packages",
+    [
+        ("uv-built.log", [("nowheels", "0.9"), ("fastlib", "2.0.0")]),
+        ("pip-built.log", [("nowheels", "0.9"), ("psycopg2", "2.9.11")]),
+    ],
+)
+def test_explain_install_failure_slow_install_checks_what_it_built(fake_pypi, name, packages):
+    # #1062: a log with no failed build is a slow install; what it built is checked, and said to be built, not failed.
+    result = explain_failure(log=install_log(name), python="3.13", targets=["win-amd64"])
+    assert result["isError"] is False
+    data = result["structuredContent"]
+    assert data["built"] is True
+    assert [(p["name"], p["version"]) for p in data["packages"]] == packages
+    assert data["notes"][0] == (
+        "the install log has no failed build, but it built these from source and installed them: "
+        + ", ".join(f"{n} {v}" for n, v in packages)
+    )
+    # Each was built because no wheel fits this target.
+    assert all(p["results"] == {"3.13 win-amd64": "source"} for p in data["packages"])
+    # Only a release with no wheel for any platform gets the sdist-only note (fastlib has a Linux wheel).
+    sdist_only = [p for p in data["packages"] if p["name"] in ("nowheels", "psycopg2")]
+    assert data["from_log_notes"] == [
+        {
+            "name": p["name"],
+            "version": p["version"],
+            "kind": "sdist-only",
+            "message": f"{p['name']} {p['version']} publishes no wheel for any Python or platform, only its sdist, "
+            "so every install builds it",
+        }
+        for p in sdist_only
+    ]
+
+
+def test_explain_install_failure_slow_uv_install_takes_uvs_requires_python_rule(fake_pypi):
+    # #1062: a package uv builds is checked under uv's Requires-Python rule. fixme 1.2's wheel says <3.14, which pip
+    # refuses on 3.14 (so the sdist is built) but uv installs, so the wheel is the answer, as --from-log gives it.
+    log = (
+        "Resolved 1 package in 1ms\n"
+        "   Building fixme==1.2\n"
+        "      Built fixme==1.2\n"
+        "Prepared 1 package in 1ms\n"
+        "Installed 1 package in 1ms\n"
+        " + fixme==1.2\n"
+    )
+    result = explain_failure(log=log, python="3.14", targets=["linux-x86_64"])
+    assert result["isError"] is False
+    data = result["structuredContent"]
+    assert data["built"] is True
+    (pkg,) = data["packages"]
+    assert (pkg["name"], pkg["version"]) == ("fixme", "1.2")
+    assert pkg["results"] == {"3.14 linux-x86_64": "wheel"}
+
+
 def test_explain_install_failure_refusal_gives_the_tools_advice(fake_pypi):
     result = explain_failure(log=install_log("pip-unclear-version.log"), python="3.13", targets=["win-amd64"])
     assert result["isError"] is True

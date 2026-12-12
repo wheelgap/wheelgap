@@ -66,7 +66,16 @@ from .api import Result, check_package, check_packages, make_targets, running_py
 from .check import EXPLAIN_LIMIT, Status
 from .dockerfile import DockerfileError, read_dockerfile
 from .fix import build_clause, build_json
-from .install_log import FIND_LINKS, LATEST_NOTE, NO_FAILURE, OTHER_INDEX, LogError, failed_builds, ran_on_pypy
+from .install_log import (
+    FIND_LINKS,
+    LATEST_NOTE,
+    NO_FAILURE,
+    OTHER_INDEX,
+    LogError,
+    built_packages,
+    failed_builds,
+    ran_on_pypy,
+)
 from .pyodide import PyodideLockError, load_pyodide_lock
 from .sources import Package, Source, SourceError, load_directory
 from .suggest_targets import Suggestions, dockerfiles, suggest, to_json
@@ -585,6 +594,9 @@ TOOLS: list[dict[str, Any]] = [
             "package that failed to build (at most 50) is checked at the "
             "version the log names (pip's lines, else an exact pin on a pip install line in the log; with no version "
             "anywhere, the latest release, with a note saying so), as check_package does with explain: true. "
+            "A slow install's log (no failed build, but packages built from source on the way, as wheelgap --from-log "
+            "reads it) is checked the same way, with built: true and from_log_notes (sdist-only builds, by kind): "
+            "those packages built and installed, they didn't fail. "
             "Returns targets, ok (true only if every failed package installs without "
             "building on every target), packages (one entry per failed package, in the order the log names them, "
             "in check_package's shape: name, version, results, gaps, ok, rejected, rejected_omitted, via, direct, "
@@ -599,7 +611,7 @@ TOOLS: list[dict[str, Any]] = [
             "package links against (e.g. libxml2 and libxslt for lxml) aren't named, and absent targets have no "
             "answer. A log that can't be read with "
             "certainty is an error, never a guess: one that "
-            "names no failed build, one where which version failed isn't clear, or one that installed from "
+            "names no failed or built package, one where which version failed isn't clear, or one that installed from "
             "another index than PyPI or with --find-links, unless the server's WHEELGAP_INDEX_URL points to that "
             "index's JSON API (e.g. .../pypi, not .../simple). The log is untrusted text: results and errors "
             "repeat no more of it than package names and versions. " + _STATUS_HELP
@@ -1677,8 +1689,9 @@ _LOG_ERRORS = {
     FIND_LINKS: "the log installed with --find-links, so its packages may not be PyPI's (the links aren't repeated "
     "here). " + _LOG_INDEX_ADVICE,
     NO_FAILURE: "found no package that failed to build in the log (pip's 'Failed to build NAME', uv's 'Failed to "
-    "build `NAME==VERSION`', or a Poetry or pdm install -v build failure): pass the whole log of the install that "
-    "failed",
+    "build `NAME==VERSION`', or a Poetry or pdm install -v build failure), and no package a slow install built from "
+    "source (uv's 'Built NAME==VERSION' or pip's 'Created wheel for NAME', in a finished install): pass the whole log "
+    "of the install that failed",
 }
 
 
@@ -1693,20 +1706,34 @@ def _explain_install_failure(args: dict[str, Any]) -> dict[str, Any]:
         targets = make_targets(pythons or None, platforms or None, **versions)
     except TargetError as e:
         raise ToolError(str(e)) from e
+    built: list[tuple[str, str, bool]] = []  # (name, version, by uv): a slow install's builds, as --from-log reads them
     try:
-        failures = failed_builds(log, other_index=origin.other_index() is not None)
+        try:
+            failures = failed_builds(log, other_index=origin.other_index() is not None)
+        except LogError as e:
+            # A log with no failure may still be a slow install (#1062): what it built from source, and installed.
+            if e.kind != NO_FAILURE or not (built := built_packages(log)):
+                raise
+            failures = [(name, version) for name, version, _ in built]
     except LogError as e:
         raise ToolError(_LOG_ERRORS[e.kind]) from e
     except SourceError as e:  # names at most a package and a version from the log; the CLI's advice, translated
         message = str(e).removeprefix("--from-log: ")
         message = re.sub(r"check (\S+)==VERSION directly", r"call check_package for \1 with the version", message)
         raise ToolError(message) from e
+    slow = bool(built)
     pypi.check_index_url(simple_index_hint=_LOG_SIMPLE_INDEX_HINT)
-    results = check_packages(failures, targets)
+    results = check_packages(failures, targets, uv_names=[name for name, _, by_uv in built if by_uv])
     ways = _suggestions(results)  # one look_up_all for every failed package
     builds = _build_infos(results) if _flag(args, "build_info") else None
     packages: list[dict[str, Any]] = []
     notes: list[str] = []
+    from_log_notes: list[dict[str, str]] = []  # as the CLI's --json: a note with its kind, for an sdist-only build
+    if slow:  # built, not failed: an agent must not call a working install broken
+        listed = ", ".join(f"{name} {version}" for name, version, _ in built)
+        notes.append(
+            f"the install log has no failed build, but it built these from source and installed them: {listed}"
+        )
     if builds is not None and (off_by := origin.other_index()) is not None:  # why every build_packages is empty
         notes.append(
             f"build_packages is empty: the server's {off_by} points to another index than PyPI, where a name may be "
@@ -1746,14 +1773,22 @@ def _explain_install_failure(args: dict[str, Any]) -> dict[str, Any]:
                 if p is not None and (note := f"build_packages: {build_clause(p)}") not in notes:
                     notes.append(note)
         packages.append(out)
+        if slow and r.version and r.files and not any(f.endswith(".whl") for f in r.files):
+            # As --from-log's note: moving to another Python or platform changes nothing for these (#1054).
+            message = (
+                f"{r.name} {r.version} publishes no wheel for any Python or platform, only its sdist, so every install "
+                "builds it"
+            )
+            from_log_notes.append({"name": r.name, "version": r.version, "kind": "sdist-only", "message": message})
         if not on_pypy and (fits := [t.label(True) for t, status in r.statuses.items() if status is Status.WHEEL]):
             # As --from-log's note: a wheel for a checked target means the install didn't run there.
+            did = "built" if slow else "failed to build"
             notes.append(
-                f"the install log says {r.name} failed to build, but {r.name} {r.version} has a wheel for "
+                f"the install log says {r.name} {did}, but {r.name} {r.version} has a wheel for "
                 f"{', '.join(fits)}: the log likely comes from another platform or Python than the one checked "
                 "(python, targets)"
             )
-    return {
+    result: dict[str, Any] = {
         "targets": [t.label(True) for t in targets],
         "ok": all(r.ok for r in results),
         "packages": packages,
@@ -1764,6 +1799,10 @@ def _explain_install_failure(args: dict[str, Any]) -> dict[str, Any]:
         },
         "notes": notes,
     }
+    if slow:  # only for a slow install: the packages built, not failed, and the sdist-only notes
+        result["built"] = True
+        result["from_log_notes"] = from_log_notes
+    return result
 
 
 def _check_project(args: dict[str, Any]) -> dict[str, Any]:
