@@ -596,7 +596,8 @@ Under the fixes, the issue also lists the gaps that still have none where the
 [`--fix` prints](output.md#upstream-status): nobody has asked yet, an open issue, an open pull request, or merged but
 not released. When one of those moves, the issue is edited in the same quiet way. Those gaps alone never open, reopen
 or close the issue: that stays with the gaps that have a fix. A run that can't read the tracker's feed leaves the
-issue as it is on that account. (Not in a release yet.)
+issue as it is on that account, and keeps the list it had when it edits the issue for a fix. The list gives way to
+the fixes when the issue would be too long for GitHub: it is cut to fewer gaps and "and N more", or left out. (Not in a release yet.)
 
 `watch` and `dry-run` are new in wheelgap 0.20.0, so the workflow below pins that release; it works once
 0.20.0 is out.
