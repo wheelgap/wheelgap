@@ -316,10 +316,12 @@ def check_packages(
     workers: int = 16,
     pyodide_locks: Iterable[PyodideLock] = (),
     deps: bool = False,
+    uv_names: Iterable[str] = (),
 ) -> list[Result]:
     """Check several packages, looking their files up on the index in parallel.
 
     Each package is a name ("numpy", the latest release) or a (name, version) pair.
+    uv_names are the packages uv builds, checked under uv's Requires-Python rule rather than pip's (as --from-log does).
     deps=True also checks everything they install, resolved for each target from PyPI's metadata as --deps does:
     one Result per package in the tree, with `via` giving each gap target's path from a package passed in. A tree
     that can't be resolved raises the DepsError (a SourceError) the command line reports.
@@ -363,6 +365,8 @@ def check_packages(
         ]
     source = Source("api", pkgs, pypi_only=True)
     fill_all(pkgs, workers=workers, pythons=pythons)
+    if uv := {canonicalize_name(n) for n in uv_names}:
+        restore_uv_python_files([p for p in pkgs if canonicalize_name(p.name) in uv], pythons)
     issues = explain_issues_urls(pkgs, [source])
     results = []
     for pkg in pkgs:
