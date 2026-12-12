@@ -110,6 +110,9 @@ _PIP_CREATED = re.compile(rf" {{0,2}}Created wheel for ({_NAME}): filename=(\S+)
 # `pip -v` the pip that installs a build's dependencies prints its own, indented further (and its `Created wheel for`
 # lines too, which is why _PIP_CREATED allows only pip's own two spaces).
 _FINISHED = re.compile(r"(?:Installed \d+ packages? in |Successfully installed )")
+# pip's `Successfully built lz4 pyyaml`: the end of `pip wheel`, which builds without installing (a Docker builder
+# stage's `pip wheel -w /wheels -r requirements.txt`). It finishes the pip builds it names.
+_PIP_BUILT = re.compile(r"Successfully built (.+)$")
 # A run's own error line (at column 0, or uv's `  ×`), after which what it built may not be installed. pip's notice
 # about dependency conflicts (`ERROR: pip's dependency resolver does not currently take into account ...`) comes
 # after a finished install and isn't one.
@@ -568,8 +571,9 @@ def built_packages(text: str) -> list[tuple[str, str, bool]]:
     the log collects from an index in the same pip run (a column-0 `Collecting NAME` line not followed by `@` or a
     URL). A local project, an editable install and a URL are the project itself, not a missing wheel, so they don't
     count. For a log failed_builds finds no failure in: a slow install, which works but builds on the way. Only builds
-    an install finished after count (uv's `Installed N packages`, pip's `Successfully installed`), and none if a
-    column-0 error follows the last one: a failure wheelgap can't read must stay an error, not read as a slow install.
+    an install finished after count (uv's `Installed N packages`, pip's `Successfully installed`, or `pip wheel`'s
+    `Successfully built NAME` for the builds it names), and none if a column-0 error follows the last one: a failure
+    wheelgap can't read must stay an error, not read as a slow install.
     """
     built: dict[str, tuple[str, str, bool]] = {}
     pending: list[tuple[str, str, bool]] = []  # built since the last finished install
@@ -582,6 +586,12 @@ def built_packages(text: str) -> list[tuple[str, str, bool]]:
             pending.clear()
             indexed.clear()  # the next pip run starts afresh
             failed_after = False
+            continue
+        if m := _PIP_BUILT.match(line):
+            names = {canonicalize_name(n) for n in m.group(1).split()}
+            for done in [f for f in pending if not f[2] and canonicalize_name(f[0]) in names]:
+                _add_built(built, done)
+                pending.remove(done)
             continue
         if _RUN_ERROR.match(line):
             failed_after = True

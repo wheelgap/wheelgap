@@ -1446,3 +1446,25 @@ def test_old_pips_vcs_collect_line_isnt_an_index_package():
         "Successfully installed foo-0.1\n"
     )
     assert built_packages(text) == []
+
+
+def test_pip_wheel_finishes_the_builds_it_names():
+    # `pip wheel -w /wheels -r requirements.txt` builds without installing.
+    text = (
+        log("pip-built.log")
+        .split("Installing collected packages")[0]
+        .replace("Successfully built nowheels psycopg2 direct myproj", "Successfully built nowheels psycopg2")
+    )
+    assert built_packages(text) == [("nowheels", "0.9", False), ("psycopg2", "2.9.11", False)]
+    # A build `Successfully built` doesn't name isn't finished.
+    assert built_packages(text.replace("Successfully built nowheels psycopg2", "Successfully built nowheels")) == [
+        ("nowheels", "0.9", False)
+    ]
+
+
+def test_a_slow_install_on_pypy_says_so(capsys, fake_pypi, tmp_path):
+    path = tmp_path / "install.log"
+    path.write_text("$ /opt/venv/bin/pypy3 -m pip install nowheels==0.9\n" + log("pip-built.log"), encoding="utf-8")
+    _, _, err = run(capsys, "--from-log", str(path), "-p", "3.13", "-t", "linux-x86_64", "--no-cache")
+    assert "the answers are for CPython and don't say why it built from source there" in err
+    assert "why the build failed there" not in err
