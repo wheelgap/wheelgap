@@ -695,7 +695,9 @@ for which to check next, never used to choose; those come first), and `[]` other
 [Which file is read](inputs.md#which-file-is-read).
 `from_log_notes` (with [`--from-log`](cli.md#from-log) only, `[]` in the usual case) lists each
 failed package checked at its latest release because the log doesn't name its version, one object each: `name`,
-`version` (the release checked), `kind` (`latest`) and the `message` the note on stderr has. When `-p` or `-t` wasn't
+`version` (the release checked), `kind` (`latest`) and the `message` the note on stderr has. In a slow install's log
+(no failure, packages built from source), each built release that publishes no wheel for any Python or platform gets
+one too, with `kind` `sdist-only`. When `-p` or `-t` wasn't
 given, it starts with one `{"kind": "assumed-target", "message": ...}` object (no `name` or `version`) whose `message`
 is the stderr note saying which Python and platform were checked and where each came from (the log, or this machine).
 `--markdown` adds each message as a `> **Note:**` line.

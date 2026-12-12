@@ -10,10 +10,12 @@ from conftest import FIXTURES
 from wheelgap.cli import main, running_platform
 from wheelgap.install_log import (
     FIND_LINKS,
+    MAX_BUILT,
     MAX_LOG_BYTES,
     NO_FAILURE,
     OTHER_INDEX,
     LogError,
+    built_packages,
     failed_builds,
     log_install_target,
     ran_on_pypy,
@@ -1268,3 +1270,111 @@ def test_from_log_on_an_unsupported_machine_is_an_input_error(capsys, fake_pypi,
     code, out, err = run(capsys, "--from-log", str(path), "--no-cache")
     assert (code, out) == (2, "")
     assert "wheelgap: error: can't tell this interpreter's platform (freebsd_14_0_release_amd64); pass -t\n" in err
+
+
+# #1054: a slow install, which works but builds packages from source on the way.
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        # A real Docker build of omniload on Python 3.15 (wheelgap/tracker#379), trimmed: GitHub Actions' timestamps,
+        # BuildKit's step and seconds, and uv's `Building` lines between the `Built` ones.
+        (
+            "uv-built-docker.log",
+            [
+                ("oss2", "2.18.4", True),
+                ("clickhouse-sqlalchemy", "0.3.2", True),
+                ("crcmod", "1.7", True),
+                ("dropboxdrivefs", "1.4.1", True),
+                ("crc32c", "2.8", True),
+                ("thrift", "0.25.0", True),
+                ("clickhouse-driver", "0.2.11", True),
+                ("lz4", "4.4.5", True),
+                ("python-pkcs11", "0.9.4", True),
+                ("oracledb", "4.0.2", True),
+            ],
+        ),
+        # uv's `Built myproj @ file:///...` is the project itself.
+        ("uv-built.log", [("nowheels", "0.9", True), ("fastlib", "2.0.0", True)]),
+        # pip's `Created wheel for` names the version in the wheel's filename; a URL (`direct@ https://...`) and a
+        # local project (`Processing ./myproj`) aren't collected from an index, so they don't count.
+        ("pip-built.log", [("nowheels", "0.9", False), ("psycopg2", "2.9.11", False)]),
+        # A failed install's log builds nothing that worked.
+        ("pip23-laggard.log", []),
+        ("pip-succeeded.log", []),
+    ],
+)
+def test_built_packages(name, expected):
+    assert built_packages(log(name)) == expected
+
+
+@pytest.mark.parametrize("name", ["uv-built-docker.log", "uv-built.log", "pip-built.log"])
+def test_a_slow_install_has_no_failure(name):
+    with pytest.raises(LogError) as e:
+        failed_builds(log(name))
+    assert e.value.kind == NO_FAILURE
+
+
+def test_built_packages_counts_a_package_built_twice_once():
+    # A multi-platform Docker build runs the same install once per platform.
+    text = log("uv-built.log") + log("uv-built.log").replace("Built nowheels", "Built NoWheels")
+    assert built_packages(text) == [("nowheels", "0.9", True), ("fastlib", "2.0.0", True)]
+
+
+def test_built_packages_refuses_two_versions_of_one_package():
+    text = log("uv-built.log") + "      Built nowheels==1.0\n"
+    with pytest.raises(SourceError, match="built nowheels at more than one version; refusing to guess"):
+        built_packages(text)
+
+
+def test_built_packages_refuses_an_install_that_built_everything():
+    text = "".join(f"      Built pkg{i}==1.0\n" for i in range(MAX_BUILT + 1))
+    with pytest.raises(SourceError, match="refused wheels"):
+        built_packages(text)
+
+
+def test_pip_created_wheel_for_a_package_never_collected_doesnt_count():
+    # `pip install -q` hides `Collecting`: without it, the wheel may be a local project's.
+    text = "  Created wheel for nowheels: filename=nowheels-0.9-cp313-cp313-linux_x86_64.whl size=1 sha256=00\n"
+    assert built_packages(text) == []
+
+
+def test_from_log_reads_a_slow_uv_install(capsys, fake_pypi):
+    code, out, err = run(capsys, *from_log("uv-built.log", "-t", "linux-x86_64", "--json"))
+    assert code == 1
+    report = json.loads(out)
+    results = {p["name"]: p["results"] for p in report["packages"]}
+    assert results == {"fastlib": {"linux-x86_64": "wheel"}, "nowheels": {"linux-x86_64": "source"}}
+    assert (
+        "wheelgap: note: the install log has no failed build, but it built these from source: nowheels 0.9, "
+        "fastlib 2.0.0\n" in err
+    )
+    assert "failed to build" not in err
+    # fastlib has a wheel for the target checked: the log comes from elsewhere (or refused wheels).
+    assert "the install log says fastlib built, but fastlib 2.0.0 has a wheel for linux-x86_64" in err
+    sdist_only = (
+        "nowheels 0.9 publishes no wheel for any Python or platform, only its sdist, so every install builds it"
+    )
+    assert f"wheelgap: note: {sdist_only}\n" in err
+    assert {"name": "nowheels", "version": "0.9", "kind": "sdist-only", "message": sdist_only} in report[
+        "from_log_notes"
+    ]
+    assert "myproj" not in out and "purewheel" not in out
+
+
+def test_from_log_reads_a_slow_pip_install(capsys, fake_pypi):
+    code, out, err = run(capsys, *from_log("pip-built.log", "-t", "linux-x86_64"))
+    assert code == 1
+    assert "nowheels" in out and "psycopg2" in out
+    assert not any(name in out for name in ("purewheel", "direct", "myproj"))
+    assert "it built these from source: nowheels 0.9, psycopg2 2.9.11\n" in err
+    assert "psycopg2 2.9.11 publishes no wheel for any Python or platform" in err
+
+
+def test_a_failure_comes_before_what_the_log_built(capsys, fake_pypi, tmp_path):
+    path = tmp_path / "install.log"
+    path.write_text(log("pip-built.log") + log("pip23-laggard.log"), encoding="utf-8")
+    code, out, err = run(capsys, "--from-log", str(path), "-p", "3.13", "-t", "win-amd64", "--no-cache", "--json")
+    assert code == 1
+    assert [p["name"] for p in json.loads(out)["packages"]] == ["laggard"]
+    assert "the install log says these failed to build: laggard 1.0\n" in err
+    assert "built these from source" not in err and "publishes no wheel" not in err

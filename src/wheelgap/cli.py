@@ -81,6 +81,9 @@ from .dockerfile import (
 from .github import github_annotations, relative_path, workflow_command
 from .install_log import (
     LATEST_NOTE,
+    NO_FAILURE,
+    LogError,
+    built_packages,
     failed_builds,
     log_install_target,
     log_source,
@@ -3306,9 +3309,18 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
             check_index_url()  # WHEELGAP_INDEX_URL only matters for the JSON API
         if args.from_log is not None:
             log_text = from_log_text if from_log_text is not None else read_log(args.from_log)
-            failures = failed_builds(log_text, other_index=origin.other_index(index_url) is not None)
+            built: list[tuple[str, str, bool]] = []  # (name, version, by uv): a slow install's builds
+            try:
+                failures = failed_builds(log_text, other_index=origin.other_index(index_url) is not None)
+            except LogError as e:
+                # A log with no failure may still be a slow install: what it built from source on the way (#1054).
+                # A failure in the log always comes first, so these are read only when there's none.
+                if e.kind != NO_FAILURE or not (built := built_packages(log_text)):
+                    raise
+                failures = [(name, version) for name, version, _ in built]
             on_pypy = ran_on_pypy(log_text)
             from_uv = uv_failed_names(log_text)  # uv's failed builds follow uv's Requires-Python rule (restored below)
+            from_uv |= {canonicalize_name(name) for name, _, by_uv in built if by_uv}
             if on_pypy:
                 print(
                     "wheelgap: note: the install log's build ran on PyPy, and wheelgap checks CPython wheels "
@@ -3320,7 +3332,13 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
                 f"{name} {version}" if version else f"{name} (the log doesn't name the version)"
                 for name, version in failures
             )
-            print(f"wheelgap: note: the install log says these failed to build: {listed}", file=sys.stderr)
+            if built:
+                print(
+                    f"wheelgap: note: the install log has no failed build, but it built these from source: {listed}",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"wheelgap: note: the install log says these failed to build: {listed}", file=sys.stderr)
             sources = [log_source(failures)]
         else:
             if args.dist:
@@ -3955,12 +3973,23 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
             if not on_pypy and (
                 fits := [t.label(multi_py) for t, status in r.results.items() if status == Status.WHEEL]
             ):
+                did = "built" if built else "failed to build"
                 print(
-                    f"wheelgap: note: the install log says {r.package.name} failed to build, but "
+                    f"wheelgap: note: the install log says {r.package.name} {did}, but "
                     f"{r.package.name} {r.package.version} has a wheel for {', '.join(fits)}: the log likely "
                     "comes from another platform or Python than the one checked (-p, -t)",
                     file=sys.stderr,
                 )
+            if built and r.package.version and r.package.files and not any(f.endswith(".whl") for f in r.package.files):
+                # Moving to another Python or platform changes nothing for these: only the project can (#1054).
+                message = (
+                    f"{r.package.name} {r.package.version} publishes no wheel for any Python or platform, only its "
+                    "sdist, so every install builds it"
+                )
+                from_log_notes.append(
+                    {"name": r.package.name, "version": r.package.version, "kind": "sdist-only", "message": message}
+                )
+                print(f"wheelgap: note: {message}", file=sys.stderr)
     source_labels = [s.label for s in sources]
     install_sites = {path: f"{args.dockerfile}:{line}" for line, path in installs}
     display_labels = [

@@ -108,7 +108,7 @@ wheelgap uv.lock -p 3.12,3.13,3.14 -t linux-x86_64,linux-aarch64
 wheelgap example.py --deps -t win-arm64
 wheelgap example.py.lock -t win-arm64
 
-# Diagnose failed pip, uv, Poetry or PDM (-v) wheel builds
+# Diagnose failed pip, uv, Poetry or PDM (-v) wheel builds, or a slow pip or uv install's source builds
 wheelgap --from-log pip-install.log -p 3.13 -t win-arm64
 
 # Resolve a version range separately for each Python
