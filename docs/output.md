@@ -470,6 +470,13 @@ or dropped lookup (a note on stderr says so). Like the other hints, it never cha
 code. Quiet text output can't show it (quiet can't be combined with `--explain`). With `--markdown --explain --suggest`,
 suggestions render as a list under the collapsed explanation details.
 
+With `--from-log`, each failed package gets `build_stopped_on`, a list of
+`{"line": ..., "meaning": ...}` objects, one per message found in its build
+output, `line` for the exact line in the build output, and `meaning` for the
+explanation of the failure. It outputs `[]` when none of the known messages is
+matched. An example output could be
+`[{"line": "pg_config executable not found", "meaning": "PostgreSQL's client headers (libpq) are missing"}]`
+
 ## Fixes and gap wheels (--fix) {#fix}
 
 `--fix` starts its section with a summary of the gap cells (a package on a target) and their way out:

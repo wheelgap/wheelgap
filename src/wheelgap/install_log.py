@@ -543,6 +543,43 @@ def failed_builds(text: str, other_index: bool = False) -> list[tuple[str, str |
     return list(failures.values())
 
 
+BUILD_MESSAGES = {
+    "Microsoft Visual C++ 14.0 or greater is required": "no C compiler on Windows (MSVC Build Tools)",
+    "can't find Rust compiler": "the package needs Rust",
+    "Cargo, the Rust package manager, is not installed": "the package needs Rust",
+    "pg_config executable not found": "PostgreSQL's client headers (libpq) are missing",
+    "fatal error: Python.h: No such file or directory": "the Python development headers are missing",
+    "CMake must be installed to build": "CMake is missing",
+    "Could not find CMake": "CMake is missing",
+    "gcc: command not found": "no C compiler",
+    "error: command 'gcc' failed: No such file or directory": "no C compiler",
+}
+
+
+def build_stopped_on(text: str, name: str) -> list[tuple[str, str]]:
+    """(the line as the log has it, what it means) for each known message in NAME's own build output."""
+
+    in_package = False
+    results = []
+
+    for line in text.splitlines():
+        if line.startswith("Collecting "):
+            if in_package:
+                break
+
+            in_package = canonicalize_name(line.removeprefix("Collecting ")) == name
+            continue
+
+        if not in_package:
+            continue
+
+        for message, meaning in BUILD_MESSAGES.items():
+            if message in line:
+                results.append((line, meaning))
+
+    return results
+
+
 def _command_pins(args: str) -> tuple[list[tuple[str, Version | None]], bool]:
     """The (canonical name, version) of each requirement among a pip install command's arguments (None without an
     exact pin), and whether it installs a local path (`.`, `-e .`, `C:\\src\\foo`)."""

@@ -81,6 +81,7 @@ from .dockerfile import (
 from .github import github_annotations, relative_path, workflow_command
 from .install_log import (
     LATEST_NOTE,
+    build_stopped_on,
     failed_builds,
     log_install_target,
     log_source,
@@ -3316,11 +3317,23 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
                     "carry pp tags, such as pp311, not cp ones)",
                     file=sys.stderr,
                 )
-            listed = ", ".join(
-                f"{name} {version}" if version else f"{name} (the log doesn't name the version)"
-                for name, version in failures
-            )
-            print(f"wheelgap: note: the install log says these failed to build: {listed}", file=sys.stderr)
+            if args.json:
+                output = [
+                    {name: [{"line": line, "meaning": meaning} for line, meaning in build_stopped_on(log_text, name)]}
+                    for (name, _) in failures
+                ]
+                print(json.dumps({"build_stopped_on": output}, indent=2))
+            else:
+                listed = ", ".join(
+                    f"{name} {version}" if version else f"{name} (the log doesn't name the version)"
+                    for name, version in failures
+                )
+                print(f"wheelgap: note: the install log says these failed to build: {listed}", file=sys.stderr)
+                for name, version in failures:
+                    version_text = version if version else "(the log doesn't name the version)"
+                    print(f"wheelgap: note: {name} {version_text} failed to build:")
+                    for line, meaning in build_stopped_on(log_text, name):
+                        print(f"the build stopped on: {line} ({meaning})")
             sources = [log_source(failures)]
         else:
             if args.dist:

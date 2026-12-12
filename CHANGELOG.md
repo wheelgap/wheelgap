@@ -75,6 +75,7 @@
 - `--lockdown-format env` (or `dockerfile`) prints the `wheelgap lockdown` plan as uv's environment variables (`UV_NO_BUILD=1` and a space-separated `UV_NO_BINARY_PACKAGE`, quoted only in the Dockerfile form) for a CI job or a Dockerfile instead of settings-file lines, with the form in `--json`'s `lockdown.format`; a requirements file is refused since pip's `PIP_ONLY_BINARY` / `PIP_NO_BINARY` order hasn't been checked (#927, thanks [@Franky100-pig](https://github.com/Franky100-pig))
 - The agent guides and `check-wheels` skill explain how to read the coverage tracker's per-package JSON without a shell: the URL, its keys and statuses, and its limits (#915, thanks [@Daiyuanranfeng](https://github.com/Daiyuanranfeng))
 - Docs: the agent guides and CI recipes cover `wheelgap lockdown`: where a complete plan goes, how to report an incomplete one, and the CI gate that catches a dependency added after builds are turned off (#926, thanks [@Tejaa11](https://github.com/Tejaa11))
+- `--from-log` now explains what the build stopped on when a source build fails (#937, thanks [@emirhan8180](https://github.com/emirhan8180))
 
 ## 0.17.0 (2026-12-02)
 

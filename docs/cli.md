@@ -844,6 +844,21 @@ column-0 `Successfully installed` ends a run, so a later run's failure without i
 pip doesn't mark where a run starts, so give `--from-log` the log of one pip run. uv's log doesn't name the index it
 used, so a uv failure is checked on PyPI (or the index wheelgap is given).
 
+For each failed package, it also looks in that package's own build output for
+the messages and prints what each means
+(e.g. `the build stopped on: pg_config executable not found (PostgreSQL's client headers, libpq, are missing)`).
+The recognized messages and their meanings are in the following table.
+Any message that doesn't match these messages is ignored.
+
+| Line in the build output                                                            | What it means                                   |
+| ----------------------------------------------------------------------------------- | ----------------------------------------------- |
+| `Microsoft Visual C++ 14.0 or greater is required`                                  | no C compiler on Windows (MSVC Build Tools)     |
+| `can't find Rust compiler` / `Cargo, the Rust package manager, is not installed`    | the package needs Rust                          |
+| `pg_config executable not found`                                                    | PostgreSQL's client headers (libpq) are missing |
+| `fatal error: Python.h: No such file or directory`                                  | the Python development headers are missing      |
+| `CMake must be installed to build` / `Could not find CMake`                         | CMake is missing                                |
+| `gcc: command not found` / `error: command 'gcc' failed: No such file or directory` | no C compiler                                   |
+
 pip's failures before it builds a wheel are read too: `× Getting requirements to build wheel did not
 run successfully`, `× Preparing metadata (pyproject.toml) did not run successfully` and `error:
 metadata-generation-failed` name no package, so the failed one is the sdist (`NAME-VERSION.tar.gz` or `.zip`) that the

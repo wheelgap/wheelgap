@@ -14,6 +14,7 @@ from wheelgap.install_log import (
     NO_FAILURE,
     OTHER_INDEX,
     LogError,
+    build_stopped_on,
     failed_builds,
     log_install_target,
     ran_on_pypy,
@@ -1268,3 +1269,14 @@ def test_from_log_on_an_unsupported_machine_is_an_input_error(capsys, fake_pypi,
     code, out, err = run(capsys, "--from-log", str(path), "--no-cache")
     assert (code, out) == (2, "")
     assert "wheelgap: error: can't tell this interpreter's platform (freebsd_14_0_release_amd64); pass -t\n" in err
+
+
+def test_build_stopped_on_returns_messages_for_package_names():
+    log_text = """Collecting a
+pg_config executable not found
+Collecting b"""
+
+    assert build_stopped_on(log_text, "a") == [
+        ("pg_config executable not found", "PostgreSQL's client headers (libpq) are missing")
+    ]
+    assert build_stopped_on(log_text, "b") == []
