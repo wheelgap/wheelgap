@@ -136,14 +136,20 @@ def look_up(feed: dict[str, dict[str, State]], key: str, target: Target) -> Stat
 
 def load(*, read_cache: bool = True, write_cache: bool = True) -> dict[str, dict[str, State]] | None:
     """The feed, from the cache (cache.UPSTREAM_STATUS_MAX_AGE) or fetched from pypi.UPSTREAM_STATUS_URL, or None: it
-    couldn't be fetched or read. A feed parse() accepts is kept in the cache if write_cache is True."""
+    couldn't be fetched or read. A feed parse() accepts is kept in the cache if write_cache is True. A fetch that
+    fails is remembered for cache.UPSTREAM_STATUS_RETRY_AGE (if write_cache is True), and while read_cache is True
+    the feed isn't asked for again in that time (#1055): it only adds a hint line, so it mustn't slow every run."""
     if read_cache:
         cached = cache.load_upstream_status(pypi.UPSTREAM_STATUS_URL)
         if cached is not None and (feed := parse(cached)) is not None:
             return feed
+        if cache.upstream_status_failed_recently(pypi.UPSTREAM_STATUS_URL):
+            return None
     try:
         data = pypi.fetch_upstream_status()
     except Exception:  # unreachable, a timeout, an HTTP error, a body that isn't JSON or is too big...
+        if write_cache:
+            cache.save_upstream_status_failure(pypi.UPSTREAM_STATUS_URL)
         return None
     feed = parse(data)
     if feed is not None and write_cache:
