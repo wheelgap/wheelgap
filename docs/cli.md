@@ -833,6 +833,8 @@ wheelgap --from-log install.log -p 3.13 -t win-arm64
 pip install -r requirements.txt 2>&1 | wheelgap --from-log - -p 3.13 -t win-arm64
 ```
 
+See [Find source builds in a slow Docker install](slow-docker-builds.md) for a worked example.
+
 It reads a slow install too: one that works, but builds packages from source on the way, which on an emulated arm64
 Docker build can take many minutes. When the log has no failed build, `--from-log` checks the packages it built
 instead: uv's `Built NAME==VERSION` lines, and pip's `Created wheel for NAME: filename=...` for a package the log
