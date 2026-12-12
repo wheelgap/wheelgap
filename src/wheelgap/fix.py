@@ -623,7 +623,7 @@ def with_build(cells: list[Cell], build_info: dict[int, BuildInfo]) -> list[Cell
     for c in cells:
         info = build_info.get(id(c.row.package))
         if info is not None and _buildable(c):
-            c = replace(c, build=system_packages(info, c.target, c.row.package.name))
+            c = replace(c, build=system_packages(info, c.target, c.row.package))
         out.append(c)
     return out
 
@@ -2392,7 +2392,11 @@ def build_text(packages: SystemPackages, labels: str, code: Callable[[str], str]
         extra.append(f"and {' '.join(map(code, packages.distro_python))} with the distro's own Python")
     if RUST in packages.needs:
         extra.append("or rustup from https://rustup.rs where the distro's Rust is older than the package needs")
-    return text + (f" ({'; '.join(extra)})" if extra else "") + f"; {build_clause(packages)}"
+    text += (f" ({'; '.join(extra)})" if extra else "") + f"; {build_clause(packages)}"
+    if packages.prebuilt is not None:  # the distro's own build of the package, another way out of the source build
+        version, install = packages.prebuilt[1:]
+        text += f". It also ships the release itself: {code(install)} ({version}), which installs on its own Python"
+    return text
 
 
 def _build_lines(cs: list[Cell], multi_py: bool, code: Callable[[str], str]) -> list[str]:
@@ -2711,4 +2715,15 @@ def build_json(packages: SystemPackages) -> dict[str, object]:
         "packages": list(packages.packages),
         "needs": list(packages.needs),
         "distro_python": list(packages.distro_python),
+        **(
+            {
+                "prebuilt": {
+                    "package": packages.prebuilt[0],
+                    "version": packages.prebuilt[1],
+                    "command": packages.prebuilt[2],
+                }
+            }
+            if packages.prebuilt is not None
+            else {}
+        ),
     }

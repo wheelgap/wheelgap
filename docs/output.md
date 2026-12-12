@@ -296,9 +296,24 @@ rpds-py 0.27.0 on musl-armv7l: ● source
   one can compile C through cffi as well (cryptography does). A distro's
   Rust can be older than a crate needs, so a Rust build also names [rustup](https://rustup.rs). It's "at least": these
   are build tools only (plus scipy's BLAS/LAPACK library), and any other library the build links to (libxml2 and
-  libxslt for lxml, OpenSSL, libffi) isn't in `[build-system]` and isn't named. Nor is the distro's own build of the package (`apk add py3-numpy`) suggested,
-  since it installs for the distro's Python only. `--json --fix` gives the same as `build_packages` in the cell's
-  [`fix`](#fix).
+  libxslt for lxml, OpenSSL, libffi) isn't in `[build-system]` and isn't named.
+- The distro's own build of the package is named too where there is one to offer: Debian 12 and 13 and Ubuntu 22.04
+  and 24.04 ship `lxml`, `numpy` and `scipy` prebuilt, and installing that is quicker than building it. It's offered
+  only when the target's glibc floor names one of those releases, that release's own `python3` is the Python checked
+  (apt installs into that Python's site-packages, so a `python:3.13` image gains nothing from Debian 12's
+  `python3-numpy`), and the version the release ships is one the project's requirement accepts: Debian 12's numpy
+  1.24.2 for a lock on 1.24.2, or for `numpy>=1.20`, but not for a lock on 2.3.4. The line names the version so it's
+  clear which one it is:
+
+  ```text
+    to build it from source on linux-x86_64, it needs at least a C/C++ compiler: apt-get update && apt-get install -y build-essential on Debian or Ubuntu (and python3-dev with the distro's own Python); these are build tools only: libraries the package links against (e.g. libxml2 and libxslt for lxml) aren't named. It also ships the release itself: apt-get update && apt-get install -y python3-numpy (1.24.2), which installs on its own Python
+  ```
+
+  Alpine isn't covered: `--distro alpine` names musl 1.2, which is Alpine 3.13 and every release since, so its
+  `python3` can't be told. Nor are RHEL and Amazon Linux: glibc 2.34 is both RHEL 9 and Amazon Linux 2023, which ship
+  different versions. A glibc floor two releases share (2.31 is Debian 11 and Ubuntu 20.04, whose Pythons differ) says
+  nothing either. `--json --fix` gives the same as `build_packages` in the cell's [`fix`](#fix), with the package,
+  version and command under `prebuilt` when there is one.
 - With `--json --explain --build-info`, each package gets `build_requires`: the same requirements, normalized
   (`["maturin<2.0,>=1.9"]`), or `null` when there's no source build or no answer. It also gets `build_needs`, keyed
   by target label like `rejected`, for each target that builds it from source: the needs the `build needs` line

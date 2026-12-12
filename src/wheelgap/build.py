@@ -18,13 +18,14 @@ from dataclasses import dataclass
 from urllib.parse import quote, unquote, urlsplit
 
 from packaging.requirements import InvalidRequirement, Requirement
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import InvalidSdistFilename, canonicalize_name, parse_sdist_filename
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 from . import cache, origin, pypi
 from .check import marker_holds
 from .sources import Package, Source
-from .targets import Target
+from .targets import DISTROS, Target
 
 RUST = "a Rust toolchain"
 CMAKE = "CMake and a C/C++ compiler"
@@ -294,6 +295,10 @@ class SystemPackages:
     # A library LINKS names for the package that this distro has no fresh-image command for (BLAS on RHEL), so the
     # line can say it's needed but not named, rather than leave it out unsaid.
     unnamed: tuple[str, ...] = ()
+    # The distro's own build of the package itself, as (distro package, version, the command that installs it), when
+    # installing it is another way out of the source build: only on the release's own Python, and only when the
+    # requirement accepts its version.
+    prebuilt: tuple[str, str, str] | None = None
 
 
 # glibc floors read as RHEL 8 / RHEL 9 and their rebuilds (Rocky, Alma) or Amazon Linux 2023 (dnf), rather than Debian
@@ -349,6 +354,113 @@ _SYSTEM: dict[str, tuple[str, str, dict[str, tuple[str, ...]], tuple[str, ...]]]
 }
 
 
+# The distro's own prebuilt release of a package (#1035), for the releases wheelgap can name from a target's glibc
+# floor, with each release's own python3 and each package's version read from the distro's index (#1035): apt puts the
+# package in that python3's site-packages, which is why it's offered only when the target's Python is the same one.
+# Versions are the upstream ones, not the distro revision (`1:1.24.2-1+deb12u1` is 1.24.2).
+#
+# Alpine isn't here: DISTROS names it with musl 1.2, which is Alpine 3.13 and every release since, so its python3
+# can't be told. RHEL and Amazon Linux aren't either: glibc 2.34 is both RHEL 9 and Amazon Linux 2023, which ship
+# different versions, and the rest have no page per package to check a version against.
+_APT_PREBUILT: dict[str, tuple[tuple[int, int], dict[str, tuple[str, str]]]] = {
+    "debian-12": (
+        (3, 11),
+        {
+            # https://packages.debian.org/bookworm/python3-lxml
+            "lxml": ("python3-lxml", "4.9.2"),
+            # https://packages.debian.org/bookworm/python3-numpy
+            "numpy": ("python3-numpy", "1.24.2"),
+            # https://packages.debian.org/bookworm/python3-scipy
+            "scipy": ("python3-scipy", "1.10.1"),
+        },
+    ),
+    "debian-13": (
+        (3, 13),
+        {
+            # https://packages.debian.org/trixie/python3-lxml
+            "lxml": ("python3-lxml", "5.4.0"),
+            # https://packages.debian.org/trixie/python3-numpy
+            "numpy": ("python3-numpy", "2.2.4"),
+            # https://packages.debian.org/trixie/python3-scipy
+            "scipy": ("python3-scipy", "1.15.3"),
+        },
+    ),
+    "ubuntu-22.04": (
+        (3, 10),
+        {
+            # https://packages.ubuntu.com/jammy/python3-lxml
+            "lxml": ("python3-lxml", "4.8.0"),
+            # https://packages.ubuntu.com/jammy/python3-numpy
+            "numpy": ("python3-numpy", "1.21.5"),
+            # https://packages.ubuntu.com/jammy/python3-scipy
+            "scipy": ("python3-scipy", "1.8.0"),
+        },
+    ),
+    "ubuntu-24.04": (
+        (3, 12),
+        {
+            # https://packages.ubuntu.com/noble/python3-lxml
+            "lxml": ("python3-lxml", "5.2.1"),
+            # https://packages.ubuntu.com/noble/python3-numpy
+            "numpy": ("python3-numpy", "1.26.4"),
+            # https://packages.ubuntu.com/noble/python3-scipy
+            "scipy": ("python3-scipy", "1.11.4"),
+        },
+    ),
+}
+
+# glibc floor -> the releases DISTROS names with it: 2.36 is Debian 12 alone, 2.31 is Debian 11 and Ubuntu 20.04.
+_GLIBC_RELEASES: dict[tuple[int, int], list[str]] = {}
+for _release, (_libc, _floor) in DISTROS.items():
+    _major, _minor = (int(part) for part in _floor.split("."))
+    _GLIBC_RELEASES.setdefault((_major, _minor), []).append(_release)
+
+
+def _apt_release(target: Target) -> str | None:
+    """The Debian or Ubuntu release a glibc target names, or None: another family, a glibc floor no release in DISTROS
+    has, a release whose prebuilt packages aren't checked here, or a floor two releases share with different
+    Pythons (2.31 is Debian 11 and Ubuntu 20.04), where the answer wouldn't be the same for both."""
+    if not target.platform.startswith("linux-"):
+        return None
+    releases = _GLIBC_RELEASES.get(target.glibc, [])
+    if not releases or not all(release in _APT_PREBUILT for release in releases):
+        return None
+    if len({_APT_PREBUILT[release][0] for release in releases}) != 1:
+        return None
+    return releases[0]
+
+
+def _prebuilt(package: Package, target: Target, install: str) -> tuple[str, str, str] | None:
+    """The distro's own build of `package` on `target`, as (distro package, version, install command), or None: no
+    release the target
+    names, a Python that isn't that release's own, a package not checked here, or a version the project's requirement
+    wouldn't accept (Debian 12's numpy 1.24.2 can't stand in for a lock on numpy 2.3.4)."""
+    release = _apt_release(target)
+    if release is None:
+        return None
+    python, packages = _APT_PREBUILT[release]
+    found = packages.get(package.key)
+    if found is None or (target.major, target.minor, target.freethreaded) != (*python, False):
+        return None
+    try:
+        version = Version(found[1])
+    except InvalidVersion:  # never in the table above: a version nobody can compare is no version to offer
+        return None
+    if package.version is not None:
+        try:
+            if Version(package.version) == version:
+                return *found, f"{install} {found[0]}"
+        except InvalidVersion:
+            pass
+    if package.spec:
+        try:
+            if version in SpecifierSet(package.spec):
+                return *found, f"{install} {found[0]}"
+        except InvalidSpecifier:
+            pass
+    return None
+
+
 def _dnf_python_headers(target: Target) -> str:
     """The Python headers for the target's Python on RHEL or Amazon Linux: python3-devel only for the distro's default
     python3; another Python it ships has its own (python3.12-devel, and RHEL 8's python38-devel and python39-devel)."""
@@ -359,10 +471,11 @@ def _dnf_python_headers(target: Target) -> str:
     return f"python{target.major}.{target.minor}-devel"
 
 
-def system_packages(info: BuildInfo, target: Target, name: str = "") -> SystemPackages | None:
-    """What to install on `target`'s distro to build the release of package `name` from source, or None: not a Linux
+def system_packages(info: BuildInfo, target: Target, package: Package | None = None) -> SystemPackages | None:
+    """What to install on `target`'s distro to build the release of `package` from source, or None: not a Linux
     target, or no requirement (whose marker holds on the target) proves a need. A pure backend proves none. A library
-    LINKS names for the package is added where the distro has a command for it that works in a fresh image."""
+    LINKS names for the package is added where the distro has a command for it that works in a fresh image. With the
+    package, the distro's own build of it is named too where there is one (see _prebuilt)."""
     if target.platform.startswith("musl-"):
         family = "musl"
     elif target.platform.startswith("linux-"):
@@ -374,7 +487,7 @@ def system_packages(info: BuildInfo, target: Target, name: str = "") -> SystemPa
     if info.fortran:  # and a C compiler: f2py's wrappers are C, and Alpine's gfortran doesn't bring musl-dev
         found |= {FORTRAN} if CMAKE in found else {FORTRAN, COMPILER}
     unnamed: tuple[str, ...] = ()
-    if (link := LINKS.get(canonicalize_name(name))) in by_need:
+    if (link := LINKS.get(package.key if package is not None else "")) in by_need:
         found.add(link)
     elif link is not None:
         unnamed = (link,)
@@ -386,7 +499,8 @@ def system_packages(info: BuildInfo, target: Target, name: str = "") -> SystemPa
         distro_python = (_dnf_python_headers(target),)
     # Always the headers: a Rust build can compile C through cffi as well (cryptography requires maturin and cffi,
     # and its install docs list python3-dev / python3-devel), and which ones don't isn't proven. Extra for PyO3 alone.
-    return SystemPackages(distro, f"{command} {' '.join(packages)}", packages, needs, distro_python, unnamed)
+    prebuilt = None if package is None else _prebuilt(package, target, command)
+    return SystemPackages(distro, f"{command} {' '.join(packages)}", packages, needs, distro_python, unnamed, prebuilt)
 
 
 def _sdist(pkg: Package) -> str | None:

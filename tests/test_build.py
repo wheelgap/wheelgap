@@ -1450,14 +1450,49 @@ MESON_FORTRAN = build.BuildInfo((build.Requirement("meson-python"),), "mesonpy",
 )
 def test_system_packages_blas_for_scipy(name, targets, command, needs):
     (target,) = targets
-    found = build.system_packages(MESON_FORTRAN, target, name)
+    found = build.system_packages(MESON_FORTRAN, target, Package(name, None))
     assert found is not None and (found.command, found.needs) == (command, needs)
     # Where scipy's library isn't named (RHEL), the answer says it's needed all the same.
     assert found.unnamed == ((build.BLAS,) if name == "scipy" and targets is RHEL8 else ())
 
 
+BOOKWORM = build_targets(["3.11"], ["linux-x86_64"], glibc="2.36")  # Debian 12, whose python3 is 3.11
+TRIXIE = build_targets(["3.13"], ["linux-x86_64"], glibc="2.41")  # Debian 13, python3 3.13
+BULLSEYE = build_targets(["3.11"], ["linux-x86_64"], glibc="2.31")  # Debian 11, and Ubuntu 20.04: two Pythons
+NEEDS_COMPILER = [["setuptools", "cython>=3"], "setuptools.build_meta"]
+
+
+@pytest.mark.parametrize(
+    ("targets", "package", "prebuilt"),
+    [
+        # The distro's own build, where its version is the one checked and its Python is the one checked.
+        (BOOKWORM, Package("numpy", "1.24.2"), ("python3-numpy", "1.24.2", f"{APT} python3-numpy")),
+        (TRIXIE, Package("lxml", "5.4.0"), ("python3-lxml", "5.4.0", f"{APT} python3-lxml")),
+        # A requirement that accepts it: numpy>=1.20 is satisfied by bookworm's 1.24.2, whatever the newest is.
+        (BOOKWORM, Package("numpy", "2.3.4", spec=">=1.20"), ("python3-numpy", "1.24.2", f"{APT} python3-numpy")),
+        # A pin it doesn't accept: bookworm's 1.24.2 can't stand in for numpy 2.3.4.
+        (BOOKWORM, Package("numpy", "2.3.4"), None),
+        # Its Python: python:3.13 images build their own, and apt's package wouldn't reach it.
+        (build_targets(["3.13"], ["linux-x86_64"], glibc="2.36"), Package("numpy", "1.24.2"), None),
+        # glibc 2.31 is Debian 11 and Ubuntu 20.04, whose Pythons differ: no answer is the same for both.
+        (BULLSEYE, Package("lxml", "4.9.2"), None),
+        # No Alpine release to name: musl 1.2 is Alpine 3.13 and every release since.
+        (MUSL, Package("lxml", "5.4.0"), None),
+        # glibc 2.34 is RHEL 9 and Amazon Linux 2023, which ship different versions.
+        (RHEL9, Package("numpy", "1.20.1"), None),
+        # Not a package the table knows.
+        (BOOKWORM, Package("nowheels", "1.24.2"), None),
+    ],
+)
+def test_prebuilt_package_of_the_distro(targets, package, prebuilt):
+    (target,) = targets
+    found = build.system_packages(info(*NEEDS_COMPILER), target, package)
+    assert found is not None
+    assert found.prebuilt == prebuilt
+
+
 def test_no_system_packages_for_scipy_off_linux():
-    assert build.system_packages(MESON_FORTRAN, WINDOWS[0], "scipy") is None
+    assert build.system_packages(MESON_FORTRAN, WINDOWS[0], Package("scipy", None)) is None
 
 
 FIX_TARGETS = ("-p", "3.13", "-t", "linux-x86_64,musl-x86_64,win-amd64", "--color", "never", "--fix")
@@ -1515,6 +1550,62 @@ def test_fix_build_packages_with_a_compiler(capsys, tmp_path, fake_pypi, fake_fi
         "    to build it from source on musl-x86_64, it needs at least a C/C++ compiler: apk add --no-cache "
         f"build-base on Alpine ({HEADERS}); {TOOLS_ONLY}"
     ) in out
+
+
+def test_fix_names_the_distros_own_build(capsys, tmp_path, fake_pypi, fake_files, monkeypatch):
+    """#1035: the distro's package, when its version and Python are the ones checked: Debian 12 ships numpy 1.24.2 for
+    its own python3 3.11, so a lock on exactly that version has a second way out of building from source."""
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "numpy", {"1.24.2": ["numpy-1.24.2.tar.gz"]})
+    pyproject = b'[build-system]\nrequires = ["setuptools", "cython>=3"]\nbuild-backend = "setuptools.build_meta"\n'
+    fake_files.files["numpy-1.24.2.tar.gz"] = sdist(
+        tmp_path, member("numpy-1.24.2/pyproject.toml", pyproject), name="numpy-1.24.2.tar.gz"
+    )
+    (tmp_path / "uv.lock").write_text(
+        'version = 1\nrequires-python = ">=3.11"\n\n[[package]]\nname = "numpy"\nversion = "1.24.2"\n'
+        f'source = {{ registry = "{PYPI}" }}\n'
+        f'sdist = {{ url = "{FILES}/numpy-1.24.2.tar.gz", size = 1 }}\n',
+        encoding="utf-8",
+    )
+    args = ("-p", "3.11", "-t", "linux-x86_64", "--color", "never", "--fix", "--build-info")
+    prebuilt = "It also ships the release itself: apt-get update && apt-get install -y python3-numpy (1.24.2)"
+
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), *args)
+    assert f"{APT} build-essential on Debian or Ubuntu ({HEADERS}); {TOOLS_ONLY}. {prebuilt}" in out
+
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), *args, "--json")
+    assert json.loads(out)["packages"][0]["fix"]["linux-x86_64"]["build_packages"]["prebuilt"] == {
+        "package": "python3-numpy",
+        "version": "1.24.2",
+        "command": f"{APT} python3-numpy",
+    }
+
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), *args, "--markdown")
+    assert f"`{APT} build-essential` on Debian or Ubuntu (and `python3-dev`" in out
+    assert f"{prebuilt.split(': ', 1)[0]}: `{APT} python3-numpy` (1.24.2)" in out
+
+
+def test_fix_says_nothing_of_a_distro_build_it_cannot_vouch_for(capsys, tmp_path, fake_pypi, fake_files, monkeypatch):
+    """The same lock, checked on a Python Debian 12 doesn't have: apt's package would land in another Python, so the
+    line stays out."""
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "numpy", {"1.24.2": ["numpy-1.24.2.tar.gz"]})
+    pyproject = b'[build-system]\nrequires = ["setuptools", "cython>=3"]\nbuild-backend = "setuptools.build_meta"\n'
+    fake_files.files["numpy-1.24.2.tar.gz"] = sdist(
+        tmp_path, member("numpy-1.24.2/pyproject.toml", pyproject), name="numpy-1.24.2.tar.gz"
+    )
+    (tmp_path / "uv.lock").write_text(
+        'version = 1\nrequires-python = ">=3.11"\n\n[[package]]\nname = "numpy"\nversion = "1.24.2"\n'
+        f'source = {{ registry = "{PYPI}" }}\n'
+        f'sdist = {{ url = "{FILES}/numpy-1.24.2.tar.gz", size = 1 }}\n',
+        encoding="utf-8",
+    )
+
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "linux-x86_64", "--fix", "--build-info")
+
+    assert f"{APT} build-essential" in out and "ships the release itself" not in out
 
 
 def test_fix_names_dnf_packages_on_rhel(capsys, tmp_path, fake_pypi, fake_files):

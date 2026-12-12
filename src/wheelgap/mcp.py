@@ -1739,7 +1739,9 @@ def _explain_install_failure(args: dict[str, Any]) -> dict[str, Any]:
         if builds is not None:
             info = builds.get(id(r))
             found = {
-                t: build.system_packages(info, t, r.name) for t, s in r.statuses.items() if info and s is Status.SOURCE
+                t: build.system_packages(info, t, Package(r.name, r.version))
+                for t, s in r.statuses.items()
+                if info and s is Status.SOURCE
             }
             out["build_packages"] = {t.label(True): build_json(p) for t, p in found.items() if p is not None}
             for p in found.values():  # once per wording: scipy's names a BLAS/LAPACK library too
