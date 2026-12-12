@@ -267,6 +267,7 @@ def test_parse_refuses_a_document_of_another_shape(doc):
         {"targets": {"3.15": {"state": "requested", "url": ISSUE + ") [x](https://evil.example"}}},
         {"targets": {"3.15": {"state": "requested", "url": ISSUE + "`"}}},
         {"targets": {"3.15": {"state": "requested", "url": "https://example.com/" + "a" * 300}}},
+        {"targets": {"3.15": {"state": "requested", "url": "https://example.com/@user/1"}}},
         {"targets": {"3.15": {"state": "requested", "url": 7}}},
         {"targets": {"3.15": {"state": "none", "where_to_ask": "ask the author"}}},
         {"targets": {"3.15": {"state": "merged-unreleased", "url": PULL, "date": "2 Dec"}}},
@@ -274,18 +275,79 @@ def test_parse_refuses_a_document_of_another_shape(doc):
         {"targets": {"3.15": {"state": "merged-unreleased", "url": PULL, "date": 20261202}}},
         {"targets": {"3.15\n::error::x": {"state": "none"}}},
         {"targets": {"python 3.15": {"state": "none"}}},
-        {"targets": {"3.15": {"state": "none"}}, "last_release": "soon"},
-        {"targets": {"3.15": {"state": "none"}}, "median_release_days": "60"},
-        {"targets": {"3.15": {"state": "none"}}, "median_release_days": 0},
-        {"targets": {"3.15": {"state": "none"}}, "median_release_days": True},
-        {"targets": {"3.15": {"state": "none"}}, "median_release_days": 60.5},
-        {"targets": {"3.15": {"state": "none"}}, "median_release_days": 100000},
     ],
 )
 def test_parse_drops_a_package_whose_entry_is_not_exactly_right(entry):
     good = {"targets": {"3.15": {"state": "requested", "url": ISSUE}}}
     feed = upstream.parse({"schema": 1, "packages": {"bad": entry, "good": good}})
     assert feed == {"good": {"3.15": upstream.State("requested", ISSUE)}}
+
+
+def test_parse_drops_only_bad_optional_fields_and_rounds_float_cadence():
+    feed = upstream.parse(
+        {
+            "schema": 1,
+            "packages": {
+                "float-cadence": {
+                    "last_release": "2026-12-01T12:00:00Z",
+                    "median_release_days": 45.5,
+                    "targets": {"3.15": {"state": "merged-unreleased", "url": PULL}},
+                },
+                "bad-cadence": {
+                    "last_release": "2026-10-03",
+                    "median_release_days": "60",
+                    "targets": {"3.15": {"state": "merged-unreleased", "url": PULL}},
+                },
+                "zero-cadence": {
+                    "median_release_days": 0,
+                    "targets": {"3.15": {"state": "none"}},
+                },
+                "bool-cadence": {
+                    "median_release_days": True,
+                    "targets": {"3.15": {"state": "none"}},
+                },
+                "huge-cadence": {
+                    "median_release_days": 100000,
+                    "targets": {"3.15": {"state": "none"}},
+                },
+            },
+        }
+    )
+    assert feed == {
+        "float-cadence": {"3.15": upstream.State("merged-unreleased", PULL, None, None, None, 46)},
+        "bad-cadence": {"3.15": upstream.State("merged-unreleased", PULL, None, None, dt.date(2026, 10, 3), None)},
+        "zero-cadence": {"3.15": upstream.State("none")},
+        "bool-cadence": {"3.15": upstream.State("none")},
+        "huge-cadence": {"3.15": upstream.State("none")},
+    }
+
+
+def test_parse_drops_only_the_bad_target_and_keeps_valid_siblings():
+    feed = upstream.parse(
+        {
+            "schema": 1,
+            "packages": {
+                "pkg": {
+                    "targets": {
+                        "python 3.15": {"state": "none"},
+                        "3.14": {"state": "requested", "url": "https://example.com/@user/1"},
+                        "3.13": {"state": "pr-open", "url": PULL},
+                    }
+                }
+            },
+        }
+    )
+    assert feed == {"pkg": {"3.13": upstream.State("pr-open", PULL)}}
+
+
+def test_text_handles_singular_day_and_omits_stale_cadence():
+    one_day = upstream.State("merged-unreleased", PULL, None, None, dt.date.today() - dt.timedelta(days=1), 1)
+    assert "every ~1 day (last on" in upstream.text("pkg", one_day)
+
+    stale = upstream.State("merged-unreleased", PULL, None, None, dt.date.today() - dt.timedelta(days=200), 60)
+    said = upstream.text("pkg", stale)
+    assert "usually releases" not in said
+    assert said == f"a change that adds this wheel was merged but isn't released yet: {PULL}"
 
 
 @pytest.mark.parametrize("name", ["", "-x", "a b", "a/b", "x\n::error::y", "ñ"])
