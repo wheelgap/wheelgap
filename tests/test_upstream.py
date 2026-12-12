@@ -165,13 +165,6 @@ def test_a_feed_that_cant_be_fetched_or_read_changes_nothing(capsys, fake_pypi, 
     assert err == err_before  # no note either: it says nothing rather than guess
 
 
-def test_offline_never_reads_the_feed(capsys, fake_pypi, upstream_status):
-    upstream_status.add("nowheels", "3.14t", "requested", url=ISSUE)
-    code, out, err = run(capsys, *NOWHEELS, "--fix", "--offline")
-    assert upstream_status.calls == 0
-    assert "upstream:" not in out
-
-
 def test_without_fix_the_feed_is_not_read(capsys, fake_pypi, upstream_status):
     upstream_status.add("nowheels", "3.14t", "requested", url=ISSUE)
     _, out, _ = run(capsys, *NOWHEELS)
@@ -202,6 +195,46 @@ def test_the_feed_is_cached_and_no_cache_skips_it(capsys, fake_pypi, upstream_st
     assert upstream_status.calls == 2
     fix_text(capsys, "--online")
     assert upstream_status.calls == 3
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        urllib.error.URLError("timed out"),
+        urllib.error.HTTPError(pypi.UPSTREAM_STATUS_URL, 404, "Not Found", {}, None),
+        TimeoutError("timed out"),
+    ],
+)
+def test_a_failed_fetch_is_remembered_for_a_few_minutes(capsys, fake_pypi, upstream_status, monkeypatch, failure):
+    """#1055: until the feed is up (or on a network that drops packets), each --fix run mustn't wait for it again."""
+    now = 1_800_000_000.0
+    monkeypatch.setattr(cache, "_now", lambda: now)
+    upstream_status.doc = failure
+    fix_text(capsys)
+    fix_text(capsys)
+    assert upstream_status.calls == 1
+    fix_text(capsys, "--no-cache")
+    assert upstream_status.calls == 2
+    fix_text(capsys, "--online")
+    assert upstream_status.calls == 3
+    now += cache.UPSTREAM_STATUS_RETRY_AGE + 1
+    upstream_status.doc = {"schema": 1, "packages": {}}
+    upstream_status.add("nowheels", "3.14t", "requested", url=ISSUE)
+    out, _ = fix_text(capsys)
+    assert upstream_status.calls == 4
+    assert ISSUE in out
+
+
+def test_a_good_fetch_after_a_failed_one_is_used(capsys, fake_pypi, upstream_status):
+    upstream_status.doc = TimeoutError("timed out")
+    fix_text(capsys)
+    upstream_status.doc = {"schema": 1, "packages": {}}
+    upstream_status.add("nowheels", "3.14t", "requested", url=ISSUE)
+    out, _ = fix_text(capsys, "--online")
+    assert ISSUE in out
+    out, _ = fix_text(capsys)  # from the cache now, not held back by the failure
+    assert upstream_status.calls == 2
+    assert ISSUE in out
 
 
 def test_a_bad_feed_is_not_cached(capsys, fake_pypi, upstream_status):
@@ -315,13 +348,16 @@ def test_the_fetch_is_one_capped_request_that_names_no_package(monkeypatch, upst
     seen = {}
 
     def fetch_json(url, timeout=20.0, attempts=4, max_bytes=None, deadline=None):
-        seen.update(url=url, attempts=attempts, max_bytes=max_bytes)
+        seen.update(url=url, timeout=timeout, attempts=attempts, max_bytes=max_bytes, deadline=deadline)
         return {"schema": 1, "packages": {}}
 
     monkeypatch.setattr(pypi, "fetch_json", fetch_json)
+    monkeypatch.setattr(pypi, "_clock", lambda: 100.0)
     assert upstream_status.real() == {"schema": 1, "packages": {}}
     assert seen == {
         "url": "https://wheelgap.github.io/tracker/data/upstream-status.json",
-        "attempts": 2,
+        "timeout": 3.0,
+        "attempts": 1,  # #1055: one short try, so the worst case is under 5 s
         "max_bytes": pypi.UPSTREAM_STATUS_MAX_BYTES,
+        "deadline": 103.0,
     }

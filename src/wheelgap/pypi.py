@@ -308,10 +308,17 @@ UPSTREAM_STATUS_URL = "https://wheelgap.github.io/tracker/data/upstream-status.j
 UPSTREAM_STATUS_MAX_BYTES = 8 * 1024 * 1024
 
 
-def fetch_upstream_status(timeout: float = 10.0) -> dict:
-    """--fix: the whole upstream status feed, in one request that names no package. Tried twice, and capped at
-    UPSTREAM_STATUS_MAX_BYTES; the caller checks every entry (upstream.parse)."""
-    return fetch_json(UPSTREAM_STATUS_URL, timeout=timeout, attempts=2, max_bytes=UPSTREAM_STATUS_MAX_BYTES)
+def fetch_upstream_status(timeout: float = 3.0) -> dict:
+    """--fix: the whole upstream status feed, in one request that names no package. Tried once (it only adds a hint
+    line), capped at UPSTREAM_STATUS_MAX_BYTES, and cut off after `timeout` seconds in all (name resolution and a
+    server that trickles bytes included); the caller checks every entry (upstream.parse)."""
+    return fetch_json(
+        UPSTREAM_STATUS_URL,
+        timeout=timeout,
+        attempts=1,
+        max_bytes=UPSTREAM_STATUS_MAX_BYTES,
+        deadline=_clock() + timeout,
+    )
 
 
 # The coverage tracker's list of the packages it has a page for, for the report's links to those pages (see

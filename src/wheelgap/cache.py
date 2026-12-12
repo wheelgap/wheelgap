@@ -29,6 +29,7 @@ MAX_AGE = 24 * 60 * 60  # seconds: new wheels for an existing release show up wi
 GAP_WHEELS_MAX_AGE = 60 * 60  # seconds: new gap wheels are published often, but an hour avoids CI stampedes
 UPSTREAM_STATUS_MAX_AGE = 6 * 60 * 60  # seconds: the tracker rebuilds the feed nightly
 GAP_WHEELS_RECHECK_AGE = 5 * 60  # seconds: don't re-fetch an empty-fill cached list fetched minutes ago
+UPSTREAM_STATUS_RETRY_AGE = 5 * 60  # seconds: don't ask again for an upstream status feed that just failed
 PRUNE_EVERY = 24 * 60 * 60  # seconds between two prunes of expired entries
 # The only files prune() and clear() ever delete: entries (_path's names) and leftovers of an interrupted save.
 _ENTRY = re.compile(r"[0-9a-f]{64}\.json", re.ASCII)
@@ -270,6 +271,22 @@ def save_upstream_status(url: str, doc: dict) -> None:
     """Store the upstream status feed read from `url`, once upstream.parse has accepted it (a failed fetch saves
     nothing, so it never replaces the last good feed)."""
     _save(f"upstream-status-v1 {url}", "feed", "schema-1", "document", doc)
+
+
+def _upstream_status_failed_key(url: str) -> str:
+    return f"upstream-status-failed-v1 {url}"
+
+
+def upstream_status_failed_recently(url: str) -> bool:
+    """--fix: whether a fetch of the upstream status feed at `url` failed less than UPSTREAM_STATUS_RETRY_AGE ago, so
+    repeated runs on one machine don't each wait for a feed that isn't there (#1055)."""
+    failed = _load(_upstream_status_failed_key(url), "feed", "schema-1", "failed", max_age=UPSTREAM_STATUS_RETRY_AGE)
+    return failed is True
+
+
+def save_upstream_status_failure(url: str) -> None:
+    """Remember that the upstream status feed at `url` couldn't be fetched (see upstream_status_failed_recently)."""
+    _save(_upstream_status_failed_key(url), "feed", "schema-1", "failed", True)
 
 
 def load_pytorch_names(index: str, max_age: float = MAX_AGE) -> frozenset[str] | None:
