@@ -588,6 +588,138 @@ def test_an_upstream_state_someone_edited_reads_as_none(marker_state):
 
 def test_the_waiting_list_is_capped():
     packages = [slowlib() | {"name": f"slow{k}"} for k in range(aw.MAX_WAITING + 10)]
-    lines = aw.waiting_lines(aw.waiting_gaps(report(*packages)))
+    waiting = aw.waiting_gaps(report(*packages))
+    lines = aw.waiting_lines(*aw.shortened(waiting, aw.MAX_WAITING - 1))
     assert sum(line.startswith("<li>") for line in lines) == aw.MAX_WAITING
     assert "<li>and 11 more</li>" in lines
+
+
+# -- the waiting list gives way to the fixes when the issue would be too long (#1056) ------------------------------
+
+LONG = "x" * 1500  # a long upstream line: escaped whole, so 50 of them are tens of kilobytes
+
+
+def waiting_package(k, text=None):
+    return package(
+        f"slow{k}", "2.0", {"musl-aarch64": waiting_fix(text=text or f"{LONG} {k}")}, {"musl-aarch64": "missing"}
+    )
+
+
+def fix_packages(n):
+    """n gaps with a fix, each with a how line of its own, so the fixes table alone comes near the limit."""
+    return [
+        package(f"fixed{k}", "1.0", {"musl-aarch64": upgrade(how=f"run uv lock {'y' * 400} {k}")}) for k in range(n)
+    ]
+
+
+def near_the_limit():
+    """As many fixes as fit with room to spare, and 50 long waiting gaps on top."""
+    n = 1
+    while len(aw.body(aw.fixed_gaps(report(*fix_packages(n + 10))), {}, "uv.lock", "")) < aw.ac.MAX_COMMENT - 8_000:
+        n += 10
+    return report(*fix_packages(n), *(waiting_package(k) for k in range(50)))
+
+
+def test_a_long_waiting_list_is_shortened_instead_of_failing(tmp_path):
+    data = near_the_limit()
+    full = aw.body(aw.fixed_gaps(data), {}, "uv.lock", "", aw.waiting_gaps(data))
+    assert len(full) > aw.ac.MAX_COMMENT, "the control: the whole list would not fit"
+    action, payload, _ = plan(tmp_path, data)
+    assert action == "create"
+    assert len(payload["body"]) <= aw.ac.MAX_COMMENT
+    text = html.unescape(payload["body"])
+    assert text.count("<td><code>fixed") == len(aw.fixed_gaps(data))  # every fix is still listed
+    shown = aw.read_upstream(payload["body"])
+    assert 0 < len(shown) < 50
+    assert f"<li>and {50 - len(shown)} more</li>" in text
+    assert aw.read_upstream_more(payload["body"]) == 50 - len(shown)
+
+
+def test_the_same_shortened_list_makes_no_second_edit(tmp_path):
+    data = near_the_limit()
+    _, first, _ = plan(tmp_path, data)
+    action, _, summary = plan(tmp_path, data, [issue(7, body=first["body"])])
+    assert action == "none" and "changes nothing" in summary
+
+
+def test_a_list_that_cannot_fit_at_all_is_left_out(tmp_path, monkeypatch):
+    data = report(*fix_packages(3), *(waiting_package(k) for k in range(5)))
+    without = aw.body(aw.fixed_gaps(data), {}, "uv.lock", "")
+    monkeypatch.setattr(aw.ac, "MAX_COMMENT", len(without) + 60)  # room for the fixes and not one waiting line
+    action, payload, _ = plan_in_process(tmp_path, data)
+    assert action == "create"
+    assert aw.WAITING_HEAD not in payload["body"]
+    assert aw.read_upstream(payload["body"]) == {} and aw.read_upstream_more(payload["body"]) == 0
+
+
+def test_the_fixes_alone_too_long_is_still_exit_2(tmp_path, monkeypatch):
+    data = report(*fix_packages(3), waiting_package(0))
+    monkeypatch.setattr(aw.ac, "MAX_COMMENT", 200)
+    code, _ = run_in_process(tmp_path, data)
+    assert code == 2
+
+
+def test_a_shorter_list_than_last_time_edits_the_issue(tmp_path):
+    data = report(package(), *(waiting_package(k, text=f"short {k}") for k in range(60)))
+    _, first, _ = plan(tmp_path, data)
+    assert aw.read_upstream_more(first["body"]) == 60 - (aw.MAX_WAITING - 1)
+    fewer = report(package(), *(waiting_package(k, text=f"short {k}") for k in range(55)))
+    action, edited, _ = plan(tmp_path, fewer, [issue(7, body=first["body"])])
+    assert action == "edit 7" and "<li>and 6 more</li>" in edited["body"]
+
+
+# -- a run that can't read the feed keeps the list the issue had ------------------------------------------------------
+
+
+def no_upstream(pkg):
+    """The same package as the feed couldn't say anything about it: a no-fix cell with no upstream key."""
+    return {**pkg, "fix": {t: {k: v for k, v in f.items() if k != "upstream"} for t, f in pkg["fix"].items()}}
+
+
+def test_an_edit_for_a_fix_keeps_the_list_when_the_feed_was_not_read(tmp_path):
+    _, first, _ = plan(tmp_path, report(package(), slowlib()))
+    assert aw.WAITING_HEAD in first["body"]
+    another = package("other", "1.0", {"linux-x86_64": upgrade("2.0")}, {"linux-x86_64": "source"})
+    action, edited, _ = plan(
+        tmp_path, report(package(), another, no_upstream(slowlib())), [issue(7, body=first["body"])]
+    )
+    assert action == "edit 7"  # a new fix: the issue is edited ...
+    assert f"an open pull request adds this wheel: {PULL}" in html.unescape(edited["body"])  # ... and keeps the list
+    assert aw.read_upstream(edited["body"]) == aw.read_upstream(first["body"])
+    # and the next run with the feed back and the same state is no change
+    action, _, _ = plan(tmp_path, report(package(), another, slowlib()), [issue(7, body=edited["body"])])
+    assert action == "none"
+
+
+def test_a_list_someone_edited_is_not_carried_over(tmp_path):
+    _, first, _ = plan(tmp_path, report(package(), slowlib()))
+    head = aw.WAITING_HEAD + "\n<ul>\n"
+    assert head in first["body"]
+    tampered = first["body"].replace(head, head + "<li><a href='https://evil.example'>x</a></li>\n", 1)
+    another = package("other", "1.0", {"linux-x86_64": upgrade("2.0")}, {"linux-x86_64": "source"})
+    _, edited, _ = plan(tmp_path, report(package(), another, no_upstream(slowlib())), [issue(7, body=tampered)])
+    assert "evil.example" not in edited["body"]
+    assert aw.WAITING_HEAD not in edited["body"] and aw.read_upstream(edited["body"]) == {}
+
+
+def plan_in_process(tmp_path, data, issues=()):
+    code, out = run_in_process(tmp_path, data, issues)
+    assert code == 0
+    payload = json.loads((tmp_path / "payload.json").read_text(encoding="utf-8"))
+    return out, payload, (tmp_path / "summary.md").read_text(encoding="utf-8")
+
+
+def run_in_process(tmp_path, data, issues=()):
+    """action_watch.plan in this process, so a monkeypatched limit applies."""
+    import contextlib
+    import io
+
+    (tmp_path / "fix.json").write_text(json.dumps(data), encoding="utf-8")
+    (tmp_path / "issues.json").write_text(json.dumps(list(issues)), encoding="utf-8")
+    args = ["plan", "--report", str(tmp_path / "fix.json"), "--exit-code", "0", "--lockfile", "uv.lock"]
+    args += ["--issues", str(tmp_path / "issues.json"), "--login", "github-actions[bot]"]
+    args += ["--markdown", str(tmp_path / "summary.md"), "--payload", str(tmp_path / "payload.json")]
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        code = aw.main(args)
+    return code, out.getvalue().strip()
