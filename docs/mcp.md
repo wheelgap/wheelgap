@@ -131,7 +131,11 @@ the command line. `list_targets` and `suggest_targets` contact nothing. Like whe
   `Preparing metadata` and `pip subprocess to install build dependencies` (since pip 25.3, `installing build dependencies for NAME`) failures count, for the sdist collected last; a version
   pip's lines don't name comes from an exact pin on a `pip install` line in the
   log; and with no version anywhere the latest release is checked, with a `notes`
-  entry saying so, instead of a tool error. Each package that failed to build (at most 50)
+  entry saying so, instead of a tool error. A slow install's log, with no failed build
+  but packages built from source on the way (uv's `Built NAME==VERSION`, pip's `Created wheel for NAME`), is read
+  too, as `--from-log` reads it: those packages are checked, uv's under uv's Requires-Python rule, the reply adds
+  `"built": true` and `from_log_notes` (a `sdist-only` entry for each release that publishes no wheel at all),
+  and `notes` says they built rather than failed. Each package that failed to build (at most 50)
   is checked at the version the log names, as `check_package` does with
   `explain: true`. Pass `python` and `targets` for the machine the install ran
   on: the log doesn't say, so without them the server's Python and the default
