@@ -105,7 +105,17 @@ _UV_NAME_VERSION = re.compile(rf"({_NAME})(?:==(\S+))?")
 _UV_BUILT = re.compile(rf" {{0,8}}Built ({_NAME})==(\S+)\s*$")
 # pip, for each wheel it builds: `  Created wheel for lxml: filename=lxml-5.2.1-cp313-cp313-linux_x86_64.whl
 # size=... sha256=...`. It's the only line that names the version built.
-_PIP_CREATED = re.compile(rf" {{0,4}}Created wheel for ({_NAME}): filename=(\S+)")
+_PIP_CREATED = re.compile(rf" {{0,2}}Created wheel for ({_NAME}): filename=(\S+)")
+# The end of an install that worked: uv's `Installed 286 packages in 7.52s`, pip's `Successfully installed ...`. Under
+# `pip -v` the pip that installs a build's dependencies prints its own, indented further (and its `Created wheel for`
+# lines too, which is why _PIP_CREATED allows only pip's own two spaces).
+_FINISHED = re.compile(r"(?:Installed \d+ packages? in |Successfully installed )")
+# A run's own error line (at column 0, or uv's `  ×`), after which what it built may not be installed. pip's notice
+# about dependency conflicts (`ERROR: pip's dependency resolver does not currently take into account ...`) comes
+# after a finished install and isn't one.
+_RUN_ERROR = re.compile(r" {0,2}(?:error:|ERROR:|×)(?! pip's dependency resolver)")
+# Old pip's `Collecting foo from git+https://...#egg=foo`, a VCS or URL install written without `@`.
+_COLLECT_FROM_URL = re.compile(r"\s+from (?:[a-z]+\+)?(?:https?|file|ssh|git)://")
 # uv's own lines, matched at column 0 (a build's output is indented): `Using CPython 3.13.1 interpreter at:
 # /usr/local/bin/python3`, a uv-managed Python's `Using CPython 3.12.15` or `Using CPython 3.14.0+freethreaded`, and
 # uv pip's `Using Python 3.12.3 environment at: .venv`.
@@ -555,15 +565,29 @@ def failed_builds(text: str, other_index: bool = False) -> list[tuple[str, str |
 def built_packages(text: str) -> list[tuple[str, str, bool]]:
     """(name, version, built by uv) of each package the log says was built from source and installed, in the order
     the log names them: uv's `Built NAME==VERSION`, and pip's `Created wheel for NAME: filename=...` for a package
-    the log collects from an index (a column-0 `Collecting NAME` line not followed by `@`). A local project, an
-    editable install and a URL are the project itself, not a missing wheel, so they don't count. For a log
-    failed_builds finds no failure in: a slow install, which works but builds on the way."""
+    the log collects from an index in the same pip run (a column-0 `Collecting NAME` line not followed by `@` or a
+    URL). A local project, an editable install and a URL are the project itself, not a missing wheel, so they don't
+    count. For a log failed_builds finds no failure in: a slow install, which works but builds on the way. Only builds
+    an install finished after count (uv's `Installed N packages`, pip's `Successfully installed`), and none if a
+    column-0 error follows the last one: a failure wheelgap can't read must stay an error, not read as a slow install.
+    """
     built: dict[str, tuple[str, str, bool]] = {}
-    indexed: set[str] = set()  # pip: names collected from an index
+    pending: list[tuple[str, str, bool]] = []  # built since the last finished install
+    indexed: set[str] = set()  # pip: names collected from an index in this run
+    failed_after = False  # a column-0 error line since the last finished install
     for line in _plain_lines(text):
+        if _FINISHED.match(line):
+            for done in pending:
+                _add_built(built, done)
+            pending.clear()
+            indexed.clear()  # the next pip run starts afresh
+            failed_after = False
+            continue
+        if _RUN_ERROR.match(line):
+            failed_after = True
         if m := _COLLECT.match(line):
             key = canonicalize_name(m.group(1))
-            if m.group(2).lstrip().startswith("@"):
+            if m.group(2).lstrip().startswith("@") or _COLLECT_FROM_URL.match(m.group(2)):
                 indexed.discard(key)
             else:
                 indexed.add(key)
@@ -578,25 +602,30 @@ def built_packages(text: str) -> list[tuple[str, str, bool]]:
                 continue
             if canonicalize_name(wheel_name) == canonicalize_name(m.group(1)):
                 found = (m.group(1), str(wheel_version), False)
-        if found is None:
-            continue
-        key = canonicalize_name(found[0])
-        if key in built:
-            name, version, by_uv = built[key]
-            if Version(version) != Version(found[1]):
-                raise SourceError(
-                    f"--from-log: the log says it built {name} at more than one version; refusing to guess "
-                    f"(check {name}==VERSION directly)"
-                )
-            built[key] = (name, version, by_uv or found[2])
-            continue
-        built[key] = found
-        if len(built) > MAX_BUILT:
-            raise SourceError(
-                f"--from-log: the log built more than {MAX_BUILT} packages from source, which looks like an install "
-                "that refused wheels (such as --no-binary :all:) rather than missing wheels"
-            )
+        if found is not None:
+            pending.append(found)
+    if failed_after:
+        return []
     return list(built.values())
+
+
+def _add_built(built: dict[str, tuple[str, str, bool]], found: tuple[str, str, bool]) -> None:
+    key = canonicalize_name(found[0])
+    if key in built:
+        name, version, by_uv = built[key]
+        if Version(version) != Version(found[1]):
+            raise SourceError(
+                f"--from-log: the log says it built {name} at more than one version; refusing to guess "
+                f"(check {name}==VERSION directly)"
+            )
+        built[key] = (name, version, by_uv or found[2])
+        return
+    built[key] = found
+    if len(built) > MAX_BUILT:
+        raise SourceError(
+            f"--from-log: the log built more than {MAX_BUILT} packages from source, which looks like an install "
+            "that refused wheels (such as --no-binary :all:) rather than missing wheels"
+        )
 
 
 def _command_pins(args: str) -> tuple[list[tuple[str, Version | None]], bool]:

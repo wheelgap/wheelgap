@@ -3322,10 +3322,11 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
             from_uv = uv_failed_names(log_text)  # uv's failed builds follow uv's Requires-Python rule (restored below)
             from_uv |= {canonicalize_name(name) for name, _, by_uv in built if by_uv}
             if on_pypy:
+                why = "why it built from source there" if built else "why the build failed there"
                 print(
                     "wheelgap: note: the install log's build ran on PyPy, and wheelgap checks CPython wheels "
-                    "only: the answers are for CPython and don't say why the build failed there (PyPy wheels "
-                    "carry pp tags, such as pp311, not cp ones)",
+                    f"only: the answers are for CPython and don't say {why} (PyPy wheels carry pp tags, such as "
+                    "pp311, not cp ones)",
                     file=sys.stderr,
                 )
             listed = ", ".join(

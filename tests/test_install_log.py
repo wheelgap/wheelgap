@@ -1298,6 +1298,14 @@ def test_from_log_on_an_unsupported_machine_is_an_input_error(capsys, fake_pypi,
         # pip's `Created wheel for` names the version in the wheel's filename; a URL (`direct@ https://...`) and a
         # local project (`Processing ./myproj`) aren't collected from an index, so they don't count.
         ("pip-built.log", [("nowheels", "0.9", False), ("psycopg2", "2.9.11", False)]),
+        # Real logs, trimmed: pip 20 in a classic `docker build` (irvin-s/docker_repair, logs/fail/483844509.log), which
+        # built three sdists from PyPI; and `pip install -e .[dev]` (NL2Code/CodeR, a seaborn evaluation log), whose
+        # only wheel built is the editable project itself.
+        (
+            "pip20-docker-built.log",
+            [("ansible", "2.3.2.0", False), ("PyYAML", "5.3.1", False), ("pycrypto", "2.6.1", False)],
+        ),
+        ("pip-editable-built.log", []),
         # A failed install's log builds nothing that worked.
         ("pip23-laggard.log", []),
         ("pip-succeeded.log", []),
@@ -1321,13 +1329,13 @@ def test_built_packages_counts_a_package_built_twice_once():
 
 
 def test_built_packages_refuses_two_versions_of_one_package():
-    text = log("uv-built.log") + "      Built nowheels==1.0\n"
+    text = log("uv-built.log") + "      Built nowheels==1.0\nInstalled 1 package in 1ms\n"
     with pytest.raises(SourceError, match="built nowheels at more than one version; refusing to guess"):
         built_packages(text)
 
 
 def test_built_packages_refuses_an_install_that_built_everything():
-    text = "".join(f"      Built pkg{i}==1.0\n" for i in range(MAX_BUILT + 1))
+    text = "".join(f"      Built pkg{i}==1.0\n" for i in range(MAX_BUILT + 1)) + "Installed 101 packages in 1s\n"
     with pytest.raises(SourceError, match="refused wheels"):
         built_packages(text)
 
@@ -1378,3 +1386,63 @@ def test_a_failure_comes_before_what_the_log_built(capsys, fake_pypi, tmp_path):
     assert [p["name"] for p in json.loads(out)["packages"]] == ["laggard"]
     assert "the install log says these failed to build: laggard 1.0\n" in err
     assert "built these from source" not in err and "publishes no wheel" not in err
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        # Old uv: a build worked, then the install failed in a way failed_builds can't read.
+        "error: Failed to prepare distributions\n  Caused by: Failed to fetch wheel: pyyaml==5.4.1\n",
+        # pip: the wheel was built, then the install itself failed.
+        "ERROR: Could not install packages due to an OSError: [Errno 13] Permission denied\n",
+    ],
+)
+def test_builds_an_install_didnt_finish_after_dont_count(tail):
+    text = "Collecting lz4==4.4.5\n  Created wheel for lz4: filename=lz4-4.4.5-cp315-cp315-linux_x86_64.whl\n"
+    assert built_packages(text + tail) == []
+    assert built_packages("      Built lz4==4.4.5\n" + tail) == []
+
+
+def test_an_error_after_a_finished_run_drops_the_builds(tmp_path):
+    # The later run failed in a way failed_builds can't read: say nothing rather than call the log a slow install.
+    text = log("uv-built.log") + "error: Failed to prepare distributions\n"
+    assert built_packages(text) == []
+    # pip's notice about dependency conflicts follows an install that worked.
+    notice = (
+        "ERROR: pip's dependency resolver does not currently take into account all the packages that are installed.\n"
+    )
+    assert built_packages(log("pip-built.log") + notice) == [("nowheels", "0.9", False), ("psycopg2", "2.9.11", False)]
+
+
+def test_the_build_environments_own_pip_doesnt_count():
+    # pip -v: the pip that installs a build's dependencies logs its own lines, indented further. Its cython isn't
+    # the one this run installed (from a wheel).
+    text = (
+        "Collecting cython==0.29.37\n"
+        "  Using cached Cython-0.29.37-py2.py3-none-any.whl (989 kB)\n"
+        "    Collecting cython<3\n"
+        "    Created wheel for cython: filename=Cython-0.29.36-cp313-cp313-linux_x86_64.whl size=1 sha256=00\n"
+        "Successfully installed cython-0.29.37\n"
+    )
+    assert built_packages(text) == []
+
+
+def test_a_pip_run_doesnt_lend_its_index_packages_to_the_next():
+    text = (
+        "Collecting mylib==1.0\n"
+        "  Using cached mylib-1.0-py3-none-any.whl (4 kB)\n"
+        "Successfully installed mylib-1.0\n"
+        "Processing ./mylib\n"
+        "  Created wheel for mylib: filename=mylib-1.1.dev0-py3-none-any.whl size=1 sha256=00\n"
+        "Successfully installed mylib-1.1.dev0\n"
+    )
+    assert built_packages(text) == []
+
+
+def test_old_pips_vcs_collect_line_isnt_an_index_package():
+    text = (
+        "Collecting foo from git+https://github.com/example/foo.git#egg=foo\n"
+        "  Created wheel for foo: filename=foo-0.1-py3-none-any.whl size=1 sha256=00\n"
+        "Successfully installed foo-0.1\n"
+    )
+    assert built_packages(text) == []
