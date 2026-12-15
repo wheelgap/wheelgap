@@ -6,6 +6,7 @@ import sys
 
 import pytest
 from conftest import FIXTURES
+from packaging.version import Version
 
 from wheelgap.cli import main, running_platform
 from wheelgap.install_log import (
@@ -15,6 +16,7 @@ from wheelgap.install_log import (
     NO_FAILURE,
     OTHER_INDEX,
     LogError,
+    build_durations,
     built_packages,
     failed_builds,
     log_install_target,
@@ -870,6 +872,22 @@ def test_from_log_json_says_failed_or_built(capsys, fake_pypi):
     assert json.loads(out)["from_log"] == {"kind": "built"}
 
 
+def test_timed_log_sorts_builds_in_text_and_json(capsys, fake_pypi, tmp_path):
+    path = tmp_path / "timed.log"
+    path.write_text(
+        "#35 1.00    Building nowheels==0.9\n"
+        "#35 1.50    Building fastlib==2.0.0\n"
+        "#35 2.00       Built nowheels==0.9\n"
+        "#35 67.65       Built fastlib==2.0.0\n"
+        "#35 70.00 Installed 2 packages in 1ms\n",
+        encoding="utf-8",
+    )
+    _, out, err = run(capsys, "--from-log", str(path), "-p", "3.13", "-t", "linux-x86_64", "--json", "--no-cache")
+    assert "fastlib 2.0.0 (1m 06s), nowheels 0.9 (1s)" in err
+    notes = [note for note in json.loads(out)["from_log_notes"] if note["kind"] == "build-duration"]
+    assert [(note["name"], note["build_seconds"]) for note in notes] == [("fastlib", 66.15), ("nowheels", 1.0)]
+
+
 def test_from_log_json_has_no_from_log_without_from_log(capsys, fake_pypi):
     # A plain package check: no log was read, so neither key belongs in the report.
     _, out, _ = run(capsys, "laggard==1.0", "-p", "3.13", "-t", "win-amd64", "--json", "--no-cache")
@@ -1341,6 +1359,34 @@ def test_from_log_on_an_unsupported_machine_is_an_input_error(capsys, fake_pypi,
 )
 def test_built_packages(name, expected):
     assert built_packages(log(name)) == expected
+
+
+def test_buildkit_prefers_step_time_and_preserves_untimed_logs():
+    durations = build_durations(log("uv-built-docker.log"))
+    assert max(durations, key=durations.__getitem__) == ("oracledb", Version("4.0.2"))
+    assert durations[("oracledb", Version("4.0.2"))] == pytest.approx(426.15)
+    assert build_durations(log("uv-built.log")) == {}
+    assert build_durations(log("pip-built.log")) == {}
+
+
+def test_actions_pip_build_uses_the_created_wheel_version():
+    text = (
+        "2026-12-11T20:20:30.1234567Z   Building wheel for My_Pkg (pyproject.toml) ... started\n"
+        "2026-12-11T20:20:32.1234567Z   Created wheel for my-pkg: filename=my_pkg-1.0-py3-none-any.whl\n"
+    )
+    assert build_durations(text) == {("my-pkg", Version("1.0")): 2.0}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "#4 1.00    Building pkg==1.0\n#5 3.00       Built pkg==1.0\n",
+        "#4 3.00    Building pkg==1.0\n#4 1.00       Built pkg==1.0\n",
+        "#4 1.00    Building pkg==1.0\n#4 2.00 Installed 1 package in 1s\n#4 3.00       Built pkg==1.0\n",
+    ],
+)
+def test_build_duration_does_not_cross_steps_or_installs(text):
+    assert build_durations(text) == {}
 
 
 @pytest.mark.parametrize("name", ["uv-built-docker.log", "uv-built.log", "pip-built.log"])
