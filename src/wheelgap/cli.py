@@ -22,6 +22,7 @@ import packaging.tags
 from packaging.markers import InvalidMarker, Marker
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 
 from . import (
     __version__,
@@ -95,6 +96,7 @@ from .install_log import (
     LATEST_NOTE,
     NO_FAILURE,
     LogError,
+    build_durations,
     built_packages,
     failed_builds,
     log_install_target,
@@ -1211,6 +1213,13 @@ def blocking_newer_python(rows: list[Row], targets: list[Target]) -> Blocking | 
     return Blocking(old.python, new.python, names, unchecked)
 
 
+def _build_elapsed(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:g}s"
+    minutes, remainder = divmod(round(seconds), 60)
+    return f"{minutes}m {remainder:02d}s"
+
+
 def blocking_line(blocking: Blocking) -> str:
     """'blocking 3.15: numpy, pydantic-core' (see blocking_newer_python)."""
     n = blocking.unchecked
@@ -1249,7 +1258,7 @@ def report_json(
     image_unread: bool = False,
     dockerfile_stage: tuple[str | None] | None = None,
     from_log_kind: str | None = None,
-    from_log_notes: list[dict[str, str]] | None = None,
+    from_log_notes: list[dict[str, str | float]] | None = None,
     lockdown_plan: dict[str, object] | None = None,
     tracker_urls: dict[int, str] | None = None,
     lockdown_gate: dict[str, object] | None = None,
@@ -3194,6 +3203,7 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
         from_log_text: str | None = None
         from_log_assumed: str | None = None  # the note on what --from-log assumed, also in from_log_notes
         from_log_kind: str | None = None  # --from-log: "failed", or "built" for a slow install (#1067)
+        timed_builds: list[tuple[str, str, float]] = []
         if args.from_log is not None and not args.dockerfile and not (args.python and args.target):
             from_log_text = read_log(args.from_log)
             logged = log_install_target(from_log_text, need_python=not args.python, need_platform=not args.target)
@@ -3395,6 +3405,25 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
                 for name, version in failures
             )
             if built:
+                durations = build_durations(log_text)
+                timed_builds = sorted(
+                    [
+                        (name, version, durations[timing_key])
+                        for name, version, _ in built
+                        if (timing_key := (canonicalize_name(name), Version(version))) in durations
+                    ],
+                    key=lambda build: -build[2],
+                )
+                if timed_builds:
+                    timed_names = {canonicalize_name(name) for name, _, _ in timed_builds}
+                    listed = ", ".join(
+                        [f"{name} {version} ({_build_elapsed(seconds)})" for name, version, seconds in timed_builds]
+                        + [
+                            f"{name} {version}"
+                            for name, version, _ in built
+                            if canonicalize_name(name) not in timed_names
+                        ]
+                    )
                 print(
                     f"wheelgap: note: the install log has no failed build, but it built these from source: {listed}",
                     file=sys.stderr,
@@ -4019,10 +4048,20 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
     # --from-log: the Python and platform assumed without -p or -t, and each failed package checked at its latest
     # release, as the log names no version (also in --json and --markdown, so a report never shows that version as the
     # log's).
-    from_log_notes: list[dict[str, str]] = []
+    from_log_notes: list[dict[str, str | float]] = []
     if from_log_assumed is not None:  # printed on stderr before the check
         from_log_notes.append({"kind": "assumed-target", "message": from_log_assumed})
     if args.from_log is not None:
+        for name, version, seconds in timed_builds:
+            from_log_notes.append(
+                {
+                    "name": name,
+                    "version": version,
+                    "kind": "build-duration",
+                    "build_seconds": seconds,
+                    "message": f"{name} {version} took {_build_elapsed(seconds)} to build from source",
+                }
+            )
         multi_py = len({t.python for t in targets}) > 1
         unversioned = {canonicalize_name(name) for name, version in failures if version is None}
         for r in rows:

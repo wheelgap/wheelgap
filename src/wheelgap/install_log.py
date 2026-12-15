@@ -8,11 +8,13 @@ a guess.
 from __future__ import annotations
 
 import codecs
+import math
 import re
 import shlex
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO
 
@@ -39,7 +41,7 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")  # GitHub Actions' prefix on each log line
 # Docker BuildKit's plain progress output: `#12 28.56 ` (step and seconds) on each line of a RUN's output, and `28.56 `
 # alone in the failed step's excerpt that `docker build` prints at the end.
-_BUILDKIT = re.compile(r"(?:#(?P<step>\d+) )?\d+\.\d+(?: |$)")
+_BUILDKIT = re.compile(r"(?:#(?P<step>\d+) )?(?P<seconds>\d+\.\d+)(?: |$)")
 _NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
 # pip's own lines, not a build's output (which pip indents further): `Collecting cryptography==43.0.0 (from ...)`,
 # `Collecting cryptography>=42`, `Collecting x @ https://...`; `  Downloading cryptography-43.0.0.tar.gz (686 kB)`,
@@ -564,6 +566,70 @@ def failed_builds(text: str, other_index: bool = False) -> list[tuple[str, str |
             NO_FAILURE,
         )
     return list(failures.values())
+
+
+_UV_BUILDING = re.compile(rf" {{0,8}}Building ({_NAME})==(\S+)\s*$")
+_PIP_BUILD_STARTED = re.compile(rf" {{0,2}}Building wheel for ({_NAME}) \(.*?\)(?::| \.\.\.) started\s*$")
+
+
+def build_durations(text: str) -> dict[tuple[str, Version], float]:
+    """Elapsed seconds for unambiguous, timestamped build pairs in the same installer and BuildKit step."""
+    starts: dict[tuple[str | None, str, bool, str, Version | None], float] = {}
+    measured: dict[tuple[str, Version], float] = {}
+    ambiguous: set[tuple[str, Version]] = set()
+    for line in _ANSI.sub("", text).splitlines():
+        timestamp = _TIMESTAMP.match(line)
+        if timestamp:
+            line = line[timestamp.end() :]
+        prefix = _BUILDKIT.match(line)
+        step = prefix.group("step") if prefix else None
+        if prefix:
+            line = line[prefix.end() :]
+        if _FINISHED.match(line) or _PIP_BUILT.match(line) or _RUN_ERROR.match(line):
+            for key in [key for key in starts if key[0] == step]:
+                del starts[key]
+            continue
+        if prefix:
+            clock = "buildkit"
+            now = float(prefix.group("seconds"))
+            if not math.isfinite(now):
+                continue
+        elif timestamp:
+            clock = "actions"
+            try:
+                now = datetime.fromisoformat(timestamp.group().strip()).timestamp()
+            except ValueError:
+                continue
+        else:
+            continue
+        uv_started = _UV_BUILDING.fullmatch(line)
+        uv_built = _UV_BUILT.fullmatch(line)
+        pip_started = _PIP_BUILD_STARTED.fullmatch(line)
+        pip_built = _PIP_CREATED.match(line)
+        by_uv = bool(uv_started or uv_built)
+        match = uv_started or uv_built or pip_started or pip_built
+        if not match:
+            continue
+        name = canonicalize_name(match.group(1))
+        version: Version | None = None
+        try:
+            if by_uv:
+                version = Version(match.group(2))
+            elif pip_built:
+                wheel_name, version, _, _ = parse_wheel_filename(match.group(2))
+                if wheel_name != name:
+                    continue
+        except (InvalidWheelFilename, InvalidVersion):
+            continue
+        key = (step, clock, by_uv, name, version if by_uv else None)
+        if uv_started or pip_started:
+            starts[key] = now
+        elif (started := starts.pop(key, None)) is not None and now >= started and version is not None:
+            result = (name, version)
+            if result in measured:
+                ambiguous.add(result)
+            measured[result] = round(now - started, 3)
+    return {key: seconds for key, seconds in measured.items() if key not in ambiguous}
 
 
 def built_packages(text: str) -> list[tuple[str, str, bool]]:

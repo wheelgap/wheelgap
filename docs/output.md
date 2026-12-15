@@ -724,7 +724,9 @@ in one line under the heading: "The install log has failed builds" or "The insta
 failed package checked at its latest release because the log doesn't name its version, one object each: `name`,
 `version` (the release checked), `kind` (`latest`) and the `message` the note on stderr has. In a slow install's log
 (no failure, packages built from source), each built release that publishes no wheel for any Python or platform gets
-one too, with `kind` `sdist-only`. When `-p` or `-t` wasn't
+one too, with `kind` `sdist-only`. For builds with paired BuildKit or GitHub Actions timestamps,
+a `build-duration` note gives elapsed time in numeric `build_seconds`, slowest first. These builds can run in parallel;
+their times are not shares of the overall install duration. When `-p` or `-t` wasn't
 given, it starts with one `{"kind": "assumed-target", "message": ...}` object (no `name` or `version`) whose `message`
 is the stderr note saying which Python and platform were checked and where each came from (the log, or this machine).
 `--markdown` adds each message as a `> **Note:**` line.
