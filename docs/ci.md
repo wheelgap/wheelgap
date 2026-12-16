@@ -4,6 +4,8 @@ Run wheelgap in CI so a dependency bump that drops a platform's wheels fails the
 Always say which Python and platforms you ship to: otherwise the CI runner's own Python is checked. For the pull request
 gate, let the Python come from the project (a `.python-version`, `python` in [`[tool.wheelgap]`](configuration.md), or
 `--dockerfile`), so a pull request that bumps it is checked on the new one; for a plain check, pass `-p` and `-t`.
+Considering a short CI script that matches wheel filenames on PyPI instead? [Why not a short script?](why-not-a-script.md)
+lists the cases where a filename check gives the wrong verdict or upgrade command, each backed by pip or uv, as applicable.
 
 ## Keep builds off
 

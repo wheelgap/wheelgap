@@ -146,5 +146,6 @@ nav:
   - Reference:
       - Command line: cli.md
       - How it works: how-it-works.md
+      - Why not a short script?: why-not-a-script.md
       - FAQ: faq.md
   - Changelog: https://github.com/wheelgap/wheelgap/blob/main/CHANGELOG.md
