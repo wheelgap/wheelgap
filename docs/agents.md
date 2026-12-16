@@ -78,7 +78,22 @@ follows the open [Agent Skills](https://agentskills.io/) format.
 
 On Claude Code 2.1.275 or later, `/plugin install wheelgap --marketplace wheelgap/wheelgap` does both in one step.
 
-**Codex, Cursor, GitHub Copilot and others:** run `npx skills add wheelgap/wheelgap`, or copy
+### Other coding agents
+
+Codex, Cursor, GitHub Copilot and the other agents the [skills CLI](https://www.skills.sh/docs) supports install the
+same skill with:
+
+```bash
+npx skills add wheelgap/wheelgap
+```
+
+It lists `check-wheels`, the one skill in the repository, and installs it for the agents you pick. The skill stays in
+the Claude Code plugin's folder: the CLI finds it through the repository's
+[`.claude-plugin/marketplace.json`](https://github.com/wheelgap/wheelgap/blob/main/.claude-plugin/marketplace.json),
+so there is one copy. The skill needs only a shell that can run `uvx wheelgap@latest`, so [uv](https://docs.astral.sh/uv/)
+must be installed. Without uv, the skill tells the agent to ask you first and offers `pipx run wheelgap` instead.
+
+To install by hand, copy
 [`integrations/claude-code/skills/check-wheels/`](https://github.com/wheelgap/wheelgap/tree/main/integrations/claude-code/skills/check-wheels)
 into your project's `.agents/skills/` folder.
 
