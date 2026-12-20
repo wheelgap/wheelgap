@@ -1581,7 +1581,19 @@ def _fill_simple_data(pkg: Package, data: dict, python: str | None) -> Package:
             chosen = Version(uv_pick[0])
         if chosen is None:
             final = " final" if pkg.prereleases is False else ""
-            if pkg.spec:
+            if (
+                pkg.spec
+                and not pkg.hashes
+                and (capped := _requires_python_only(grouped, pkg.spec, python, pkg.prereleases, "requires-python"))
+                is not None
+            ):
+                # Every release the constraint allows is left out only by its Requires-Python: say so, not
+                # "no release matches", which sends people to the wrong fix (#1077). The JSON path says it too;
+                # a --hash could leave a release out for another reason, so not with hashes.
+                pkg.error = (
+                    f"every release matching {pkg.spec} requires Python {capped}" + _MERGED_REFUSAL * pkg.merged_ranges
+                )
+            elif pkg.spec:
                 pkg.error = (
                     f"no{final} release matches {pkg.spec}"
                     + (f" for Python {python}" if python else "")
@@ -1950,6 +1962,43 @@ def _newest_matching(
     return usable[chosen] if chosen is not None else None
 
 
+def _requires_python_only(
+    releases: object, spec: str, python: str | None, prereleases: bool | None, key: str = "requires_python"
+) -> str | None:
+    """The Requires-Python that leaves out every release matching `spec`, when that's the only reason none of them
+    installs: each one has non-yanked files, and every file requires a Python `python` doesn't satisfy (#1077).
+    `releases` maps versions to their files, keyed by version text (PyPI's JSON API) or Version (a simple index),
+    with Requires-Python spelled `key`. None when a release matches that pip could use, when one has no files or
+    only yanked ones (it may be left out for another reason), or when a file's Requires-Python can't be read."""
+    if python is None or not isinstance(releases, dict):
+        return None
+    try:
+        constraint = SpecifierSet(spec)
+    except InvalidSpecifier:
+        return None
+    specs: set[str] = set()
+    for text, entries in releases.items():
+        try:
+            version = text if isinstance(text, Version) else Version(text)
+            files = _files(entries)
+        except (InvalidVersion, ValueError):
+            continue
+        if not constraint.contains(version, prereleases=True):
+            continue
+        if prereleases is False and version.is_prerelease:
+            continue  # not inside the constraint as pip applies it
+        if not files or all(_is_yanked(e) for e in files):
+            return None
+        if any(_supports_python(e, python, key) for e in files):
+            return None
+        if any(not isinstance(e.get(key), str) for e in files):
+            return None
+        specs |= {e[key] for e in files}
+    if not specs:
+        return None
+    return " and ".join(sorted(specs))
+
+
 def _other_matching_files(
     data: dict,
     spec: str,
@@ -2230,12 +2279,26 @@ def _fill_json_data(pkg: Package, data: dict, python: str | None, base: str) -> 
             )
             if found is None:
                 final = " final" if pkg.prereleases is False else ""
-                pkg.error = (
-                    (f"no{final} release matches {pkg.spec}" if pkg.spec else f"no{final} release")
-                    + (f" uploaded before exclude-newer ({_cutoff_text(pkg)})" if pkg.exclude_newer else "")
-                    + (f" for Python {python}" if python else "")
-                    + _MERGED_REFUSAL * pkg.merged_ranges
-                )
+                if (
+                    pkg.spec
+                    and pkg.exclude_newer is None
+                    and not pkg.hashes
+                    and (capped := _requires_python_only(data.get("releases"), pkg.spec, python, pkg.prereleases))
+                    is not None
+                ):
+                    # Every release the constraint allows is left out only by its Requires-Python: say so, not
+                    # "no release matches", which sends people to the wrong fix (#1077).
+                    pkg.error = (
+                        f"every release matching {pkg.spec} requires Python {capped}"
+                        + _MERGED_REFUSAL * pkg.merged_ranges
+                    )
+                else:
+                    pkg.error = (
+                        (f"no{final} release matches {pkg.spec}" if pkg.spec else f"no{final} release")
+                        + (f" uploaded before exclude-newer ({_cutoff_text(pkg)})" if pkg.exclude_newer else "")
+                        + (f" for Python {python}" if python else "")
+                        + _MERGED_REFUSAL * pkg.merged_ranges
+                    )
                 return pkg
             pkg.version, urls = found
             pkg.version_from_index = True

@@ -757,6 +757,11 @@ def cell(row: Row, target: Target) -> tuple[str, str]:
     text, color = CELL[row.results[target]]
     if target in ignored_gaps(row):
         return f"{text} (ignored)", "dim"
+    if (
+        row.results[target] is Status.MISSING and (spec := fix.python_excluded(row.package)) is not None
+    ):  # every file of the release is ruled out only by Requires-Python (#1077)
+        note = f"Requires-Python {spec} {'leave' if ' and ' in spec else 'leaves'} out {target.python}"
+        return f"{text} ({note})", color
     return text, color
 
 

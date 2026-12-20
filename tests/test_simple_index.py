@@ -381,7 +381,8 @@ def test_simple_path_matches_json_path_for_a_python(spec, fake_pypi, fake_simple
 def test_range_skips_releases_whose_requires_python_excludes_the_target(fake_simple):
     assert fill("pythonranged", spec=">=1", python="3.9").version == "1.0"
     assert fill("pythonranged", spec=">=1", python="3.12").version == "2.0"
-    assert fill("pythonranged", spec=">=2", python="3.9").error == "no release matches >=2 for Python 3.9"
+    # #1077: the only release >=2 allows needs Python >=3.10, so the error says that, as on the JSON API.
+    assert fill("pythonranged", spec=">=2", python="3.9").error == "every release matching >=2 requires Python >=3.10"
     assert fill("pythonranged", python="3.9").version == "2.0"  # no range: the latest, as fill() does
 
 

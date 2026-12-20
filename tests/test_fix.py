@@ -4436,3 +4436,64 @@ def test_a_row_another_target_can_fix_keeps_the_usual_line(capsys, fake_pypi, ga
     _, out, _ = run(capsys, *NOWHEELS, "-p", "3.14", "--fix")
     assert "  nowheels 0.9: no newer release has a wheel for 3.14 win-arm64\n" in out
     assert SDIST_ONLY not in out
+
+
+# A release whose every file is ruled out only by Requires-Python (#1077).
+
+CAPPED = ["capped==1.0", "-p", "3.15", "-t", "linux-x86_64"]
+CAP_CELL = "missing (Requires-Python <3.15 leaves out 3.15)"
+CAP_REASON = "the release's Requires-Python (<3.15) leaves out Python 3.15"
+
+
+def test_fix_names_the_requires_python_cap_instead_of_a_missing_wheel(capsys, fake_pypi):
+    code, out, _ = run(capsys, *CAPPED, "--fix")
+    assert code == 1
+    assert f"  capped 1.0: {CAP_REASON}\n" in out
+    assert "ask for a wheel" not in out
+    assert CAP_CELL in out
+
+
+def test_fix_json_gives_the_python_excluded_reason(capsys, fake_pypi):
+    code, out, _ = run(capsys, *CAPPED, "--fix", "--json")
+    assert code == 1
+    data = json.loads(out)
+    _assert_matches_output_schema(data)
+    (pkg,) = data["packages"]
+    (fix_cell,) = pkg["fix"].values()
+    assert fix_cell["kind"] == "none"
+    assert fix_cell["reason"] == "python_excluded"
+    assert fix_cell["requires_python"] == "<3.15"
+
+
+def test_a_newer_release_that_admits_the_python_still_wins(capsys, fake_pypi):
+    code, out, _ = run(capsys, "cappednew==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix", "--json")
+    assert code == 1  # the checked release still has a gap; the upgrade is the fix
+    data = json.loads(out)
+    (pkg,) = data["packages"]
+    (fix_cell,) = pkg["fix"].values()
+    assert fix_cell["kind"] == "upgrade"
+    assert "No fix yet" not in out
+
+
+def test_a_release_where_only_some_files_are_capped_keeps_the_current_behaviour(capsys, fake_pypi):
+    code, out, _ = run(capsys, "cappedpartial==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix", "--json")
+    assert CAP_CELL not in out
+    data = json.loads(out)
+    (pkg,) = data["packages"]
+    (fix_cell,) = pkg["fix"].values()
+    assert fix_cell["reason"] == "no_newer_release"
+
+
+def test_a_capped_sdist_names_the_cap_not_the_sdist(capsys, fake_pypi):
+    code, out, _ = run(capsys, "cappedsdist==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix")
+    assert code == 1
+    assert f"  cappedsdist 1.0: {CAP_REASON}\n" in out
+    assert SDIST_ONLY not in out
+
+
+def test_a_range_where_every_release_is_capped_names_the_cause(capsys, fake_pypi, tmp_path):
+    reqs = tmp_path / "requirements.txt"
+    reqs.write_text("capped>=1.0,<3\n", encoding="utf-8")
+    code, out, err = run(capsys, str(reqs), "-p", "3.15", "-t", "linux-x86_64", "--fix")
+    assert "could not check capped: every release matching <3,>=1.0 requires Python <3.15" in err + out
+    assert "no release matches" not in err + out

@@ -60,6 +60,9 @@ NO_NEWER = "no_newer_release"  # looked up: no newer release has a wheel for the
 # As NO_NEWER, but the release publishes no wheel for any Python or platform, only its sdist (#1065): no other Python
 # or platform helps either.
 SDIST_ONLY = "sdist_only"
+# The release has files, but every one of them (wheels and sdist) is ruled out only by its Requires-Python: no other
+# Python or platform helps either, and the maintainers don't need to build a wheel, they need to widen it (#1077).
+PYTHON_EXCLUDED = "python_excluded"
 LOSES = "loses_wheel"  # every newer release with a wheel for the target drops one the package has elsewhere
 NOT_LOOKED_UP = "not_looked_up"  # the releases weren't looked up (see the why line), and no gap wheel fits
 NO_BINARY = "no_binary"  # --no-binary: pip uses no wheel for it, so neither an upgrade nor a gap wheel helps
@@ -69,7 +72,7 @@ UV_MAY_FORK = "uv_may_fork"
 # --deps (#821) and uv.lock (#840): a dependency of another package whose requirement leaves the upgrade out.
 HELD_BACK = "held_back"
 # The reasons that mean no fix is known; NOT_LOOKED_UP and UV_MAY_FORK don't, so the summary counts them apart.
-NO_FIX = (NO_NEWER, SDIST_ONLY, LOSES, NO_BINARY, HELD_BACK)
+NO_FIX = (NO_NEWER, SDIST_ONLY, PYTHON_EXCLUDED, LOSES, NO_BINARY, HELD_BACK)
 # The reasons where no release has the wheel, so it waits on upstream (and asking for one helps).
 NO_WHEEL_YET = (NO_NEWER, SDIST_ONLY)
 
@@ -105,6 +108,8 @@ class Cell:
     # UPGRADE: the Requires-Python of each live file of `version` (None for a file that declares none), as --suggest
     # read them; None when not known. A uv.lock's edit keeps the lock's older Pythons when it leaves them out (#1038).
     requires_python: tuple[str | None, ...] | None = None
+    # NONE with PYTHON_EXCLUDED: the Requires-Python every file of the checked release declares, as written (#1077)
+    python_excluded: str | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +144,21 @@ def sdist_only(pkg: Package) -> bool:
         return False
     names = [*pkg.files, *pkg.hash_rejected, *pkg.requires_python_rejected]
     return not any(name.endswith(".whl") for name in names)
+
+
+def python_excluded(pkg: Package) -> str | None:
+    """The release's Requires-Python, as written, when it has files and every one of them (wheels and sdist) is ruled
+    out only by Requires-Python (#1077): no other Python or platform helps either, and the fix isn't a wheel, it's
+    widening it. Same limits as sdist_only: only where `files` is the whole release, not a lock that records some of
+    them (partial_files) or a cutoff (exclude_newer) that may leave files out. None when a file is ruled out by
+    anything else (its tags, a --hash, yanked): then the cell keeps its usual reason."""
+    if pkg.partial_files or pkg.exclude_newer is not None or pkg.files is None or not pkg.requires_python_rejected:
+        return None
+    names = [*pkg.files, *pkg.hash_rejected, *pkg.requires_python_rejected]
+    if any(name not in pkg.requires_python_rejected for name in names):
+        return None
+    specs = sorted(set(pkg.requires_python_rejected.values()))
+    return " and ".join(spec.removeprefix("requires Python ") for spec in specs)
 
 
 def plan(
@@ -228,6 +248,9 @@ def plan(
                 cells.append(Cell(r, t, source, NONE, reason=reason, drops=drops, blocked=blocked))
                 continue
             else:
+                if (spec := python_excluded(r.package)) is not None:
+                    cells.append(Cell(r, t, source, NONE, reason=PYTHON_EXCLUDED, python_excluded=spec))
+                    continue
                 reason = SDIST_ONLY if sdist_only(r.package) else NO_NEWER
             cells.append(Cell(r, t, source, NONE, reason=reason, abi3_only=abi3_only(r, t)))
     cells = _one_landing(cells, held_instead, parents)
@@ -2365,9 +2388,19 @@ REASON_TEXT = {
 }
 
 
+def _python_order(version: str) -> tuple[tuple[int, ...], bool]:
+    """`3.9` before `3.13` before `3.13t`."""
+    return tuple(int(part) for part in version.removesuffix("t").split(".")), version.endswith("t")
+
+
 def _reason(reason: str, cs: list[Cell], multi_py: bool) -> str:
     if reason == SDIST_ONLY:  # the same for every target, so none is named
         return REASON_TEXT[reason]
+    if reason == PYTHON_EXCLUDED:  # named by its Python, not its targets (#1077)
+        specs = sorted({c.python_excluded for c in cs if c.python_excluded})
+        pythons = sorted({c.target.python for c in cs}, key=_python_order)
+        verb = "leave" if len(specs) > 1 or len(pythons) > 1 else "leaves"
+        return f"the release's Requires-Python ({' and '.join(specs)}) {verb} out Python {' and '.join(pythons)}"
     text = f"{REASON_TEXT[reason]} for {_labels(cs, multi_py)}"
     drops = list(dict.fromkeys(c.drops for c in cs if c.drops))
     if reason == HELD_BACK:  # the newer release with the wheel, what rules it out, and what brings that in
@@ -2413,7 +2446,12 @@ def _none_line(name: str, pinned: str, cs: list[Cell], multi_py: bool, ask: str 
         where = "" if folder is None else " in the project folder" if folder == "." else f" in {code(folder)}"
         line += f"; uv may fork {code(name)} per Python: try {code(command)}{where} and run wheelgap again"
     # Asking upstream helps only where no release has the wheel, not for a wheel dropped elsewhere or --no-binary.
-    return line + (f"; ask for a wheel: {ask}" if ask and any(c.reason in NO_WHEEL_YET for c in cs) else "")
+    if ask and any(c.reason in NO_WHEEL_YET for c in cs):
+        line += f"; ask for a wheel: {ask}"
+    elif ask and any(c.reason == PYTHON_EXCLUDED for c in cs):
+        # A wheel wouldn't help: the release's own Requires-Python leaves the Python out (#1077).
+        line += f"; ask the maintainers to support it: {ask}"
+    return line
 
 
 # What build_packages leaves out, in the text, Markdown and MCP output alike: [build-system] requires name the build
@@ -2765,6 +2803,8 @@ def to_json(cell: Cell) -> dict[str, object]:
     if cell.reason == HELD_BACK:  # what the text's no-fix line names: the newer release, and what rules it out
         out["newer"] = cell.version
         out["held_by"] = [{"package": p, "requires": req} for p, req in dict.fromkeys(cell.held)]
+    if cell.reason == PYTHON_EXCLUDED:  # the Requires-Python the line names (#1077)
+        out["requires_python"] = cell.python_excluded
     if cell.reason in (LOSES, UV_MAY_FORK):  # what the text's no-fix line says too (#827)
         # Labelled as the row's results are: with the Python when the run checks more than one.
         multi_py = len({t.python for t in cell.row.results}) > 1

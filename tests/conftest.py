@@ -36,6 +36,28 @@ FAKE_INDEX = {
         "1.0": [{"filename": "pythonranged-1.0-py3-none-any.whl", "requires_python": ">=3.8"}],
         "2.0": [{"filename": "pythonranged-2.0-py3-none-any.whl", "requires_python": ">=3.10"}],
     },
+    # Every file of each release Requires-Python-capped below 3.15: the pure wheel is there, pip just refuses it
+    # (#1077).
+    "capped": {
+        "1.0": [{"filename": "capped-1.0-py3-none-any.whl", "requires_python": "<3.15"}],
+        "2.0": [{"filename": "capped-2.0-py3-none-any.whl", "requires_python": "<3.15"}],
+    },
+    # A newer release that admits 3.15: the upgrade path wins over the cap (#1077).
+    "cappednew": {
+        "1.0": [{"filename": "cappednew-1.0-py3-none-any.whl", "requires_python": "<3.15"}],
+        "2.0": ["cappednew-2.0-py3-none-any.whl"],
+    },
+    # Only some files capped: the cp313 wheel passes Requires-Python and fails the tags instead (#1077).
+    "cappedpartial": {
+        "1.0": [
+            "cappedpartial-1.0-cp313-cp313-manylinux_2_17_x86_64.whl",
+            {"filename": "cappedpartial-1.0-py3-none-any.whl", "requires_python": "<3.15"},
+        ],
+    },
+    # A capped sdist and no wheel: sdist_only and python_excluded both apply; the cap is the more precise one (#1077).
+    "cappedsdist": {
+        "1.0": [{"filename": "cappedsdist-1.0.tar.gz", "requires_python": "<3.15"}],
+    },
     "yanked": {"1.0": [{"filename": "yanked-1.0-py3-none-any.whl", "yanked": True}]},
     "halfyanked": {"2.0": [{"filename": "halfyanked-2.0-py3-none-any.whl", "yanked": True}, "halfyanked-2.0.tar.gz"]},
     # Distinct sha256 digests, as PyPI's JSON API gives them, for requirements that pin --hash (#633).
