@@ -32,13 +32,6 @@ commit = "aefc8901e51fe269d11dd6180a36dd0207402095"
 licence = "MIT"
 
 [[lockfile]]
-file = "webcolors/pdm.lock"  # PDM lock_version 4.5.0, inherit_metadata
-repo = "ubernostrum/webcolors"
-path = "pdm.lock"
-commit = "6c8da6832eb4ae2591a1883a0d1371263d6cd4db"
-licence = "BSD-3-Clause"
-
-[[lockfile]]
 file = "pdfly/pylock.toml"  # PEP 751 lock-version 1.0, created by `pip lock`
 repo = "py-pdf/pdfly"
 path = "pylock.toml"

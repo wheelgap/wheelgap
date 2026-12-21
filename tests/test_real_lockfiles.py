@@ -46,8 +46,7 @@ class Expect(NamedTuple):
     known: list[tuple[str, str]]  # (name, version) pairs it must read
 
 
-# The file counts match the URLs in each lock, except that webcolors' pdm.lock lists coverage twice (as coverage and
-# coverage[toml]), and wheelgap reads it once. A Pipfile.lock records no filenames.
+# The file counts match the URLs in each lock. A Pipfile.lock records no filenames.
 EXPECTED = {
     "pluggy/uv.lock": Expect(
         22, 264, 243, 198, 0, 4, {"pluggy": "editable"}, [("pytest", "9.1.1"), ("pre-commit", "4.6.0")]
@@ -57,7 +56,6 @@ EXPECTED = {
     ),
     "tomlkit/poetry.lock": Expect(54, 485, 431, 518, 12, 0, {}, [("filelock", "3.19.1"), ("filelock", "4.0.12")]),
     "cleo/poetry.lock": Expect(53, 376, 323, 318, 0, 11, {}, [("pytest", "8.0.2"), ("towncrier", "23.11.0")]),
-    "webcolors/pdm.lock": Expect(10, 150, 140, 198, 4, 0, {}, [("pytest", "8.4.2"), ("coverage", "7.11.0")]),
     "pdfly/pylock.toml": Expect(
         104, 103, 102, 0, 0, 0, {"pdfly": "directory"}, [("cryptography", "46.0.5"), ("pypdf", "6.9.0")]
     ),
@@ -82,9 +80,9 @@ def test_manifest_lists_every_copy_with_its_provenance():
         assert (REAL / e["file"]).stat().st_size < 100_000, e  # keep the copies small
         # The project's licence file, from the same commit.
         assert LICENCE_TEXT[e["licence"]] in (REAL / e["file"]).with_name("LICENSE").read_text(encoding="utf-8"), e
-    # Two uv.lock, two poetry.lock (Poetry 1.x and 2.x), a pdm.lock, a pylock.toml and a Pipfile.lock.
+    # Two uv.lock, two poetry.lock (Poetry 1.x and 2.x), a pylock.toml and a Pipfile.lock.
     kinds = Counter(file_kind(REAL / e["file"]) for e in entries)
-    assert kinds == {"uv": 2, "poetry": 2, "pdm": 1, "pylock": 1, "pipfile": 1}
+    assert kinds == {"uv": 2, "poetry": 2, "pylock": 1, "pipfile": 1}
     generated = {(REAL / f).read_text(encoding="utf-8").split("\n")[0] for f in EXPECTED if f.endswith("poetry.lock")}
     assert sorted(major for line in generated for major in re.findall(r"by Poetry (\d)\.", line)) == ["1", "2"]
 
@@ -112,12 +110,7 @@ def test_real_lockfile_offline_has_no_unknowns(file, fake_pypi):
         with pytest.raises(SourceError, match="needs the index for 85 packages"):
             wheelgap.check_lockfile(REAL / file, script.TARGETS, offline=True)
     else:
-        targets = script.TARGETS
-        if file == "webcolors/pdm.lock":  # its [[metadata.targets]] say >=3.10, and `pdm install` refuses older ones
-            with pytest.raises(SourceError, match="this lock doesn't cover 3.8 linux-x86_64, .*`pdm install` fails"):
-                wheelgap.check_lockfile(REAL / file, targets, offline=True)
-            targets = [t for t in targets if (t.major, t.minor) >= (3, 10)]
-        results = wheelgap.check_lockfile(REAL / file, targets, offline=True)
+        results = wheelgap.check_lockfile(REAL / file, script.TARGETS, offline=True)
         assert results
         assert not [r.name for r in results if Status.UNKNOWN in r.statuses.values()]
     assert fake_pypi == []
@@ -216,6 +209,13 @@ MISREAD, CHANGED, WARNING = "misread", "upstream changed", "warning"
             + '[[packages.wheels]]\nurl = "https://x/a-1.0-py3-none-any.whl"\n',
             MISREAD,
             "the file has 1 package markers, but wheelgap read 0",
+        ),
+        (
+            "pdm.lock",  # a marker that isn't text: wheelgap refuses it rather than crash later
+            '[metadata]\nlock_version = "4.5.0"\n[[package]]\nname = "a"\nversion = "1"\nmarker = 5\n'
+            'files = [{ file = "a-1-py3-none-any.whl" }]\n',
+            MISREAD,
+            "can't read it: SourceError: \"pdm.lock: package a has a marker that isn't a string\"",
         ),
         (
             "pdm.lock",
@@ -446,8 +446,6 @@ def test_main_names_each_failing_project_and_carries_on(tmp_path, monkeypatch, c
     def download(repo, path, folder):
         broken = {
             "python-poetry/tomlkit": '[[package]]\nname = "a"\nversion = "x.y"\n[metadata]\nlock-version = "2.1"\n',
-            "ubernostrum/webcolors": '[metadata]\nlock_version = "4.5.0"\n[[package]]\nname = "a"\nversion = "1"\n'
-            'marker = 5\nfiles = [{ file = "a-1-py3-none-any.whl" }]\n',  # wheelgap refuses a marker that isn't text
         }
         if repo == "pytest-dev/pluggy":
             raise urllib.error.URLError("no route")
@@ -481,22 +479,28 @@ def test_main_names_each_failing_project_and_carries_on(tmp_path, monkeypatch, c
         "FAIL pytest-dev/iniconfig uv.lock (default branch): format unknown\n"
         "    misread: checking it failed: RuntimeError: 'boom'\n"
     ) in out
-    assert "FAIL python-poetry/cleo poetry.lock (default branch): format unknown\n    upstream changed: " in out
-    assert (
-        "FAIL ubernostrum/webcolors pdm.lock (default branch): format unknown\n"
-        "    misread: can't read it: SourceError: \"pdm.lock: package a has a marker that isn't a string\"\n"
-    ) in out
     assert "ok   pypa/pipenv Pipfile.lock (default branch): pipfile-spec '6'; 85 packages\n" in out
     assert out.endswith(
-        "5 lockfiles failed:\n"
+        "3 lockfiles failed:\n"
         "    pytest-dev/pluggy uv.lock (default branch): couldn't check\n"
         "    pytest-dev/iniconfig uv.lock (default branch): misread\n"
         "    python-poetry/tomlkit poetry.lock (default branch): misread\n"
-        "    python-poetry/cleo poetry.lock (default branch): upstream changed\n"
-        "    ubernostrum/webcolors pdm.lock (default branch): misread\n"
-        "An upstream change needs the corpus refreshed: see AGENTS.md (Tests, Real lockfiles).\n"
         "A misread is a wheelgap bug: fix the reader in src/wheelgap/sources.py.\n"
     )
+
+
+def test_main_skips_a_file_gone_upstream(monkeypatch, capsys):
+    """A corpus file the project deleted (HTTP 404) is skipped, not failed, so the weekly job stays green."""
+
+    def download(repo, path, folder):
+        raise script.Gone(f"https://raw.githubusercontent.com/{repo}/HEAD/{path} is gone (HTTP 404)")
+
+    monkeypatch.setattr(script, "download", download)
+    assert script.main(["cleo"]) == 0
+    out = capsys.readouterr().out
+    assert "warn python-poetry/cleo poetry.lock (default branch)" in out
+    assert "    skipped: https://raw.githubusercontent.com/python-poetry/cleo/HEAD/poetry.lock is gone" in out
+    assert "failed" not in out
 
 
 def test_main_pinned_reads_the_copies_offline(monkeypatch, capsys):

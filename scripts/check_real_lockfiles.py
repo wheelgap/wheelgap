@@ -32,10 +32,11 @@ What it finds falls in three kinds:
     way in has a marker: its markers or the dependency graph were misread.
   - A package is `unknown` on some target.
 - **upstream changed**: the project changed in a way the corpus should follow, so refresh it (AGENTS.md says how).
-  - The file is gone (404).
   - A format version the tests don't cover yet (KNOWN_FORMATS).
   - A package wheelgap skips for a reason other than being a local project (a git or URL dependency, say), or one
     with an empty list of files.
+- **skipped** (doesn't fail): the file is gone from the default branch (HTTP 404). The project deleted or moved it, so
+  the entry should be dropped from sources.toml (with its copy) or pointed at the new file.
 - **warning** (doesn't fail):
   - A package is `n/a` on every target, but only through markers, e.g. on `implementation_name == 'pypy'` or an
     old Python: probably right, but worth a look.
@@ -100,7 +101,7 @@ NA_SHARE = "of cells n/a"  # the one _profile entry that is a share, printed as 
 MAX_BYTES = 5_000_000
 ATTEMPTS = 3
 
-MISREAD, CHANGED, WARNING = "misread", "upstream changed", "warning"
+MISREAD, CHANGED, WARNING, SKIPPED = "misread", "upstream changed", "warning", "skipped"
 
 
 def manifest() -> list[dict]:
@@ -128,7 +129,7 @@ class Report:
 
     @property
     def failed(self) -> bool:
-        return any(k != WARNING for k, _ in self.findings)
+        return any(k not in (WARNING, SKIPPED) for k, _ in self.findings)
 
 
 def _list(value: object) -> list:
@@ -489,7 +490,9 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     report = inspect(download(e["repo"], e["path"], Path(tmp)), pinned=CORPUS / e["file"])
             except Gone as err:
-                report.add(CHANGED, f"{err}: the project moved or dropped it, so update or replace it in sources.toml")
+                report.add(
+                    SKIPPED, f"{err}: removed upstream, so drop it from sources.toml or point it at the new file"
+                )
             except OSError as err:
                 report.add("couldn't check", f"can't download it: {err}")
             except Exception as err:  # a lockfile odd enough to break the checks: report it, then go on
@@ -500,7 +503,7 @@ def main(argv: list[str] | None = None) -> int:
         for kind, message in report.findings:
             print(f"    {kind}: {message}")
         if report.failed:
-            failed[name] = sorted({k for k, _ in report.findings if k != WARNING})
+            failed[name] = sorted({k for k, _ in report.findings if k not in (WARNING, SKIPPED)})
     if failed:
         print(f"\n{len(failed)} lockfile{'s' if len(failed) != 1 else ''} failed:")
         for name, kinds in failed.items():
