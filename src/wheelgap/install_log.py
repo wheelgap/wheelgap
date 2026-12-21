@@ -559,23 +559,18 @@ BUILD_MESSAGES = {
 def build_stopped_on(text: str, name: str) -> list[tuple[str, str]]:
     """(the line as the log has it, what it means) for each known message in NAME's own build output."""
 
-    in_package = False
     results = []
 
+    current = None
+
     for line in text.splitlines():
-        if line.startswith("Collecting "):
-            if in_package:
-                break
-
-            in_package = canonicalize_name(line.removeprefix("Collecting ")) == name
+        if m := (_COLLECT.match(line) or _BUILDING.search(line)):
+            current = canonicalize_name(m.group(1))
             continue
-
-        if not in_package:
-            continue
-
-        for message, meaning in BUILD_MESSAGES.items():
-            if message in line:
-                results.append((line, meaning))
+        if current == name:
+            for message, meaning in BUILD_MESSAGES.items():
+                if message in line:
+                    results.append((line.strip(), meaning))
 
     return results
 
