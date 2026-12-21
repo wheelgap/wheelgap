@@ -58,6 +58,12 @@ FAKE_INDEX = {
     "cappedsdist": {
         "1.0": [{"filename": "cappedsdist-1.0.tar.gz", "requires_python": "<3.15"}],
     },
+    # The latest release capped below 3.15, an older one not, and an issue tracker: a bare name resolves apart (#1080).
+    "cappedlinks": {
+        "1.0": ["cappedlinks-1.0-py3-none-any.whl"],
+        "2.0": [{"filename": "cappedlinks-2.0-py3-none-any.whl", "requires_python": "<3.15"}],
+        "_project_urls": {"Issues": "https://github.com/example/cappedlinks/issues"},
+    },
     # A capped cp39-only wheel: lifting the cap alone wouldn't install it on 3.15 either, so a wheel is still the ask.
     "cappedcp39": {
         "1.0": [{"filename": "cappedcp39-1.0-cp39-cp39-manylinux_2_17_x86_64.whl", "requires_python": "<3.10"}],

@@ -2132,13 +2132,19 @@ def _resolve_pythons(
                 pkg.older_files_by_python[py] = resolved.older_files
             # Equal versions can still have different eligible files. Coalesce only identical answers.
             pkg.resolutions[py] = next((p for p in pkg.resolutions.values() if p == resolved), resolved)
+        # The project's links and where it was found are the same for every Python: keep them on pkg too, for the
+        # issue-tracker lookup (origin.known_pypi, explain_issues_urls), which reads pkg.
+        if not pkg.project_urls and not pkg.home_page:
+            if has := next((p for p in pkg.resolutions.values() if p.project_urls or p.home_page), None):
+                pkg.project_urls, pkg.home_page = has.project_urls, has.home_page
+        pkg.found_on_pypi = pkg.found_on_pypi or any(p.found_on_pypi for p in pkg.resolutions.values())
         return pkg
     # Several Pythons resolved once (a bare name whose latest files admit them all): no one Python filters it.
     return resolve(pkg, (versions[0] if len(versions) == 1 else None) if versions else python)
 
 
 def _leaves_out(entries: list[dict], python: str, key: str = "requires_python") -> bool:
-    return any(not _supports_python(e, python, key) for e in entries)
+    return any(not e.get("yanked") and not _supports_python(e, python, key) for e in entries)
 
 
 def _latest_json_files(data: object) -> list[dict]:
@@ -2406,7 +2412,11 @@ def _fill_json_data(pkg: Package, data: dict, python: str | None, base: str) -> 
             info = data.get("info")
             pkg.version = info.get("version") if isinstance(info, dict) else None
             pkg.version_from_index = True
-            if python is not None and urls and not any(_supports_python(u, python) for u in urls):
+            if (
+                python is not None
+                and urls
+                and not any(not u.get("yanked") and _supports_python(u, python) for u in urls)
+            ):
                 # pip skips a release whose every file leaves this Python out for the newest one that admits it, as
                 # for a range (#1080). With none, the latest stays, its files refused below: pip can't install it.
                 try:
