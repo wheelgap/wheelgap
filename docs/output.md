@@ -796,6 +796,13 @@ the `Requires-Python` lower bound) also gets `pip_refuses`, with or without `--e
 mapped to the reason, as in `{"agent_client_protocol-0.11.1-py3-none-any.whl": "requires Python <3.15,>=3.10"}`. Its
 `results` are still uv's. See [uv.lock](inputs.md#uvlock).
 
+A failed package checked with [`--from-log`](cli.md#from-log) also gets `build_stopped_on` when its build output
+names what the build stopped on: the exact lines, in log order, each `{"line": ..., "meaning": ...}` — say,
+`pg_config executable not found` (`PostgreSQL's client headers, libpq, are missing`). Only a few exact message
+shapes count (an MSVC notice, a missing Rust toolchain, pg_config, Python.h, CMake, gcc); any other line is
+ignored, never guessed, and a message inside another package's build output belongs to that package. The key is
+absent when the build output names none.
+
 A package that is `unknown` on a target for a reason other than a failed lookup gets `unknown_reasons`, with or
 without `--explain`: each such target mapped to why. That's a version range or bare name whose newest release has no
 file there while an older release the range allows does, which pip falls back to (see

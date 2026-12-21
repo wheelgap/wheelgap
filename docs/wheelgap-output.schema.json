@@ -811,6 +811,19 @@
                     "type": "object",
                     "additionalProperties": {"type": "string", "description": "Keyed by filename, not by target label: why pip refuses that file."}
                 },
+                "build_stopped_on": {
+                    "description": "Present with --from-log, for a failed package whose build output names what the build stopped on: the exact lines, in log order, each with its plain meaning. Only a few exact message shapes count (an MSVC notice, a missing Rust toolchain, pg_config, Python.h, CMake, gcc); any other line is ignored, never guessed. A message inside another package's build output belongs to that package, not this one. Absent when the build output names none.",
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["line", "meaning"],
+                        "properties": {
+                            "line": {"type": "string", "description": "The build's line, without its indentation."},
+                            "meaning": {"type": "string", "description": "What the line means, in plain words."}
+                        }
+                    }
+                },
                 "unknown_reasons": {
                     "description": "Present when a target is unknown for a reason other than a failed lookup: a version range or bare name whose newest release has no file there while an older release the range allows does, which pip falls back to; a Poetry 1.x poetry.lock checked without a pyproject.toml that declares the project's dependencies, where no dependency installs the package on that target, it has no wheel there, and Poetry installs it anyway if the project requires it directly; or a Poetry 1.x poetry.lock whose pyproject.toml requires the package on that target only under a marker or Python restriction wheelgap can't decide, where it has no wheel. Keyed by target label, as results is. Never empty: left out otherwise.",
                     "type": "object",

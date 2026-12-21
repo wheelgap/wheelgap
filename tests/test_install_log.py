@@ -17,6 +17,7 @@ from wheelgap.install_log import (
     OTHER_INDEX,
     LogError,
     build_durations,
+    build_stopped_on,
     built_packages,
     failed_builds,
     log_install_target,
@@ -1589,3 +1590,127 @@ def test_from_log_fix_says_an_sdist_only_release_once(capsys, fake_pypi):
     assert "nowheels 0.9 publishes no wheel for any Python or platform" in err
     assert "  nowheels 0.9: no newer release has a wheel for linux-x86_64\n" in out
     assert "only its sdist" not in out
+
+
+# build_stopped_on: what a failed package's build output names as the reason it stopped (#937).
+
+STOP_LOG = """\
+Collecting psycopg2==2.9.9
+  Downloading psycopg2-2.9.9.tar.gz (385 kB)
+  × Getting requirements to build wheel did not run successfully.
+  │ exit code: 1
+  ╰─> [5 lines of output]
+      {message}
+      [end of output]
+  note: This error originates from the build backend, and is likely not a problem with pip
+error: subprocess-exited-with-error
+
+× Getting requirements to build wheel did not run successfully.
+note: This error originates from the build backend, and is likely not a problem with pip
+ERROR: Failed building wheel for psycopg2
+Failed to build psycopg2
+ERROR: Could not build wheels for psycopg2, which is required to install pyproject.toml-based projects
+"""
+
+
+@pytest.mark.parametrize(
+    "line,meaning",
+    [
+        (
+            'Microsoft Visual C++ 14.0 or greater is required. Get it with "Build Tools for Visual Studio": '
+            "https://visualstudio.microsoft.com/downloads/",
+            "no C compiler on Windows (MSVC Build Tools)",
+        ),
+        ("error: can't find Rust compiler", "the package needs Rust"),
+        ("Cargo, the Rust package manager, is not installed or rustc is not in PATH", "the package needs Rust"),
+        ("pg_config executable not found", "PostgreSQL's client headers, libpq, are missing"),
+        (
+            "src/_psycopg/module.c:1:10: fatal error: Python.h: No such file or directory",
+            "the Python development headers are missing",
+        ),
+        ("CMake must be installed to build the following extensions", "CMake is missing"),
+        ("Could not find CMake", "CMake is missing"),
+        ("gcc: command not found", "no C compiler"),
+        ("error: command 'gcc' failed: No such file or directory", "no C compiler"),
+    ],
+)
+def test_a_build_message_gives_its_meaning(line, meaning):
+    failures = failed_builds(STOP_LOG.format(message=line))
+    assert failures == [("psycopg2", "2.9.9")]
+    assert build_stopped_on(STOP_LOG.format(message=line), failures) == {
+        "psycopg2": [{"line": line, "meaning": meaning}]
+    }
+
+
+def test_a_log_without_any_message_gives_nothing():
+    failures = failed_builds(STOP_LOG.format(message="some other error the build wrote"))
+    assert build_stopped_on(STOP_LOG.format(message="some other error the build wrote"), failures) == {}
+
+
+def test_a_message_inside_another_packages_build_output_is_not_this_ones():
+    text = (
+        "Collecting first==1.0\n"
+        "  Downloading first-1.0.tar.gz (10 kB)\n"
+        "Collecting second==2.0\n"
+        "  Downloading second-2.0.tar.gz (10 kB)\n"
+        "Building wheel for first (pyproject.toml): started\n"
+        "Building wheel for first (pyproject.toml): finished with status 'error'\n"
+        "  error: subprocess-exited-with-error\n"
+        "ERROR: Failed building wheel for first\n"
+        "Building wheel for second (pyproject.toml): started\n"
+        "Building wheel for second (pyproject.toml): finished with status 'error'\n"
+        "  pg_config executable not found\n"
+        "  error: subprocess-exited-with-error\n"
+        "ERROR: Failed building wheel for second\n"
+        "Failed to build first second\n"
+    )
+    failures = failed_builds(text)
+    assert failures == [("first", "1.0"), ("second", "2.0")]
+    assert list(build_stopped_on(text, failures)) == ["second"]
+
+
+def test_a_message_for_a_package_that_didnt_fail_is_dropped():
+    text = (
+        "Collecting built==1.0\n"
+        "  Downloading built-1.0.tar.gz (10 kB)\n"
+        "Building wheel for built (pyproject.toml): started\n"
+        "  a warning mentions pg_config executable not found in passing\n"
+        "Building wheel for built (pyproject.toml): finished with status 'done'\n"
+        "  Created wheel for built: filename=built-1.0-cp313-cp313-linux_x86_64.whl size=1 sha256=" + "a" * 64 + "\n"
+        "Successfully installed built-1.0\n"
+    )
+    assert built_packages(text) == [("built", "1.0", False)]
+    # Only failed packages are reported: `built` isn't one, so the message goes nowhere.
+    assert build_stopped_on(text, []) == {}
+
+
+def test_from_log_json_and_text_name_what_the_build_stopped_on(capsys, fake_pypi, tmp_path):
+    path = tmp_path / "install.log"
+    path.write_text(STOP_LOG.format(message="pg_config executable not found"), encoding="utf-8")
+    code, out, _ = run(
+        capsys,
+        "--from-log",
+        str(path),
+        "-p",
+        "3.13",
+        "-t",
+        "linux-x86_64",
+        "--json",
+        "--no-cache",
+    )
+    assert code == 1
+    (pkg,) = json.loads(out)["packages"]
+    assert pkg["build_stopped_on"] == [
+        {"line": "pg_config executable not found", "meaning": "PostgreSQL's client headers, libpq, are missing"}
+    ]
+
+
+def test_from_log_text_prints_the_line_under_the_package(capsys, fake_pypi, tmp_path):
+    path = tmp_path / "install.log"
+    path.write_text(STOP_LOG.format(message="pg_config executable not found"), encoding="utf-8")
+    code, out, _ = run(capsys, "--from-log", str(path), "-p", "3.13", "-t", "linux-x86_64", "--no-cache")
+    assert code == 1
+    assert (
+        "the build stopped on: pg_config executable not found (PostgreSQL's client headers, libpq, are missing)\n"
+        in out
+    )

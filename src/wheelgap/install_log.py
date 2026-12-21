@@ -154,6 +154,21 @@ _PDM_INSTALL = re.compile(rf"  ✖ Install ({_NAME}) (\S+) failed\s*$")
 _PDM_ERROR = re.compile(rf"(?:add ({_NAME}) failed:|pdm\.termui: Error occurs adding ({_NAME}):)\s*$")
 _PDM_SOURCE = re.compile(r"pdm\.termui: Running PEP 517 backend to build a wheel for <Link (\S+) \(from (\S+)\)>\s*$")
 
+# A source build's own line that names what the build needed and didn't find, and what that means. Each is matched as
+# exact, case-sensitive text anywhere in a line (see build_stopped_on); a line that names none of them is ignored,
+# never guessed at (#937).
+_STOP_LINES: tuple[tuple[str, str], ...] = (
+    ("Microsoft Visual C++ 14.0 or greater is required", "no C compiler on Windows (MSVC Build Tools)"),
+    ("can't find Rust compiler", "the package needs Rust"),
+    ("Cargo, the Rust package manager, is not installed", "the package needs Rust"),
+    ("pg_config executable not found", "PostgreSQL's client headers, libpq, are missing"),
+    ("fatal error: Python.h: No such file or directory", "the Python development headers are missing"),
+    ("CMake must be installed to build", "CMake is missing"),
+    ("Could not find CMake", "CMake is missing"),
+    ("gcc: command not found", "no C compiler"),
+    ("error: command 'gcc' failed: No such file or directory", "no C compiler"),
+)
+
 
 class LogError(SourceError):
     """A refusal a caller may want to word itself, without repeating the log's text: `kind` is OTHER_INDEX (the log
@@ -229,6 +244,68 @@ def ran_on_pypy(text: str) -> bool:
     a PyPy build prints. wheelgap checks CPython wheels only, so the caller must not read the log's failures as
     CPython gaps."""
     return bool(_PYPY.search(text))
+
+
+def build_stopped_on(text: str, failures: list[tuple[str, str | None]]) -> dict[str, list[dict[str, str]]]:
+    """For each failed package, the exact lines of its build output that name what the build stopped on, each with
+    its plain meaning (#937). `{"line": the line as the build wrote it, "meaning": ...}`, in log order, duplicates
+    dropped. Only the messages in _STOP_LINES count: a line that names none is ignored, never guessed.
+
+    A message belongs to the package the surrounding lines name: the last column-0 `Collecting` line, a `Building
+    wheel for NAME` line, a uv failed-build line, a Poetry operation or backend note, a PDM install line, or the
+    package pip's prepare failure is attributed to (the sdist collected last, or the one pip 25.3 names). A message
+    inside another package's build output isn't attributed to this one, and only failed packages are reported, so a
+    message in a package that didn't fail is dropped."""
+    failed_keys = {canonicalize_name(name) for name, _ in failures}
+    stopped: dict[str, list[dict[str, str]]] = {}
+    # The package (canonical name) the build output under this line belongs to, from the lines the tools name
+    # packages with (see above); None before the first one.
+    current: str | None = None
+    collecting: str | None = None  # the last column-0 `Collecting` line's package
+    collected_sdist = False  # the sdist of `collecting` was downloaded since (pip's prepare failure is its package's)
+    for line in _ANSI.sub("", text).splitlines():
+        if m := _TIMESTAMP.match(line):
+            line = line[m.end() :]
+        if m := _BUILDKIT.match(line):
+            line = line[m.end() :]
+        if m := _COLLECT.match(line):
+            collecting = current = canonicalize_name(m.group(1))
+            collected_sdist = False
+        elif (m := _FILE.match(line)) and collecting is not None:
+            if (
+                (found := _file_version(m.group(1)))
+                and canonicalize_name(found[0]) == collecting
+                and m.group(1).endswith((".tar.gz", ".zip"))
+            ):
+                collected_sdist = True
+        elif m := _BUILDING.search(line):
+            current = canonicalize_name(m.group(1))
+        elif m := _UV.match(line):
+            if (uv := _UV_NAME_VERSION.fullmatch(m.group(1))) is not None:
+                current = canonicalize_name(uv.group(1))
+        elif m := _PREPARE_FAILED.fullmatch(line):
+            # pip's prepare failure names no package (pip 25.3's does): it's the sdist collected last, whatever
+            # failed inside the subprocess (failed_builds refuses when it can't tell; here a message in doubt is
+            # dropped, not refused).
+            if m.group("owner"):
+                current = canonicalize_name(m.group("owner"))
+            elif collected_sdist:
+                current = collecting
+        elif m := _POETRY_OPERATION.fullmatch(line):
+            current = canonicalize_name(m.group(1) or m.group(3))
+        elif line.startswith(_POETRY_NOTE):
+            if candidate := _POETRY_PACKAGE.fullmatch(line.removeprefix(_POETRY_NOTE)):
+                current = canonicalize_name(candidate.group(1))
+        elif m := _PDM_INSTALL.fullmatch(line):
+            current = canonicalize_name(m.group(1))
+        for needle, meaning in _STOP_LINES:
+            if needle in line:
+                if current is not None and current in failed_keys:
+                    hits = stopped.setdefault(current, [])
+                    if not any(e["line"] == line.strip() for e in hits):
+                        hits.append({"line": line.strip(), "meaning": meaning})
+                break
+    return stopped
 
 
 def uv_failed_names(text: str) -> set[str]:

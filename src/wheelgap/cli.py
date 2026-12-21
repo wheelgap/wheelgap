@@ -97,6 +97,7 @@ from .install_log import (
     NO_FAILURE,
     LogError,
     build_durations,
+    build_stopped_on,
     built_packages,
     failed_builds,
     log_install_target,
@@ -905,8 +906,11 @@ def render_table(
     style: Style,
     advisory: frozenset[Target] = frozenset(),
     pure: frozenset[int] = frozenset(),
+    stopped: dict[str, list[dict[str, str]]] | None = None,
 ) -> list[str]:
-    """`pure`: id() of the rows whose `source` cells get PURE_MARK (marked_rows), with PURE_FOOTNOTE under the table."""
+    """`pure`: id() of the rows whose `source` cells get PURE_MARK (marked_rows), with PURE_FOOTNOTE under the table.
+    `stopped`: by canonical package name (--from-log), the build-output lines that name what the build stopped on,
+    each printed under the row's line (#937)."""
     multi_py = len({t.python for t in targets}) > 1
     headers = ["package", "version"] + [heading(t, multi_py, advisory) for t in targets]
     body = []
@@ -929,6 +933,9 @@ def render_table(
     for r, cells in zip(rows, body, strict=True):
         colors = ["", "dim"] + [cell(r, t)[1] for t in targets]
         out.append(line(cells, colors))
+        if stopped is not None:
+            for e in stopped.get(r.package.key, []):
+                out.append(style.dim(f"the build stopped on: {e['line']} ({e['meaning']})"))
     if any(id(r) in pure for r in rows):
         out.append(style.dim(PURE_FOOTNOTE))
     return out
@@ -1264,6 +1271,7 @@ def report_json(
     dockerfile_stage: tuple[str | None] | None = None,
     from_log_kind: str | None = None,
     from_log_notes: list[dict[str, str | float]] | None = None,
+    build_stopped: dict[str, list[dict[str, str]]] | None = None,
     lockdown_plan: dict[str, object] | None = None,
     tracker_urls: dict[int, str] | None = None,
     lockdown_gate: dict[str, object] | None = None,
@@ -1290,6 +1298,9 @@ def report_json(
             out["bundled_version_differs"] = bundled_version_differs(r.package, pyodide_lock)
         if r.package.pip_refuses:
             out["pip_refuses"] = r.package.pip_refuses
+        if build_stopped is not None and (hits := build_stopped.get(r.package.key)):
+            # --from-log: the build's own lines that name what the build stopped on (#937)
+            out["build_stopped_on"] = hits
         if r.unknown_reasons:  # why a target is `unknown` when the lookup didn't fail (a Poetry 1.x lock, #815)
             out["unknown_reasons"] = {t.label(multi_py): why for t, why in r.unknown_reasons.items()}
         if explained:
@@ -3394,6 +3405,7 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
                     raise
                 failures = [(name, version) for name, version, _ in built]
             from_log_kind = "built" if built else "failed"
+            stopped_on = build_stopped_on(log_text, failures)
             on_pypy = ran_on_pypy(log_text)
             from_uv = uv_failed_names(log_text)  # uv's failed builds follow uv's Requires-Python rule (restored below)
             from_uv |= {canonicalize_name(name) for name, _, by_uv in built if by_uv}
@@ -4554,6 +4566,7 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
                 directory_inputs=directory_inputs_json(sources),
                 from_log_kind=from_log_kind if args.from_log is not None else None,
                 from_log_notes=from_log_notes if args.from_log is not None else None,
+                build_stopped=stopped_on if args.from_log is not None else None,
                 lockdown_plan=None
                 if lockdown_plan is None
                 else lockdown.to_json(
@@ -4659,7 +4672,9 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
 
     shown = rows if args.all else gaps
     if shown:
-        for ln in render_table(shown, targets, style, advisory, pure):
+        for ln in render_table(
+            shown, targets, style, advisory, pure, stopped_on if args.from_log is not None else None
+        ):
             print(ln)
         print()
         hidden = [] if args.all else [r for r in rows if r.ok]

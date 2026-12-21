@@ -888,6 +888,18 @@ dependencies did not run successfully`, or `backend dependencies`; `× installin
 sdist's, whatever failed inside the subprocess (whose quoted output — the inner pip's lines, indented further —
 isn't this run's).
 
+When a failed package's build output names what the build stopped on, each such line is printed under the
+package's row (`the build stopped on: pg_config executable not found (PostgreSQL's client headers, libpq, are
+missing)`), and in `--json` as the package's
+[`build_stopped_on`](output.md#json). Only a few exact message shapes count: an MSVC notice (`Microsoft Visual C++
+14.0 or greater is required`), a missing Rust toolchain (`can't find Rust compiler`, `Cargo, the Rust package
+manager, is not installed`), `pg_config executable not found`, `fatal error: Python.h: No such file or directory`,
+CMake (`CMake must be installed to build`, `Could not find CMake`) and gcc (`gcc: command not found`, `error:
+command 'gcc' failed: No such file or directory`). Any other line is ignored, never guessed: a message belongs to
+the package the surrounding lines name (the last column-0 `Collecting`, `Building wheel for NAME`, the tool's own
+failure line), so a message inside another package's build output isn't attributed to this one, and a package
+whose build output names none gets nothing.
+
 It's an error rather than a guess when the log's install commands pin more than one version, when it names more than
 one or pip backtracked (`INFO: pip is looking at multiple
 versions of ...`), when it collects the package again without a version after naming one, when the package came from a
