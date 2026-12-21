@@ -35,6 +35,27 @@ def test_unpinned_takes_the_newest_release(fake_simple):
     assert pkg.files == ["ranged-2.0-py3-none-any.whl"]
 
 
+def test_unpinned_leaves_out_files_whose_requires_python_refuses_the_python(fake_simple):
+    # A bare name checks the newest release; pip refuses its files that leave the Python out, sdist included (#1080).
+    pkg = fill("cappedsdist", python="3.15")
+    assert pkg.version == "1.0"
+    assert pkg.files == []
+    assert pkg.requires_python_rejected == {"cappedsdist-1.0.tar.gz": "requires Python <3.15"}
+    assert fill("cappedsdist", python="3.14").files == ["cappedsdist-1.0.tar.gz"]
+
+
+def test_unpinned_takes_the_newest_release_that_admits_the_python(fake_simple):
+    pkg = fill("pythonranged", python="3.9")
+    assert pkg.version == "1.0"
+    assert pkg.files == ["pythonranged-1.0-py3-none-any.whl"]
+
+
+def test_unpinned_resolves_per_python_when_the_latest_leaves_one_out(fake_simple):
+    pkg = pypi.fill_simple(Package("cappedsdist", None), BASE, None, pythons=("3.14", "3.15"))
+    assert pkg.resolutions["3.14"].files == ["cappedsdist-1.0.tar.gz"]
+    assert pkg.resolutions["3.15"].files == []
+
+
 def test_range_takes_the_newest_match(fake_simple):
     pkg = fill("ranged", spec=">=1.5,<2")
     assert pkg.version == "1.9"
@@ -383,7 +404,9 @@ def test_range_skips_releases_whose_requires_python_excludes_the_target(fake_sim
     assert fill("pythonranged", spec=">=1", python="3.12").version == "2.0"
     # #1077: the only release >=2 allows needs Python >=3.10, so the error says that, as on the JSON API.
     assert fill("pythonranged", spec=">=2", python="3.9").error == "every release matching >=2 requires Python >=3.10"
-    assert fill("pythonranged", python="3.9").version == "2.0"  # no range: the latest, as fill() does
+    # No range: the latest, unless its Requires-Python leaves the Python out, as fill() does (#1080).
+    assert fill("pythonranged", python="3.9").version == "1.0"
+    assert fill("pythonranged", python="3.12").version == "2.0"
 
 
 def test_fill_all_passes_the_python_to_the_simple_index(fake_simple):

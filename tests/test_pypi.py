@@ -368,7 +368,7 @@ def test_uv_bare_name_resolves_per_python(fake_pypi, fake_simple, simple):
     pypi.fill_all([uv_multi], pythons=("3.9", "3.13"), **options)
 
     assert pip_pkg.error is None
-    assert pip_pkg.version == "2.0"
+    assert pip_pkg.version == "1.0"  # 2.0 requires >=3.10, so pip takes 1.0 on 3.9 too (#1080)
 
     assert uv_pkg.error is None
     assert uv_pkg.version == "1.0"
@@ -1036,11 +1036,13 @@ def test_range_multiple_pythons_marker_excludes_incompatible_python(fake_pypi, t
     assert list(result.statuses.values()) == [Status.NOT_NEEDED, Status.WHEEL]
 
 
-def test_range_multiple_pythons_keeps_bare_names(fake_pypi, capsys, tmp_path, monkeypatch):
+def test_a_bare_name_checks_per_python_the_release_pip_takes(fake_pypi, capsys, tmp_path, monkeypatch):
+    # pythonranged 2.0 requires >=3.10, so pip installs 1.0 on 3.9 and 2.0 on 3.13; one lookup serves both (#1080).
     monkeypatch.chdir(tmp_path)
     assert main(["pythonranged", "-p", "3.9,3.13", "-t", "linux", "--json"]) == 0
-    (row,) = json.loads(capsys.readouterr().out)["packages"]
-    assert row["version"] == "2.0" and set(row["results"].values()) == {"wheel"}
+    rows = json.loads(capsys.readouterr().out)["packages"]
+    cells = {(r["version"], t): s for r in rows for t, s in r["results"].items() if s != "n/a"}
+    assert cells == {("1.0", "3.9 linux-x86_64"): "wheel", ("2.0", "3.13 linux-x86_64"): "wheel"}
     assert len(fake_pypi) == 1
 
 
@@ -1207,9 +1209,10 @@ def test_range_requires_python_mirror_fallback(monkeypatch, python, expected):
         assert not pkg.error and pkg.files == ["x-2.0.tar.gz"]
 
 
-def test_range_requires_python_keeps_bare_names_unchanged(fake_pypi):
+def test_a_bare_name_takes_the_newest_release_that_admits_the_python(fake_pypi):
     pkg = pypi.fill(Package("pythonranged", None), python="3.9")
-    assert pkg.version == "2.0" and not pkg.error and pkg.files == ["pythonranged-2.0-py3-none-any.whl"]
+    assert pkg.version == "1.0" and not pkg.error and pkg.files == ["pythonranged-1.0-py3-none-any.whl"]
+    assert pypi.fill(Package("pythonranged", None), python="3.13").version == "2.0"
 
 
 def test_pin_requires_python_drops_incompatible_files(fake_pypi):

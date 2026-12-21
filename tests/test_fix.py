@@ -4502,6 +4502,50 @@ def test_a_capped_sdist_names_the_cap_not_the_sdist(capsys, fake_pypi):
     assert SDIST_ONLY not in out
 
 
+def _bare(tmp_path, *names):
+    reqs = tmp_path / "requirements.txt"
+    reqs.write_text("".join(f"{n}\n" for n in names), encoding="utf-8")
+    return str(reqs)
+
+
+def _cells(out):
+    """Each target's cell, across the rows a package gets when its Pythons resolve apart (as a pin does)."""
+    return {t: s for p in json.loads(out)["packages"] for t, s in p["results"].items() if s != "n/a"}
+
+
+@pytest.mark.parametrize("pythons", ["3.15", "3.14,3.15"])
+def test_an_unpinned_capped_sdist_is_missing_not_source(capsys, fake_pypi, tmp_path, pythons):
+    # pip refuses every file of the release there, the sdist included, so it doesn't build it either (#1080).
+    code, out, _ = run(capsys, _bare(tmp_path, "cappedsdist"), "-p", pythons, "-t", "linux-x86_64", "--json")
+    if "," in pythons:
+        assert _cells(out) == {"3.14 linux-x86_64": "source", "3.15 linux-x86_64": "missing"}
+    else:
+        assert _cells(out) == {"linux-x86_64": "missing"}
+    assert code == 1
+
+
+def test_an_unpinned_capped_release_gets_the_python_excluded_fix_reason(capsys, fake_pypi, tmp_path):
+    reqs = _bare(tmp_path, "capped")
+    code, out, _ = run(capsys, reqs, "-p", "3.14,3.15", "-t", "linux-x86_64", "--json")
+    assert _cells(out) == {"3.14 linux-x86_64": "wheel", "3.15 linux-x86_64": "missing"}
+    assert code == 1
+    _, out, _ = run(capsys, reqs, "-p", "3.15", "-t", "linux-x86_64", "--fix", "--json")
+    (pkg,) = json.loads(out)["packages"]
+    (fix_cell,) = pkg["fix"].values()
+    assert fix_cell["reason"] == "python_excluded"
+    _, text, _ = run(capsys, reqs, "-p", "3.15", "-t", "linux-x86_64", "--fix")
+    assert "  capped 2.0: the release's Requires-Python (<3.15) leaves out Python 3.15" in text
+
+
+def test_an_unpinned_package_whose_latest_admits_every_python_is_unchanged(capsys, fake_pypi, tmp_path):
+    # The usual case is still resolved once for all Pythons: a newer release that admits them all wins.
+    code, out, _ = run(capsys, _bare(tmp_path, "cappednew"), "-p", "3.14,3.15", "-t", "linux-x86_64", "--json")
+    (pkg,) = json.loads(out)["packages"]
+    assert pkg["version"] == "2.0"
+    assert set(pkg["results"].values()) == {"wheel"}
+    assert code == 0
+
+
 def test_a_range_where_every_release_is_capped_names_the_cause(capsys, fake_pypi, tmp_path):
     reqs = tmp_path / "requirements.txt"
     reqs.write_text("capped>=1.0,<3\n", encoding="utf-8")
