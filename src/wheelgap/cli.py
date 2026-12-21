@@ -2817,6 +2817,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
             failures = failed_builds(log_text, other_index=origin.other_index(index_url) is not None)
             on_pypy = ran_on_pypy(log_text)
             from_uv = uv_failed_names(log_text)  # uv's failed builds follow uv's Requires-Python rule (restored below)
+
             if on_pypy:
                 print(
                     "wheelgap: note: the install log's build ran on PyPy, and wheelgap checks CPython wheels "
@@ -2824,23 +2825,22 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                     "carry pp tags, such as pp311, not cp ones)",
                     file=sys.stderr,
                 )
+            listed = ", ".join(
+                f"{name} {version}" if version else f"{name} (the log doesn't name the version)"
+                for name, version in failures
+            )
+            print(f"wheelgap: note: the install log says these failed to build: {listed}", file=sys.stderr)
+            for name, version in failures:
+                version_text = version if version else "(the log doesn't name the version)"
+                print(f"wheelgap: note: {name} {version_text} failed to build:", file=sys.stderr)
+                for line, meaning in build_stopped_on(log_text, name):
+                    print(f"the build stopped on: {line} ({meaning})", file=sys.stderr)
             if args.json:
                 output = [
                     {name: [{"line": line, "meaning": meaning} for line, meaning in build_stopped_on(log_text, name)]}
                     for (name, _) in failures
                 ]
-                print(json.dumps({"build_stopped_on": output}, indent=2))
-            else:
-                listed = ", ".join(
-                    f"{name} {version}" if version else f"{name} (the log doesn't name the version)"
-                    for name, version in failures
-                )
-                print(f"wheelgap: note: the install log says these failed to build: {listed}", file=sys.stderr)
-                for name, version in failures:
-                    version_text = version if version else "(the log doesn't name the version)"
-                    print(f"wheelgap: note: {name} {version_text} failed to build:")
-                    for line, meaning in build_stopped_on(log_text, name):
-                        print(f"the build stopped on: {line} ({meaning})")
+                print(json.dumps({"build_stopped_on": output}, indent=2), file=sys.stderr)
             sources = [log_source(failures)]
         else:
             if args.dist:
