@@ -4552,3 +4552,59 @@ def test_a_range_where_every_release_is_capped_names_the_cause(capsys, fake_pypi
     code, out, err = run(capsys, str(reqs), "-p", "3.15", "-t", "linux-x86_64", "--fix")
     assert "could not check capped: every release matching <3,>=1.0 requires Python <3.15" in err + out
     assert "no release matches" not in err + out
+
+
+# A stdlib backport capped below the Python whose standard library has it (#1081).
+
+BACKPORT = ["backports-zstd==1.3.0", "-p", "3.14", "-t", "linux-x86_64"]
+BACKPORT_MARKER = 'backports-zstd; python_version < "3.14"'
+
+
+def test_fix_says_a_stdlib_backport_isnt_needed_and_gives_the_marker(capsys, fake_pypi):
+    code, out, _ = run(capsys, *BACKPORT, "--fix")
+    assert code == 1
+    assert (
+        "  backports-zstd 1.3.0: not needed on Python 3.14, whose standard library has what it backports; "
+        f"add the marker: {BACKPORT_MARKER}\n"
+    ) in out
+    assert "ask the maintainers" not in out
+    assert "ask for a wheel" not in out
+
+
+def test_fix_json_gives_the_stdlib_backport_reason_and_marker(capsys, fake_pypi):
+    code, out, _ = run(capsys, *BACKPORT, "--fix", "--json")
+    assert code == 1
+    data = json.loads(out)
+    _assert_matches_output_schema(data)
+    (pkg,) = data["packages"]
+    (fix_cell,) = pkg["fix"].values()
+    assert fix_cell["kind"] == "none"
+    assert fix_cell["reason"] == "stdlib_backport"
+    assert fix_cell["requires_python"] == "<3.14"
+    assert fix_cell["marker"] == BACKPORT_MARKER
+    assert data["fix_summary"]["none"] == 1
+
+
+def test_a_capped_package_off_the_backport_list_still_asks_the_maintainers(capsys, fake_pypi):
+    # Not guessed from the name: only the list's packages get the marker.
+    code, out, _ = run(capsys, *CAPPED, "--fix", "--json")
+    (pkg,) = json.loads(out)["packages"]
+    (fix_cell,) = pkg["fix"].values()
+    assert fix_cell["reason"] == "python_excluded"
+    assert "marker" not in fix_cell
+
+
+@pytest.mark.parametrize(
+    ("name", "python", "since"),
+    [
+        ("backports-zstd", "3.14", "3.14"),
+        ("backports-zstd", "3.15", "3.14"),
+        ("backports.zstd", "3.14t", "3.14"),  # the canonical name decides
+        ("backports-zstd", "3.13", None),  # 3.13's standard library has no compression.zstd: the package is needed
+        ("futures", "3.13", "3.0"),
+        ("zstd", "3.14", None),  # not on the list
+    ],
+)
+def test_stdlib_backport_reads_the_list_by_canonical_name_and_python(name, python, since):
+    target = build_targets([python], ["linux-x86_64"])[0]
+    assert fix.stdlib_backport(Package(name, "1.0"), target) == since

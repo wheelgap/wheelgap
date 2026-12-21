@@ -68,6 +68,14 @@ FAKE_INDEX = {
     "cappedcp39": {
         "1.0": [{"filename": "cappedcp39-1.0-cp39-cp39-manylinux_2_17_x86_64.whl", "requires_python": "<3.10"}],
     },
+    # A stdlib backport capped below the Python whose standard library has it (compression.zstd in 3.14): on 3.14 it
+    # isn't needed, so --fix suggests a marker (#1081).
+    "backports-zstd": {
+        "1.3.0": [
+            {"filename": "backports_zstd-1.3.0-cp313-cp313-manylinux_2_17_x86_64.whl", "requires_python": "<3.14"},
+            {"filename": "backports_zstd-1.3.0.tar.gz", "requires_python": "<3.14"},
+        ],
+    },
     "yanked": {"1.0": [{"filename": "yanked-1.0-py3-none-any.whl", "yanked": True}]},
     "halfyanked": {"2.0": [{"filename": "halfyanked-2.0-py3-none-any.whl", "yanked": True}, "halfyanked-2.0.tar.gz"]},
     # Distinct sha256 digests, as PyPI's JSON API gives them, for requirements that pin --hash (#633).
