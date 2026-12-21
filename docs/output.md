@@ -520,7 +520,8 @@ each target's release. In Markdown, the what-to-run line and the note that wheel
 their own. A gap with neither goes under `No fix yet:`, one line per package with the reason per target (for a release
 that drops a wheel elsewhere, what the nearest newer one has none for) and, where no newer release has a wheel,
 `ask for a wheel: URL` when wheelgap knows the package's issue tracker (for a release whose Requires-Python alone
-leaves the target's Python out, `ask the maintainers to support it: URL` instead), and under it an `upstream:` line when the
+leaves the target's Python out, `ask the maintainers to support it: URL` instead, and for a standard library backport
+that Python doesn't need, `add the marker: NAME; python_version < "X.Y"` with no ask), and under it an `upstream:` line when the
 [coverage tracker](https://wheelgap.github.io/tracker/)'s feed says where the wheel stands (see
 [Where a missing wheel stands upstream](#upstream-status)); a uv.lock's gap that uv may fix by locking a
 release per Python goes under `Maybe, with uv:` instead, with `uv lock --upgrade-package NAME` to try (`uv lock
@@ -653,7 +654,11 @@ values have `kind` and that kind's keys:
   the reason stays `no_newer_release`), `python_excluded` (every file of the release, wheels and sdist, is ruled
   out only by its Requires-Python, which `requires_python` names as written: the maintainers don't need to build a
   wheel, they need to widen it, and the text's line asks them to instead of asking for a wheel; the table's
-  `missing` cell names it too), `loses_wheel`, `uv_may_fork`, `not_looked_up`, `no_binary` or, with
+  `missing` cell names it too), `stdlib_backport` (as `python_excluded`, but the package backports a standard library
+  module that the target's Python already has, so it isn't needed there: `marker` gives the requirement to use instead,
+  for example `backports-zstd; python_version < "3.14"`, and the text's line says so instead of asking the maintainers.
+  wheelgap knows these from a short list, not from the name: `backports-zstd` (`compression.zstd`, 3.14) and `futures`
+  (`concurrent.futures`, 3.0)), `loses_wheel`, `uv_may_fork`, `not_looked_up`, `no_binary` or, with
   `--deps` or for a `uv.lock`, `held_back`: another package in the resolved tree or the lock requires a range that rules out the newer release
   with the wheel; for a `uv.lock`, only when that package can't be upgraded with it, or the release of the gap
   package uv would land on with it has no wheel there, as [`--fix`](cli.md#fix) describes; otherwise the fix is an

@@ -3259,6 +3259,8 @@ def _assert_matches_output_schema(data):
                 "held_back": {"newer", "held_by"},
                 # A cell left out by the release's Requires-Python names the spec (#1077).
                 "python_excluded": {"requires_python"},
+                # A stdlib backport it leaves out names the marker to add too (#1081).
+                "stdlib_backport": {"requires_python", "marker"},
             }
             # A no-fix cell also says where the wheel stands upstream, when the tracker's feed does (#1030).
             optional = {"none": {"upstream"}}

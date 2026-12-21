@@ -64,6 +64,10 @@ SDIST_ONLY = "sdist_only"
 # The release has files, but every one of them (wheels and sdist) is ruled out only by its Requires-Python: no other
 # Python or platform helps either, and the maintainers don't need to build a wheel, they need to widen it (#1077).
 PYTHON_EXCLUDED = "python_excluded"
+# As PYTHON_EXCLUDED, but the package backports a standard library module and its Requires-Python leaves out the Pythons
+# whose standard library has it (#1081): nobody will widen the cap, and the project doesn't need the package there, so
+# the fix is an environment marker (STDLIB_BACKPORTS).
+STDLIB_BACKPORT = "stdlib_backport"
 LOSES = "loses_wheel"  # every newer release with a wheel for the target drops one the package has elsewhere
 NOT_LOOKED_UP = "not_looked_up"  # the releases weren't looked up (see the why line), and no gap wheel fits
 NO_BINARY = "no_binary"  # --no-binary: pip uses no wheel for it, so neither an upgrade nor a gap wheel helps
@@ -73,9 +77,16 @@ UV_MAY_FORK = "uv_may_fork"
 # --deps (#821) and uv.lock (#840): a dependency of another package whose requirement leaves the upgrade out.
 HELD_BACK = "held_back"
 # The reasons that mean no fix is known; NOT_LOOKED_UP and UV_MAY_FORK don't, so the summary counts them apart.
-NO_FIX = (NO_NEWER, SDIST_ONLY, PYTHON_EXCLUDED, LOSES, NO_BINARY, HELD_BACK)
+NO_FIX = (NO_NEWER, SDIST_ONLY, PYTHON_EXCLUDED, STDLIB_BACKPORT, LOSES, NO_BINARY, HELD_BACK)
 # The reasons where no release has the wheel, so it waits on upstream (and asking for one helps).
 NO_WHEEL_YET = (NO_NEWER, SDIST_ONLY)
+
+# Backports capped below the first Python whose standard library has what they backport (#1081), by canonical name:
+# that Python's (major, minor). A short list on purpose, not a guess from the name; docs/output.md lists it too.
+STDLIB_BACKPORTS: dict[str, tuple[int, int]] = {
+    "backports-zstd": (3, 14),  # compression.zstd
+    "futures": (3, 0),  # concurrent.futures
+}
 
 RESOLVE_NOTE = "wheelgap doesn't resolve dependencies: the rest of them must allow these releases."
 # Inputs whose ranged requirement (Package.spec) is the user's own constraint, written in that input.
@@ -109,7 +120,8 @@ class Cell:
     # UPGRADE: the Requires-Python of each live file of `version` (None for a file that declares none), as --suggest
     # read them; None when not known. A uv.lock's edit keeps the lock's older Pythons when it leaves them out (#1038).
     requires_python: tuple[str | None, ...] | None = None
-    # NONE with PYTHON_EXCLUDED: the Requires-Python every file of the checked release declares, as written (#1077)
+    # NONE with PYTHON_EXCLUDED or STDLIB_BACKPORT: the Requires-Python every file of the checked release declares, as
+    # written (#1077)
     python_excluded: str | None = None
 
 
@@ -163,6 +175,20 @@ def python_excluded(pkg: Package, target: Target) -> str | None:
         return None  # the capped files don't fit the target's tags either: a wheel is still needed
     specs = sorted(set(pkg.requires_python_rejected.values()))
     return " and ".join(spec.removeprefix("requires Python ") for spec in specs)
+
+
+def stdlib_backport(pkg: Package, target: Target) -> str | None:
+    """The Python (say "3.14") from which the standard library has what the package backports, when it's on the
+    STDLIB_BACKPORTS list and the target's Python is that one or newer; otherwise None (#1081)."""
+    since = STDLIB_BACKPORTS.get(pkg.key)
+    if since is None or (target.major, target.minor) < since:
+        return None
+    return f"{since[0]}.{since[1]}"
+
+
+def backport_marker(name: str, since: str) -> str:
+    """The requirement that keeps a stdlib backport off the Pythons that don't need it (#1081)."""
+    return f'{name}; python_version < "{since}"'
 
 
 def plan(
@@ -253,7 +279,9 @@ def plan(
                 continue
             else:
                 if (spec := python_excluded(r.package, t)) is not None:
-                    cells.append(Cell(r, t, source, NONE, reason=PYTHON_EXCLUDED, python_excluded=spec))
+                    # A stdlib backport capped below the target's Python isn't needed there (#1081).
+                    capped = STDLIB_BACKPORT if stdlib_backport(r.package, t) is not None else PYTHON_EXCLUDED
+                    cells.append(Cell(r, t, source, NONE, reason=capped, python_excluded=spec))
                     continue
                 reason = SDIST_ONLY if sdist_only(r.package) else NO_NEWER
             cells.append(Cell(r, t, source, NONE, reason=reason, abi3_only=abi3_only(r, t)))
@@ -2400,6 +2428,9 @@ def _python_order(version: str) -> tuple[tuple[int, ...], bool]:
 def _reason(reason: str, cs: list[Cell], multi_py: bool) -> str:
     if reason == SDIST_ONLY:  # the same for every target, so none is named
         return REASON_TEXT[reason]
+    if reason == STDLIB_BACKPORT:  # named by its Python, as PYTHON_EXCLUDED is; _none_line adds the marker (#1081)
+        pythons = sorted({c.target.python for c in cs}, key=_python_order)
+        return f"not needed on Python {' and '.join(pythons)}, whose standard library has what it backports"
     if reason == PYTHON_EXCLUDED:  # named by its Python, not its targets (#1077)
         specs = sorted({c.python_excluded for c in cs if c.python_excluded})
         pythons = sorted({c.target.python for c in cs}, key=_python_order)
@@ -2449,6 +2480,9 @@ def _none_line(name: str, pinned: str, cs: list[Cell], multi_py: bool, ask: str 
         command, folder = fork_try(name, forked[0].source)
         where = "" if folder is None else " in the project folder" if folder == "." else f" in {code(folder)}"
         line += f"; uv may fork {code(name)} per Python: try {code(command)}{where} and run wheelgap again"
+    if since := [s for c in cs if c.reason == STDLIB_BACKPORT and (s := stdlib_backport(c.row.package, c.target))]:
+        # Neither a wheel nor a wider Requires-Python: the requirement needs a marker (#1081).
+        line += f"; add the marker: {code(backport_marker(name, min(since, key=_python_order)))}"
     # Asking upstream helps only where no release has the wheel, not for a wheel dropped elsewhere or --no-binary.
     if ask and any(c.reason in NO_WHEEL_YET for c in cs):
         line += f"; ask for a wheel: {ask}"
@@ -2807,8 +2841,10 @@ def to_json(cell: Cell) -> dict[str, object]:
     if cell.reason == HELD_BACK:  # what the text's no-fix line names: the newer release, and what rules it out
         out["newer"] = cell.version
         out["held_by"] = [{"package": p, "requires": req} for p, req in dict.fromkeys(cell.held)]
-    if cell.reason == PYTHON_EXCLUDED:  # the Requires-Python the line names (#1077)
+    if cell.reason in (PYTHON_EXCLUDED, STDLIB_BACKPORT):  # the Requires-Python the line names (#1077)
         out["requires_python"] = cell.python_excluded
+    if cell.reason == STDLIB_BACKPORT and (since := stdlib_backport(cell.row.package, cell.target)) is not None:
+        out["marker"] = backport_marker(cell.row.package.name, since)  # the requirement to use instead (#1081)
     if cell.reason in (LOSES, UV_MAY_FORK):  # what the text's no-fix line says too (#827)
         # Labelled as the row's results are: with the Python when the run checks more than one.
         multi_py = len({t.python for t in cell.row.results}) > 1
