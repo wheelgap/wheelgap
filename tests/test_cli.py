@@ -1,5 +1,6 @@
 import json
 import platform
+import re
 import shutil
 import sys
 import sysconfig
@@ -1407,7 +1408,10 @@ def test_python_version_file_several_lines_and_patch_versions(capsys, fixtures, 
     project = project_with_lock(tmp_path, fixtures)
     (project / ".python-version").write_text("3.13.1\n# both builds\n\n3.14t\n", encoding="utf-8")
     _, out, _ = run(capsys, str(project), "-t", "win-amd64", "--json")
-    assert [t["python"] for t in json.loads(out)["targets"]] == ["3.13", "3.14t"]
+    targets = json.loads(out)["targets"]
+    assert [t["python"] for t in targets] == ["3.13", "3.14t"]
+    assert targets[0]["python_patch"] == "3.13.1"
+    assert "python_patch" not in targets[1]
 
 
 def test_flags_beat_python_version_file(capsys, fixtures, tmp_path):
@@ -3140,7 +3144,7 @@ def _assert_matches_output_schema(data):
     assert isinstance(data["ignored"], list) and all(isinstance(s, str) for s in data["ignored"])
     labels = []
     for t in data["targets"]:
-        assert set(t) == {"label", "python", "platform"}
+        assert set(t) == {"label", "python", "platform"} | ({"python_patch"} if "python_patch" in t else set())
         assert all(isinstance(t[k], str) and t[k] for k in t)
         labels.append(t["label"])
     ignored_on = {}
@@ -3162,7 +3166,10 @@ def _assert_matches_output_schema(data):
             "via",
             "direct",
             "issues_url",
+            "tracker_url",
             "build_requires",
+            "build_needs",
+            "no_compiled_files",
             "notes",
             "build_lab",
             "bundled",
@@ -3199,9 +3206,19 @@ def _assert_matches_output_schema(data):
             assert all(names and all(isinstance(n, str) for n in names) for names in pkg["direct"].values())
         if "issues_url" in pkg:
             assert pkg["issues_url"] is None or isinstance(pkg["issues_url"], str)
+        if "tracker_url" in pkg:  # a gap's page on the tracker (#982)
+            assert re.fullmatch(r"https://wheelgap\.github\.io/tracker/p/[a-z0-9-]+/", pkg["tracker_url"])
+            assert any(s != "wheel" for s in pkg["results"].values())
         if "build_requires" in pkg:
             reqs = pkg["build_requires"]
             assert reqs is None or (isinstance(reqs, list) and all(isinstance(r, str) for r in reqs))
+        if "build_needs" in pkg:  # source targets only, each a list of needs
+            needs = pkg["build_needs"]
+            assert needs is None or (isinstance(needs, dict) and set(needs) <= set(pkg["rejected"]))
+            assert all(isinstance(n, str) for ns in (needs or {}).values() for n in ns)
+        if "no_compiled_files" in pkg:  # only next to build_needs, and only for a source build
+            assert "build_needs" in pkg and pkg["no_compiled_files"] in (True, False, None)
+            assert pkg["no_compiled_files"] is None or "source" in pkg["results"].values()
         if "conda_forge" in pkg:  # a hint for some of the targets in rejected, never an empty one
             assert pkg["conda_forge"]["builds"] and set(pkg["conda_forge"]["builds"]) <= set(pkg["rejected"])
             assert all(pkg["conda_forge"]["builds"].values())
@@ -3236,9 +3253,18 @@ def _assert_matches_output_schema(data):
                 "none": {"reason", "abi3_only", "build_packages"},
             }
             # A no-fix cell whose newer releases each drop a wheel says what the nearest one drops (#827).
-            by_reason = {"loses_wheel": {"drops", "blocked"}, "uv_may_fork": {"drops", "blocked", "try", "try_in"}}
+            by_reason = {
+                "loses_wheel": {"drops", "blocked"},
+                "uv_may_fork": {"drops", "blocked", "try", "try_in"},
+                "held_back": {"newer", "held_by"},
+                # A cell left out by the release's Requires-Python names the spec (#1077).
+                "python_excluded": {"requires_python"},
+            }
+            # A no-fix cell also says where the wheel stands upstream, when the tracker's feed does (#1030).
+            optional = {"none": {"upstream"}}
             for entry in pkg["fix"].values():
-                assert set(entry) == {"kind"} | keys[entry["kind"]] | by_reason.get(entry.get("reason"), set())
+                expected = {"kind"} | keys[entry["kind"]] | by_reason.get(entry.get("reason"), set())
+                assert set(entry) - optional.get(entry["kind"], set()) == expected
                 if entry["kind"] == "upgrade":  # how in pieces, the code ones alternating with the prose
                     assert "".join(p["text"] for p in entry["how_parts"]) == entry["how"]
                     assert all(p["text"] for p in entry["how_parts"])
@@ -3323,7 +3349,7 @@ def test_json_output_matches_schema(capsys, fixtures):
             assert all("rejected" in pkg and "via" in pkg and "notes" in pkg for pkg in data["packages"])
         else:
             assert all("notes" not in pkg for pkg in data["packages"])
-        assert not any("build_requires" in pkg for pkg in data["packages"])  # only with --build-info
+        assert not any("build_requires" in pkg or "build_needs" in pkg for pkg in data["packages"])  # --build-info
         if "winonly" in args:
             assert "winonly" in data["ignored"]
             assert all(pkg["name"] != "winonly" for pkg in data["packages"])
@@ -3344,6 +3370,8 @@ def test_json_build_info_matches_schema(capsys, tmp_path, fake_pypi, fake_files)
     data = json.loads(out)
     _assert_matches_output_schema(data)
     assert {p["name"]: p["build_requires"] for p in data["packages"]} == {"fastlib": None, "nowheels": ["maturin>=1"]}
+    needs = {p["name"]: p["build_needs"] for p in data["packages"]}
+    assert needs == {"fastlib": None, "nowheels": {"linux-x86_64": ["a Rust toolchain"]}}
 
 
 def test_json_build_lab_matches_schema(capsys, tmp_path, tracker):
@@ -4301,7 +4329,19 @@ def test_no_dockerfile_inputs_key_without_the_flag(capsys, fake_pypi, dockerfile
 @pytest.mark.parametrize("flags", [(), ("--markdown",), ("--json",), ("--github-annotations",)])
 def test_plain_dockerfile_run_has_no_install_provenance(capsys, fake_pypi, dockerfile_provenance_inputs, flags):
     plain = run(capsys, "requirements.txt", "-p", "3.13", "-t", "linux-x86_64", *flags)
-    assert run(capsys, "requirements.txt", "--dockerfile", "Dockerfile", *flags) == plain
+    code, out, err = run(capsys, "requirements.txt", "--dockerfile", "Dockerfile", *flags)
+    if flags == ("--json",):  # the stage read is the only key --dockerfile adds: null, the last one (#888)
+
+        def without_axes(report: str) -> str:
+            # targets_from names where each axis came from, so it differs by design: -p and -t there, the image here.
+            data = json.loads(report)
+            assert data.pop("dockerfile_stage", None) is None
+            data.pop("targets_from")
+            return json.dumps(data, indent=2) + "\n"
+
+        plain = (plain[0], without_axes(plain[1]), plain[2])
+        out = without_axes(out)
+    assert (code, out, err) == plain
 
 
 def test_github_annotations_advisory_targets_are_warnings(capsys, fake_pypi, fixtures, monkeypatch):
@@ -6213,7 +6253,6 @@ def test_project_exclude_newer_limits_range_resolution(fake_pypi, capsys, tmp_pa
         '"1 day and 2 hours"',
         '"5000000 days"',  # further back than uv's earliest timestamp
         '"2025-02-30"',
-        '"2025-01-01T00:00:00"',
         "123",
         "true",
         '{ timestamp = "2025-01-01T00:00:00Z", span = "P3D" }',  # uv's table form, which wheelgap doesn't read
@@ -6912,3 +6951,226 @@ def test_uv_lock_wrong_type_package_metadata_exits_2_with_json_error(
     assert payload["type"] == "SourceError"
     assert expected in payload["message"]
     assert fake_pypi == []
+
+
+# #1039: app -> parentpkg -> childpkg, locked for <3.15 but checked on 3.15. uv simplifies away the edge's
+# `python_version < "3.15"` marker when it writes the lock, so only the parent's own requirements still say it.
+PYPI_FILES_1039 = "https://files.pythonhosted.org/packages/ab/cd"
+PARENT_WHEEL_1039 = "parentpkg-1.0-py3-none-any.whl"
+
+
+@pytest.fixture
+def metadata_files_1039(monkeypatch):
+    """Serve parent wheels' PEP 658 METADATA without a real request, as test_fix's meta fixture does."""
+    import urllib.error
+
+    from wheelgap import pypi
+
+    served = type("MetadataFiles", (), {"files": {}, "calls": []})()
+
+    def fetch_text(url, max_bytes, timeout=20.0, attempts=4, deadline=None):
+        served.calls.append(url)
+        host, _, path = url.removeprefix("https://").partition("/")
+        body = served.files.get(path.rpartition("/")[2]) if host == "files.pythonhosted.org" else None
+        if body is None:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        return body.decode()
+
+    monkeypatch.setattr(pypi, "fetch_text", fetch_text)
+    return served
+
+
+def _below_lock_project(tmp_path, python='">=3.10,<3.15"', app_deps='[{ name = "parentpkg" }]', manifest=""):
+    lock = tmp_path / "uv.lock"
+    lock.write_text(
+        f"version = 1\nrequires-python = {python}\n{manifest}\n"
+        '[[package]]\nname = "app"\nversion = "0.1.0"\nsource = { editable = "." }\n'
+        f"dependencies = {app_deps}\n\n"
+        '[[package]]\nname = "parentpkg"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        f'wheels = [{{ url = "{PYPI_FILES_1039}/{PARENT_WHEEL_1039}" }}]\n'
+        'dependencies = [{ name = "childpkg" }]\n\n'
+        '[[package]]\nname = "childpkg"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        f'sdist = {{ url = "{PYPI_FILES_1039}/childpkg-1.0.tar.gz" }}\n',
+        encoding="utf-8",
+    )
+    return str(lock)
+
+
+def _wheel_metadata_1039(requires):
+    return (
+        "\n".join(["Metadata-Version: 2.1", "Name: parentpkg", "Version: 1.0", f"Requires-Dist: {requires}"]) + "\n"
+    ).encode()
+
+
+def _index_1039(monkeypatch):
+    from conftest import FAKE_INDEX
+
+    for name, filename in (
+        ("parentpkg", PARENT_WHEEL_1039),
+        ("childpkg", "childpkg-1.0.tar.gz"),
+    ):
+        monkeypatch.setitem(FAKE_INDEX, name, {"1.0": [{"filename": filename, "url": f"{PYPI_FILES_1039}/{filename}"}]})
+
+
+def test_lock_below_target_python_skips_dependency_the_parent_does_not_need(
+    capsys, tmp_path, fake_pypi, metadata_files_1039, monkeypatch
+):
+    _index_1039(monkeypatch)
+    metadata_files_1039.files[PARENT_WHEEL_1039 + ".metadata"] = _wheel_metadata_1039(
+        'childpkg>=1; python_version < "3.15"'
+    )
+    lock = _below_lock_project(tmp_path)
+
+    code, out, err = run(capsys, lock, "-p", "3.15", "-t", "linux-x86_64")
+
+    assert code == 0, (out, err, metadata_files_1039.calls)
+    assert "childpkg" not in out, out
+    assert 'childpkg on 3.15 not installed (parentpkg only needs it when python_version < "3.15")' in err, err
+    assert f"{PYPI_FILES_1039}/{PARENT_WHEEL_1039}.metadata" in metadata_files_1039.calls
+
+
+@pytest.mark.parametrize(
+    "requires,served",
+    [
+        ("childpkg>=1", True),  # no marker: uv would install it on 3.15
+        ("otherpkg>=1", True),  # the parent says nothing about this child
+        ("childpkg>=1; python_version < '3.15'", False),  # can't read the parent's requirements
+    ],
+)
+def test_lock_below_target_python_keeps_a_gap_it_cannot_rule_out(
+    capsys, tmp_path, fake_pypi, metadata_files_1039, monkeypatch, requires, served
+):
+    _index_1039(monkeypatch)
+    if served:
+        metadata_files_1039.files[PARENT_WHEEL_1039 + ".metadata"] = _wheel_metadata_1039(requires)
+    lock = _below_lock_project(tmp_path)
+
+    code, out, err = run(capsys, lock, "-p", "3.15", "-t", "linux-x86_64")
+
+    assert code == 1 and "childpkg" in out
+    assert "not installed" not in err
+
+
+def test_lock_below_target_python_keeps_a_child_the_project_itself_asks_for(
+    capsys, tmp_path, fake_pypi, metadata_files_1039, monkeypatch
+):
+    """#1046 review: the project's own edge has no marker, and uv records no Requires-Dist for an editable package, so
+    parentpkg's `childpkg; python_version < "3.15"` must not drop it: app needs it on 3.15 with no condition."""
+    _index_1039(monkeypatch)
+    metadata_files_1039.files[PARENT_WHEEL_1039 + ".metadata"] = _wheel_metadata_1039(
+        'childpkg>=1; python_version < "3.15"'
+    )
+    lock = _below_lock_project(tmp_path, app_deps='[{ name = "parentpkg" }, { name = "childpkg" }]')
+
+    code, out, err = run(capsys, lock, "-p", "3.15", "-t", "linux-x86_64")
+
+    assert code == 1, (out, err, metadata_files_1039.calls)
+    assert "childpkg" in out, out
+    assert "not installed" not in err, err
+
+
+def test_lock_below_target_python_keeps_a_child_a_project_extra_asks_for(
+    capsys, tmp_path, fake_pypi, metadata_files_1039, monkeypatch
+):
+    """The same, through an extra of the project: uv records no requirement, and the extra can't be shown to be off."""
+    _index_1039(monkeypatch)
+    metadata_files_1039.files[PARENT_WHEEL_1039 + ".metadata"] = _wheel_metadata_1039(
+        'childpkg>=1; python_version < "3.15"'
+    )
+    lock = tmp_path / "uv.lock"
+    lock.write_text(
+        'version = 1\nrequires-python = ">=3.10,<3.15"\n\n'
+        '[[package]]\nname = "app"\nversion = "0.1.0"\nsource = { editable = "." }\n'
+        'dependencies = [{ name = "parentpkg" }]\n'
+        'optional-dependencies = { docs = [{ name = "childpkg" }] }\n\n'
+        '[[package]]\nname = "parentpkg"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        f'wheels = [{{ url = "{PYPI_FILES_1039}/{PARENT_WHEEL_1039}" }}]\n'
+        'dependencies = [{ name = "childpkg" }]\n\n'
+        '[[package]]\nname = "childpkg"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        f'sdist = {{ url = "{PYPI_FILES_1039}/childpkg-1.0.tar.gz" }}\n',
+        encoding="utf-8",
+    )
+
+    code, out, err = run(capsys, str(lock), "-p", "3.15", "-t", "linux-x86_64")
+
+    assert code == 1, (out, err)
+    assert "childpkg" in out, out
+    assert "not installed" not in err, err
+
+
+@pytest.mark.parametrize(
+    ("app_table", "requires", "what"),
+    [
+        # #1046 review: a dev group, which `uv sync` installs unless it's told not to.
+        (
+            '[package.dev-dependencies]\ndev = [{ name = "childpkg" }]\n',
+            'childpkg>=1; python_version < "3.15"',
+            "dev-dependencies.dev",
+        ),
+        # And an extra that may be on: app[docs] asks for parentpkg[x], which asks for childpkg only under extra x.
+        (
+            '[package.optional-dependencies]\ndocs = [{ name = "parentpkg", extra = ["x"] }]\n',
+            'childpkg>=1; extra == "x"',
+            "optional-dependencies.docs",
+        ),
+    ],
+)
+def test_lock_below_target_python_keeps_a_child_a_group_may_install(
+    capsys, tmp_path, fake_pypi, metadata_files_1039, monkeypatch, app_table, requires, what
+):
+    _index_1039(monkeypatch)
+    metadata_files_1039.files[PARENT_WHEEL_1039 + ".metadata"] = _wheel_metadata_1039(requires)
+    lock = tmp_path / "uv.lock"
+    lock.write_text(
+        'version = 1\nrequires-python = ">=3.10,<3.15"\n\n'
+        '[[package]]\nname = "app"\nversion = "0.1.0"\nsource = { editable = "." }\n'
+        'dependencies = [{ name = "parentpkg" }]\n'
+        f"{app_table}\n"
+        '[[package]]\nname = "parentpkg"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        f'wheels = [{{ url = "{PYPI_FILES_1039}/{PARENT_WHEEL_1039}" }}]\n'
+        'dependencies = [{ name = "childpkg" }]\n\n'
+        '[[package]]\nname = "childpkg"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        f'sdist = {{ url = "{PYPI_FILES_1039}/childpkg-1.0.tar.gz" }}\n',
+        encoding="utf-8",
+    )
+
+    code, out, err = run(capsys, str(lock), "-p", "3.15", "-t", "linux-x86_64")
+
+    assert code == 1, (what, out, err, metadata_files_1039.calls)
+    assert "childpkg" in out, (what, out)
+    assert "not installed" not in err, (what, err)
+
+
+def test_lock_below_target_python_keeps_a_child_the_locks_override_names(
+    capsys, tmp_path, fake_pypi, metadata_files_1039, monkeypatch
+):
+    """#1046 review: an override replaces every requirement on its package, so uv installs childpkg on 3.15 even
+    though parentpkg only asks for it below 3.15. The documented way to drop a dependency is an override with
+    `sys_platform == 'never'`, and wheelgap doesn't read the override's marker here: it keeps the child."""
+    _index_1039(monkeypatch)
+    metadata_files_1039.files[PARENT_WHEEL_1039 + ".metadata"] = _wheel_metadata_1039(
+        'childpkg>=1; python_version < "3.15"'
+    )
+    lock = _below_lock_project(tmp_path, manifest='[manifest]\noverrides = [{ name = "childpkg" }]\n')
+
+    code, out, err = run(capsys, lock, "-p", "3.15", "-t", "linux-x86_64")
+
+    assert code == 1, (out, err, metadata_files_1039.calls)
+    assert "childpkg" in out, out
+    assert "not installed" not in err, err
+
+
+def test_lock_below_target_python_does_not_fetch_metadata_offline(capsys, tmp_path, metadata_files_1039):
+    lock = _below_lock_project(tmp_path)
+
+    code, out, err = run(capsys, lock, "-p", "3.15", "-t", "linux-x86_64", "--offline")
+
+    assert code == 1 and "childpkg" in out
+    assert "not installed" not in err
+    assert metadata_files_1039.calls == []

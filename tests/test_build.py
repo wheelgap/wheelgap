@@ -852,6 +852,7 @@ def test_build_info_is_opt_in(capsys, tmp_path, fake_files):
     assert "build needs" not in out and fake_files.calls == []  # a lockfile is still read offline
     _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--json")
     assert "build_requires" not in json.loads(out)["packages"][0]
+    assert "build_needs" not in json.loads(out)["packages"][0]
     _, out, _ = run(capsys, lock, *TARGETS, "--build-info")  # only with --explain
     assert "build needs" not in out and fake_files.calls == []
 
@@ -862,6 +863,8 @@ def test_build_info_is_opt_in(capsys, tmp_path, fake_files):
     (tmp_path / "pyproject.toml").write_text("[tool.wheelgap]\nbuild-info = true\n")
     _, out, _ = run(capsys, str(tmp_path), *TARGETS, "--explain", "--json")
     assert json.loads(out)["packages"][0]["build_requires"] == ["maturin<2,>=1"]
+    rust = ["a Rust toolchain"]
+    assert json.loads(out)["packages"][0]["build_needs"] == {"linux-x86_64": rust, "win-amd64": rust}
     _, out, _ = run(capsys, str(tmp_path), *TARGETS, "--explain", "--markdown")
     assert "build needs: at least a Rust toolchain (maturin<2,>=1)" in out
     fake_files.calls.clear()
@@ -949,11 +952,14 @@ def test_only_source_cells(capsys, tmp_path, fake_pypi, fake_files):
     args = ("fastlib==2.0.0", "-p", "3.13", "--explain", "--build-info", "--json")
     _, out, _ = run(capsys, *args, "-t", "linux-x86_64", "--all")
     assert json.loads(out)["packages"][0]["build_requires"] is None
+    assert json.loads(out)["packages"][0]["build_needs"] is None
     _, out, _ = run(capsys, *args, "-t", "linux-x86_64,win-amd64", "--ignore", "fastlib:win-amd64", "--all")
     assert json.loads(out)["packages"][0]["build_requires"] is None  # an ignored target isn't explained
+    assert json.loads(out)["packages"][0]["build_needs"] is None
     assert fake_files.calls == []
     _, out, _ = run(capsys, *args, "-t", "linux-x86_64,win-amd64")
     assert json.loads(out)["packages"][0]["build_requires"] == ["maturin<2,>=1"]
+    assert json.loads(out)["packages"][0]["build_needs"] == {"win-amd64": ["a Rust toolchain"]}  # the wheel cell isn't
     assert len(fake_files.calls) == 1
 
 
@@ -961,6 +967,7 @@ def test_no_lookup_for_missing_cells(capsys, tmp_path, fake_files):
     fake_files.files["nowheels-0.9.tar.gz"] = nowheels_sdist(tmp_path)
     _, out, _ = run(capsys, uv_lock(tmp_path), "-p", "3.13", "-t", "pyodide", "--explain", "--build-info", "--json")
     assert json.loads(out)["packages"][0]["build_requires"] is None
+    assert json.loads(out)["packages"][0]["build_needs"] is None
     assert fake_files.calls == []
 
 
@@ -980,8 +987,11 @@ def test_markers_skip_ignored_targets(capsys, tmp_path, fake_files):
     args = (uv_lock(tmp_path), *TARGETS, "--explain", "--build-info", "--json")
     _, out, _ = run(capsys, *args)
     assert json.loads(out)["packages"][0]["build_requires"] == ["maturin", "setuptools"]
+    # Each target gets its own needs: the marker holds on Windows only.
+    assert json.loads(out)["packages"][0]["build_needs"] == {"linux-x86_64": [], "win-amd64": ["a Rust toolchain"]}
     _, out, _ = run(capsys, *args, "--ignore", "nowheels:win-amd64")
     assert json.loads(out)["packages"][0]["build_requires"] == ["setuptools"]
+    assert json.loads(out)["packages"][0]["build_needs"] == {"linux-x86_64": []}
 
 
 PAYLOADS = ["\n::error file=x::boom", "`whoami`", "</details>evil", "\x1b[31mred"]
@@ -1416,6 +1426,106 @@ def test_no_system_packages(requires, backend, targets):
     assert build.system_packages(info(requires, backend), target) is None
 
 
+MESON_FORTRAN = build.BuildInfo((build.Requirement("meson-python"),), "mesonpy", False, False, fortran=True)
+
+
+@pytest.mark.parametrize(
+    ("name", "targets", "command", "needs"),
+    [
+        # scipy's build docs name OpenBLAS and LAPACK, and pkg-config for Meson to find them; nothing in its sdist
+        # proves them (the library comes from a Meson option).
+        (
+            "scipy",
+            LINUX,
+            f"{APT} build-essential gfortran libopenblas-dev liblapack-dev pkg-config",
+            (build.COMPILER, build.FORTRAN, build.BLAS),
+        ),
+        ("SciPy", MUSL, f"{APK} build-base gfortran openblas-dev pkgconf", (build.COMPILER, build.FORTRAN, build.BLAS)),
+        # Not on RHEL: openblas-devel is in CodeReady Linux Builder / PowerTools, which a fresh image doesn't enable.
+        ("scipy", RHEL8, f"{DNF} gcc gcc-c++ make gcc-gfortran", (build.COMPILER, build.FORTRAN)),
+        # numpy builds without BLAS (allow-noblas), and a package LINKS doesn't name gets no library either.
+        ("numpy", LINUX, f"{APT} build-essential gfortran", (build.COMPILER, build.FORTRAN)),
+        ("", LINUX, f"{APT} build-essential gfortran", (build.COMPILER, build.FORTRAN)),
+    ],
+)
+def test_system_packages_blas_for_scipy(name, targets, command, needs):
+    (target,) = targets
+    found = build.system_packages(MESON_FORTRAN, target, Package(name, None))
+    assert found is not None and (found.command, found.needs) == (command, needs)
+    # Where scipy's library isn't named (RHEL), the answer says it's needed all the same.
+    assert found.unnamed == ((build.BLAS,) if name == "scipy" and targets is RHEL8 else ())
+
+
+BOOKWORM = build_targets(["3.11"], ["linux-x86_64"], glibc="2.36")  # Debian 12, whose python3 is 3.11
+TRIXIE = build_targets(["3.13"], ["linux-x86_64"], glibc="2.41")  # Debian 13, python3 3.13
+BULLSEYE = build_targets(["3.11"], ["linux-x86_64"], glibc="2.31")  # Debian 11, and Ubuntu 20.04: two Pythons
+NEEDS_COMPILER = [["setuptools", "cython>=3"], "setuptools.build_meta"]
+
+
+@pytest.mark.parametrize(
+    ("targets", "package", "named", "prebuilt"),
+    [
+        # The distro's own build, where someone named its release, its version is the one checked and its Python
+        # is the one checked.
+        (BOOKWORM, Package("numpy", "1.24.2"), "debian-12", ("python3-numpy", "1.24.2", f"{APT} python3-numpy")),
+        (TRIXIE, Package("lxml", "5.4.0"), "debian-13", ("python3-lxml", "5.4.0", f"{APT} python3-lxml")),
+        # A requirement that accepts it: numpy>=1.20 is satisfied by bookworm's 1.24.2, whatever the newest is.
+        (
+            BOOKWORM,
+            Package("numpy", "2.3.4", spec=">=1.20"),
+            "debian-12",
+            ("python3-numpy", "1.24.2", f"{APT} python3-numpy"),
+        ),
+        # A pin it doesn't accept: bookworm's 1.24.2 can't stand in for numpy 2.3.4.
+        (BOOKWORM, Package("numpy", "2.3.4"), "debian-12", None),
+        # A glibc floor that matches, but nobody named the release (the default glibc is 2.36 too).
+        (BOOKWORM, Package("numpy", "1.24.2"), None, None),
+        # Its Python: python:3.13 images build their own, and apt's package wouldn't reach it.
+        (build_targets(["3.13"], ["linux-x86_64"], glibc="2.36"), Package("numpy", "1.24.2"), "debian-12", None),
+        # Debian 12 has no riscv64 port (#1053).
+        (build_targets(["3.11"], ["linux-riscv64"], glibc="2.36"), Package("numpy", "1.24.2"), "debian-12", None),
+        # A name that doesn't match the target's glibc floor.
+        (BOOKWORM, Package("numpy", "1.24.2"), "ubuntu-22.04", None),
+        # glibc 2.31 is Debian 11 and Ubuntu 20.04, whose Pythons differ: no answer is the same for both.
+        (BULLSEYE, Package("lxml", "4.9.2"), "debian-11", None),
+        # No Alpine release to name: musl 1.2 is Alpine 3.13 and every release since.
+        (MUSL, Package("lxml", "5.4.0"), "debian-12", None),
+        # glibc 2.34 is RHEL 9 and Amazon Linux 2023, which ship different versions.
+        (RHEL9, Package("numpy", "1.20.1"), "debian-12", None),
+        # Not a package the table knows.
+        (BOOKWORM, Package("nowheels", "1.24.2"), "debian-12", None),
+    ],
+)
+def test_prebuilt_package_of_the_distro(targets, package, named, prebuilt):
+    (target,) = targets
+    found = build.system_packages(info(*NEEDS_COMPILER), target, package, named)
+    assert found is not None
+    assert found.prebuilt == prebuilt
+    assert found.prebuilt_release == (named if prebuilt is not None else None)
+
+
+@pytest.mark.parametrize(
+    ("version", "release"),
+    [
+        ("2.36", "debian-12"),
+        ("2.41", "debian-13"),
+        ("2.35", "ubuntu-22.04"),
+        ("2.39", "ubuntu-24.04"),
+        ("2.31", None),  # Debian 11 and Ubuntu 20.04, with different Pythons
+        ("2.34", None),  # RHEL 9 and Amazon Linux 2023
+        ("2.28", None),
+        ("nonsense", None),
+        (None, None),  # nothing passed: DEFAULT_GLIBC is 2.36 too, but names nobody's release
+    ],
+)
+def test_named_release_for_glibc(version, release):
+    assert build.named_release_for_glibc(version) == release
+
+
+def test_no_system_packages_for_scipy_off_linux():
+    assert build.system_packages(MESON_FORTRAN, WINDOWS[0], Package("scipy", None)) is None
+
+
 FIX_TARGETS = ("-p", "3.13", "-t", "linux-x86_64,musl-x86_64,win-amd64", "--color", "never", "--fix")
 CARGO = "it needs at least a Rust toolchain: "
 RUSTUP = "or rustup from https://rustup.rs where the distro's Rust is older than the package needs"
@@ -1433,7 +1543,7 @@ def test_fix_names_the_distro_packages(capsys, tmp_path, fake_pypi, fake_files):
 
     _, out, _ = run(capsys, lock, *FIX_TARGETS, "--build-info")
     lines = out.splitlines()
-    head = next(i for i, line in enumerate(lines) if line.startswith("  nowheels 0.9: no newer release has a wheel"))
+    head = next(i for i, line in enumerate(lines) if line.startswith("  nowheels 0.9: publishes no wheel"))
     assert lines[head + 1 : head + 3] == [
         f"    to build it from source on linux-x86_64, {CARGO}{APT} cargo on Debian or Ubuntu ({HEADERS}; {RUSTUP}); "
         + TOOLS_ONLY,
@@ -1471,6 +1581,123 @@ def test_fix_build_packages_with_a_compiler(capsys, tmp_path, fake_pypi, fake_fi
         "    to build it from source on musl-x86_64, it needs at least a C/C++ compiler: apk add --no-cache "
         f"build-base on Alpine ({HEADERS}); {TOOLS_ONLY}"
     ) in out
+
+
+def test_fix_names_the_distros_own_build(capsys, tmp_path, fake_pypi, fake_files, monkeypatch):
+    """#1035: the distro's package, when its version and Python are the ones checked: Debian 12 ships numpy 1.24.2 for
+    its own python3 3.11, so a lock on exactly that version has a second way out of building from source."""
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "numpy", {"1.24.2": ["numpy-1.24.2.tar.gz"]})
+    pyproject = b'[build-system]\nrequires = ["setuptools", "cython>=3"]\nbuild-backend = "setuptools.build_meta"\n'
+    fake_files.files["numpy-1.24.2.tar.gz"] = sdist(
+        tmp_path, member("numpy-1.24.2/pyproject.toml", pyproject), name="numpy-1.24.2.tar.gz"
+    )
+    (tmp_path / "uv.lock").write_text(
+        'version = 1\nrequires-python = ">=3.11"\n\n[[package]]\nname = "numpy"\nversion = "1.24.2"\n'
+        f'source = {{ registry = "{PYPI}" }}\n'
+        f'sdist = {{ url = "{FILES}/numpy-1.24.2.tar.gz", size = 1 }}\n',
+        encoding="utf-8",
+    )
+    base = ("-p", "3.11", "-t", "linux-x86_64", "--color", "never", "--fix", "--build-info")
+    args = (*base, "--distro", "debian-12")
+    prebuilt = (
+        "Debian 12 also packages 1.24.2, which the requirement accepts, for its own python3 (/usr/bin/python3; a "
+        f"venv or uv environment won't see it): {APT} python3-numpy"
+    )
+
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), *args)
+    assert f"{APT} build-essential on Debian or Ubuntu ({HEADERS}); {TOOLS_ONLY}. {prebuilt}" in out
+
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), *args, "--json")
+    assert json.loads(out)["packages"][0]["fix"]["linux-x86_64"]["build_packages"]["prebuilt"] == {
+        "package": "python3-numpy",
+        "version": "1.24.2",
+        "command": f"{APT} python3-numpy",
+        "release": "debian-12",
+        "python": "/usr/bin/python3",
+    }
+
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), *args, "--markdown")
+    assert f"`{APT} build-essential` on Debian or Ubuntu (and `python3-dev`" in out
+    markdown = (
+        "Debian 12 also packages 1.24.2, which the requirement accepts, for its own python3 (/usr/bin/python3; "
+        f"a venv or uv environment won't see it): `{APT} python3-numpy`"
+    )
+    assert markdown in out
+
+
+def test_fix_names_a_distro_build_only_when_the_release_was_named(capsys, tmp_path, fake_pypi, fake_files, monkeypatch):
+    """The same lock: a matching glibc floor isn't a name, a python: base image isn't either, and a debian: base
+    image is. Debian 12 has no riscv64 port."""
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "numpy", {"1.24.2": ["numpy-1.24.2.tar.gz"]})
+    pyproject = b'[build-system]\nrequires = ["setuptools", "cython>=3"]\nbuild-backend = "setuptools.build_meta"\n'
+    fake_files.files["numpy-1.24.2.tar.gz"] = sdist(
+        tmp_path, member("numpy-1.24.2/pyproject.toml", pyproject), name="numpy-1.24.2.tar.gz"
+    )
+    lock = str(tmp_path / "uv.lock")
+    (tmp_path / "uv.lock").write_text(
+        'version = 1\nrequires-python = ">=3.11"\n\n[[package]]\nname = "numpy"\nversion = "1.24.2"\n'
+        f'source = {{ registry = "{PYPI}" }}\n'
+        f'sdist = {{ url = "{FILES}/numpy-1.24.2.tar.gz", size = 1 }}\n',
+        encoding="utf-8",
+    )
+    base = ("-p", "3.11", "--color", "never", "--fix", "--build-info")
+    line = "Debian 12 also packages 1.24.2, which the requirement accepts, for its own python3"
+    for target, image, flags, named in (
+        ("linux-x86_64", "", (), False),  # a plain check: glibc 2.36 is the default, not a name
+        ("linux-x86_64", "FROM python:3.13-slim\n", ("--glibc", "2.36"), False),  # its Python is in /usr/local
+        ("linux-x86_64", "FROM python:slim-bookworm\n", ("--glibc", "2.36"), False),  # a tag naming no Python too
+        ("linux-x86_64", "FROM ghcr.io/astral-sh/uv:debian\n", ("--glibc", "2.36"), False),
+        ("linux-x86_64", "FROM debian:12\n", (), True),  # the base image is the distro itself
+        ("linux-x86_64", "FROM debian:bookworm-slim\n", (), True),
+        ("linux-x86_64", "", ("--distro", "debian-12"), True),
+        ("linux-x86_64", "", ("--distro", "bookworm"), True),  # a distro alias is still a name
+        ("linux-riscv64", "", ("--distro", "debian-12"), False),
+    ):
+        extra = ()
+        if image:
+            (tmp_path / "Dockerfile").write_text(image, encoding="utf-8")
+            extra = ("--dockerfile", str(tmp_path / "Dockerfile"))
+        args = (*base, "-t", target, *flags, *extra)
+        _, out, _ = run(capsys, lock, *args)
+        assert (line in out) is named, (args, out)
+        _, out, _ = run(capsys, lock, *args, "--json")
+        built = json.loads(out)["packages"][0]["fix"][target]["build_packages"]
+        assert ("prebuilt" in (built or {})) is named, (args, built)
+
+    # A glibc in [tool.wheelgap] isn't a name: `wheelgap init` writes it from a python:* image or a runner.
+    (tmp_path / "pyproject.toml").write_text('[tool.wheelgap]\nglibc = "2.36"\n', encoding="utf-8")
+    _, out, _ = run(capsys, lock, *base, "-t", "linux-x86_64")
+    assert line not in out
+    # A distro there is, without any flag.
+    (tmp_path / "pyproject.toml").write_text('[tool.wheelgap]\ndistro = "debian-12"\n', encoding="utf-8")
+    _, out, _ = run(capsys, lock, *base, "-t", "linux-x86_64")
+    assert line in out
+
+
+def test_fix_says_nothing_of_a_distro_build_it_cannot_vouch_for(capsys, tmp_path, fake_pypi, fake_files, monkeypatch):
+    """The same lock, checked on a Python Debian 12 doesn't have: apt's package would land in another Python, so the
+    line stays out."""
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "numpy", {"1.24.2": ["numpy-1.24.2.tar.gz"]})
+    pyproject = b'[build-system]\nrequires = ["setuptools", "cython>=3"]\nbuild-backend = "setuptools.build_meta"\n'
+    fake_files.files["numpy-1.24.2.tar.gz"] = sdist(
+        tmp_path, member("numpy-1.24.2/pyproject.toml", pyproject), name="numpy-1.24.2.tar.gz"
+    )
+    (tmp_path / "uv.lock").write_text(
+        'version = 1\nrequires-python = ">=3.11"\n\n[[package]]\nname = "numpy"\nversion = "1.24.2"\n'
+        f'source = {{ registry = "{PYPI}" }}\n'
+        f'sdist = {{ url = "{FILES}/numpy-1.24.2.tar.gz", size = 1 }}\n',
+        encoding="utf-8",
+    )
+
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "linux-x86_64", "--fix", "--build-info")
+
+    assert f"{APT} build-essential" in out and "also packages" not in out
 
 
 def test_fix_names_dnf_packages_on_rhel(capsys, tmp_path, fake_pypi, fake_files):
@@ -1832,4 +2059,618 @@ def test_explain_build_lab_wins_over_static_pure_note(capsys, tmp_path, fake_fil
         "--no-cache",
     )
     assert "build lab (2026-11-20, ubuntu-24.04, Python 3.13.1): builds in 12 s as pure Python" in out
-    assert "no compiled-language files in the sdist" not in out
+    # The lab's verdict replaces the --explain line; the table's footnote, in the same words, stays (#686).
+    assert "  no compiled-language files in the sdist" not in out
+    assert "* no compiled-language files in the sdist" in out.splitlines()
+
+
+# The `source*` mark, the summary's count and no_compiled_files (#686 step 2)
+
+PURE_MEMBERS = (member("nowheels-0.9/pkg/__init__.py", b""), member("nowheels-0.9/setup.py", b"setup(name='x')\n"))
+FOOTNOTE = "* no compiled-language files in the sdist"
+
+
+def lab_build(outcome="built", extensions=0):
+    return {
+        "target": "3.13 linux-x86_64",
+        "version": "0.9",
+        "outcome": outcome,
+        "seconds": 12,
+        "wheel": None if outcome != "built" else "cp313-cp313-manylinux_2_17_x86_64" if extensions else "py3-none-any",
+        "extensions": extensions if outcome == "built" else None,
+        "import": "ok" if outcome == "built" else None,
+        "gil": None,
+        "reason": None if outcome == "built" else "compile error",
+        "excerpt": "",
+        "toolchains": [],
+        "runner": "ubuntu-24.04",
+        "python": "3.13.1",
+        "date": "2026-11-20",
+    }
+
+
+def test_pure_sdist_is_marked_in_the_table_summary_json_and_markdown(capsys, tmp_path, fake_files):
+    fake_files.files["nowheels-0.9.tar.gz"] = sdist(tmp_path, *PURE_MEMBERS, name="nowheels-0.9.tar.gz")
+    lock = uv_lock(tmp_path)
+
+    # Without --build-info nothing changes: the flag needs the sdist.
+    for args in ((), ("--explain",)):
+        _, out, _ = run(capsys, lock, *TARGETS, *args)
+        assert "nowheels  0.9      ● source      ● source" in out
+        assert "*" not in out
+        assert "1 of 1 package has gaps: 1 will build from source." in out
+    _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--json")
+    assert "no_compiled_files" not in json.loads(out)["packages"][0]
+    _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--markdown")
+    assert "source\\*" not in out and "compiled-language" not in out
+
+    code, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info")
+    assert code == 1  # `source` stays `source`
+    lines = out.splitlines()
+    head = lines.index("package   version  linux-x86_64  win-amd64")  # the mark widens the columns, as any cell would
+    assert lines[head + 1 : head + 3] == ["nowheels  0.9      ● source*     ● source*", FOOTNOTE]
+    assert out.count(FOOTNOTE) == 1
+    assert "1 of 1 package has gaps: 1 will build from source (with no compiled-language files in the sdist)." in out
+    assert out.count("  no compiled-language files in the sdist") == 1
+
+    _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--json")
+    assert json.loads(out)["packages"][0]["no_compiled_files"] is True
+
+    _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--markdown")
+    assert "| nowheels | 0.9 | ● source\\* | ● source\\* |" in out
+    assert out.count("\\* no compiled-language files in the sdist") == 1
+    assert "1 will build from source (with no compiled-language files in the sdist)." in out
+
+
+def test_an_ignored_target_is_not_marked(capsys, tmp_path, fake_files):
+    fake_files.files["nowheels-0.9.tar.gz"] = sdist(tmp_path, *PURE_MEMBERS, name="nowheels-0.9.tar.gz")
+    _, out, _ = run(capsys, uv_lock(tmp_path), *TARGETS, "--explain", "--build-info", "--ignore", "nowheels:win-amd64")
+    assert "nowheels  0.9      ● source*     ● source (ignored)" in out.splitlines()
+    assert out.count(FOOTNOTE) == 1
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        # Read, and not pure: compiled files, or a backend that may compile.
+        ("compiled", False),
+        ("maturin", False),
+        ("refused", None),  # not a tarball
+        ("missing", None),  # the download fails
+        ("too-big", None),  # over the download cap
+        ("zip", None),
+    ],
+)
+def test_no_mark_unless_the_sdist_was_read_and_is_pure(capsys, tmp_path, fake_files, monkeypatch, data, expected):
+    lock = uv_lock(tmp_path)
+    if data == "compiled":
+        files = [member("nowheels-0.9/pyproject.toml", SETUPTOOLS), member("nowheels-0.9/src/mod.c", b"")]
+        fake_files.files["nowheels-0.9.tar.gz"] = sdist(tmp_path, *files, name="nowheels-0.9.tar.gz")
+    elif data == "maturin":
+        fake_files.files["nowheels-0.9.tar.gz"] = nowheels_sdist(tmp_path)
+    elif data == "refused":
+        fake_files.files["nowheels-0.9.tar.gz"] = b"not a tarball"
+    elif data == "too-big":
+        monkeypatch.setattr(pypi, "SDIST_MAX_BYTES", 64 * 1024)
+        files = [*PURE_MEMBERS, member("nowheels-0.9/pkg/data.txt", os.urandom(256 * 1024))]
+        fake_files.files["nowheels-0.9.tar.gz"] = sdist(tmp_path, *files, name="nowheels-0.9.tar.gz")
+    elif data == "zip":
+        (tmp_path / "uv.lock").write_text(
+            'version = 1\nrequires-python = ">=3.13"\n\n[[package]]\nname = "nowheels"\nversion = "0.9"\n'
+            f'source = {{ registry = "{PYPI}" }}\n'
+            f'sdist = {{ url = "{FILES}/nowheels-0.9.zip", size = 1 }}\n'
+        )
+        fake_files.files["nowheels-0.9.zip"] = b"PK\x05\x06" + b"\x00" * 18
+    _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--no-cache")
+    assert "nowheels  0.9      ● source      ● source" in out
+    assert "*" not in out and "compiled-language" not in out
+    assert fake_files.calls or data == "zip"  # it was looked up (a .zip isn't downloaded)
+    _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--no-cache", "--json")
+    assert json.loads(out)["packages"][0]["no_compiled_files"] is expected
+
+
+@pytest.mark.parametrize(("outcome", "extensions"), [("failed", 0), ("built", 1)])
+def test_a_build_lab_result_against_it_drops_the_mark(capsys, tmp_path, fake_files, tracker, outcome, extensions):
+    fake_files.files["nowheels-0.9.tar.gz"] = sdist(tmp_path, *PURE_MEMBERS, name="nowheels-0.9.tar.gz")
+    tracker.add("nowheels", version="0.9", builds=[lab_build(outcome, extensions)])
+    args = (uv_lock(tmp_path), *TARGETS, "--explain", "--build-info", "--notes", "--no-cache")
+    _, out, _ = run(capsys, *args)
+    assert "build lab" in out
+    assert "*" not in out and "compiled-language" not in out
+    _, out, _ = run(capsys, *args, "--json")
+    assert json.loads(out)["packages"][0]["no_compiled_files"] is False
+
+
+def test_a_pure_build_lab_result_keeps_the_mark(capsys, tmp_path, fake_files, tracker):
+    fake_files.files["nowheels-0.9.tar.gz"] = sdist(tmp_path, *PURE_MEMBERS, name="nowheels-0.9.tar.gz")
+    tracker.add("nowheels", version="0.9", builds=[lab_build()])
+    _, out, _ = run(capsys, uv_lock(tmp_path), *TARGETS, "--explain", "--build-info", "--notes", "--no-cache")
+    assert "builds in 12 s as pure Python" in out
+    assert "nowheels  0.9      ● source*     ● source*" in out
+    assert "no compiled-language files in the sdist" in out  # under win-amd64, which the lab didn't build
+
+
+@pytest.mark.parametrize(
+    ("first", "summary"),
+    [
+        # Every sdist read: the count is exact.
+        ("native", "4 will build from source (2 of them with no compiled-language files in the sdist)."),
+        # One download fails: it may have none too, so the count is a floor.
+        (
+            "missing",
+            "4 will build from source (at least 2 of them with no compiled-language files in the sdist; 1 with no "
+            "answer).",
+        ),
+        # None has none: nothing to say, whatever wasn't read.
+        ("only-native", "4 will build from source."),
+    ],
+)
+def test_the_summary_counts_pure_packages_among_source_builds(capsys, tmp_path, fake_files, first, summary):
+    packages = []
+    for name in ("nowheels", "purea", "pureb", "native"):
+        packages.append(
+            f'[[package]]\nname = "{name}"\nversion = "0.9"\nsource = {{ registry = "{PYPI}" }}\n'
+            f'sdist = {{ url = "{FILES}/{name}-0.9.tar.gz", size = 1 }}\n'
+        )
+        members = [member(f"{name}-0.9/pkg/__init__.py", b""), member(f"{name}-0.9/setup.py", b"setup()\n")]
+        if (
+            name == "native"
+            or (first == "only-native" and name != "nowheels")
+            or (first, name) == ("native", "nowheels")
+        ):
+            # With a [build-system] table, so the answer is false (without one, a compiled sdist gives no answer).
+            members += [member(f"{name}-0.9/pkg/_speedups.c", b""), member(f"{name}-0.9/pyproject.toml", SETUPTOOLS)]
+        fake_files.files[f"{name}-0.9.tar.gz"] = sdist(tmp_path, *members, name=f"{name}-0.9.tar.gz")
+    if first != "native":
+        del fake_files.files["nowheels-0.9.tar.gz"]  # its download fails: not counted, not marked
+    (tmp_path / "uv.lock").write_text('version = 1\nrequires-python = ">=3.13"\n\n' + "\n".join(packages))
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), *TARGETS, "--explain", "--build-info", "--no-cache")
+    assert f"4 of 4 packages have gaps: {summary}" in out
+    marked = sorted(line.split()[0] for line in out.splitlines() if line.endswith("source*"))
+    assert marked == ([] if first == "only-native" else ["purea", "pureb"])
+    assert out.count(FOOTNOTE) == (0 if first == "only-native" else 1)
+
+
+# Fortran compiler detection (Part of #740)
+
+MESON_PYPROJECT = b'[build-system]\nrequires = ["meson-python", "cython"]\nbuild-backend = "mesonpy"\n'
+
+
+@pytest.mark.parametrize(
+    ("members", "expected"),
+    [
+        ([member("pkg-1.0/meson.build", b"project('scipy', 'c', 'cpp', 'cython', 'fortran')\n")], True),
+        ([member("pkg-1.0/meson.build", b"project('pkg', ['c', 'fortran'], version: '1.0')\n")], True),
+        ([member("pkg-1.0/meson.build", b"project('pkg', 'c')\nadd_languages('fortran')\n")], True),
+        ([member("pkg-1.0/meson.build", b"project('pkg', 'c')\nadd_languages('fortran', required: true)\n")], True),
+        ([member("pkg-1.0/meson.build", b"project('pkg', 'c')\nadd_languages('fortran', required: false)\n")], False),
+        (
+            [
+                member(
+                    "pkg-1.0/meson.build",
+                    b"project('pkg', 'c')\nadd_languages('fortran', required: get_option('fortran'))\n",
+                )
+            ],
+            False,
+        ),
+        ([member("pkg-1.0/meson.build", b"project('pkg', 'c') # 'fortran'\n# add_languages('fortran')\n")], False),
+        ([member("pkg-1.0/meson.build", b"project('fortran', 'c')\n")], False),
+        (
+            [
+                member("pkg-1.0/meson.build", b"project('pkg', 'fortran')\n"),
+                member("pkg-1.0/meson.build", b"project('pkg', 'c')\n"),
+            ],
+            False,
+        ),
+        ([member("pkg-1.0/CMakeLists.txt", b"project(foo LANGUAGES C Fortran)\n")], True),
+        ([member("pkg-1.0/CMakeLists.txt", b"project(foo C Fortran)\n")], True),
+        ([member("pkg-1.0/CMakeLists.txt", b"project(foo LANGUAGES C)\nenable_language(Fortran)\n")], True),
+        ([member("pkg-1.0/CMakeLists.txt", b"project(foo LANGUAGES C)\nenable_language(Fortran OPTIONAL)\n")], False),
+        ([member("pkg-1.0/CMakeLists.txt", b"project(fortran LANGUAGES C)\n")], False),
+        (
+            [
+                member(
+                    "pkg-1.0/CMakeLists.txt",
+                    b'project(foo VERSION 1.0 DESCRIPTION "Fortran wrapper" LANGUAGES C)\n',
+                )
+            ],
+            False,
+        ),
+        ([member("pkg-1.0/CMakeLists.txt", b"# enable_language(Fortran)\nproject(foo LANGUAGES C)\n")], False),
+        # Calls inside string literals must not trigger Fortran detection.
+        (
+            [
+                member(
+                    "pkg-1.0/CMakeLists.txt",
+                    b"project(pkg LANGUAGES C)\n"
+                    b'message(STATUS "To build with Fortran, call enable_language(Fortran)")\n',
+                )
+            ],
+            False,
+        ),
+        (
+            [
+                member(
+                    "pkg-1.0/meson.build",
+                    b"project('pkg', 'c')\nmessage(\"use add_languages('fortran') if needed\")\n",
+                )
+            ],
+            False,
+        ),
+        (
+            [
+                member(
+                    "pkg-1.0/meson.build",
+                    b"project('pkg', 'c')\nmsg = '''\nadd_languages('fortran')\n'''\n",
+                )
+            ],
+            False,
+        ),
+        # Conditional calls inside if/endif blocks do not prove Fortran is unconditionally required.
+        (
+            [
+                member(
+                    "pkg-1.0/CMakeLists.txt",
+                    b"project(pkg LANGUAGES C)\nif(ENABLE_FORTRAN)\n  enable_language(Fortran)\nendif()\n",
+                )
+            ],
+            False,
+        ),
+        (
+            [
+                member(
+                    "pkg-1.0/meson.build",
+                    b"project('pkg', 'c')\nif get_option('use_fortran')\n  add_languages('fortran')\nendif\n",
+                )
+            ],
+            False,
+        ),
+        # Top-level call after a closed if/endif block still counts.
+        (
+            [
+                member(
+                    "pkg-1.0/CMakeLists.txt",
+                    b"project(pkg LANGUAGES C)\nif(A)\n  message(STATUS hi)\nendif()\nenable_language(Fortran)\n",
+                )
+            ],
+            True,
+        ),
+        (
+            [
+                member(
+                    "pkg-1.0/meson.build",
+                    b"project('pkg', 'c')\nif cond\n  x = 1\nendif\nadd_languages('fortran')\n",
+                )
+            ],
+            True,
+        ),
+        # CMake bracket comments, bracket arguments, and single quotes (not string delimiters in CMake).
+        (
+            [member("pkg-1.0/CMakeLists.txt", b"project(pkg LANGUAGES C)\n#[[\nenable_language(Fortran)\n]]\n")],
+            False,
+        ),
+        (
+            [
+                member(
+                    "pkg-1.0/CMakeLists.txt",
+                    b"project(pkg LANGUAGES C)\n#[=[\nproject(foo LANGUAGES Fortran)\n]=]\n",
+                )
+            ],
+            False,
+        ),
+        (
+            [
+                member(
+                    "pkg-1.0/CMakeLists.txt",
+                    b"project(pkg LANGUAGES C)\nmessage([=[enable_language(Fortran)]=])\n",
+                )
+            ],
+            False,
+        ),
+        (
+            [
+                member(
+                    "pkg-1.0/CMakeLists.txt",
+                    b"set(a foo'bar) # it's enable_language(Fortran)\nproject(pkg LANGUAGES C)\n",
+                )
+            ],
+            False,
+        ),
+        # CMake multiline double-quoted string with `#` and Meson triple-quoted string with `'`.
+        (
+            [
+                member(
+                    "pkg-1.0/CMakeLists.txt",
+                    b'project(pkg\n  DESCRIPTION "Line 1\n  # Line 2"\n  LANGUAGES Fortran)\n',
+                )
+            ],
+            True,
+        ),
+        (
+            [
+                member(
+                    "pkg-1.0/meson.build", b"project('pkg', 'c', license: '''It's (MIT)''')\nadd_languages('fortran')\n"
+                )
+            ],
+            True,
+        ),
+        # A .f90 file alone (e.g. numpy's f2py tests) does not prove Fortran is required to build.
+        ([member("pkg-1.0/pyproject.toml", SETUPTOOLS), member("pkg-1.0/pkg/test_f2py.f90", b"")], False),
+    ],
+)
+def test_fetch_sdist_build_fortran_detection(tmp_path, fake_files, members, expected):
+    fake_files.files["pkg-1.0.tar.gz"] = sdist(tmp_path, *members)
+    _, _, needs_fortran, _ = pypi.fetch_sdist_build("https://files.example/pkg-1.0.tar.gz")
+    assert needs_fortran is expected
+
+
+@pytest.mark.parametrize(
+    ("requires", "targets", "distro", "command", "needs"),
+    [
+        (
+            ["meson-python", "cython"],
+            MUSL,
+            "Alpine",
+            f"{APK} build-base gfortran",
+            (build.COMPILER, build.FORTRAN),
+        ),
+        (
+            ["meson-python", "cython"],
+            LINUX,
+            "Debian or Ubuntu",
+            f"{APT} build-essential gfortran",
+            (build.COMPILER, build.FORTRAN),
+        ),
+        (
+            ["meson-python", "cython"],
+            RHEL8,
+            "RHEL or Amazon Linux",
+            f"{DNF} gcc gcc-c++ make gcc-gfortran",
+            (build.COMPILER, build.FORTRAN),
+        ),
+        (
+            ["meson-python", "cython"],
+            RHEL9,
+            "RHEL or Amazon Linux",
+            f"{DNF} gcc gcc-c++ make gcc-gfortran",
+            (build.COMPILER, build.FORTRAN),
+        ),
+        (
+            ["scikit-build-core"],
+            LINUX,
+            "Debian or Ubuntu",
+            f"{APT} cmake build-essential gfortran",
+            (build.CMAKE, build.FORTRAN),
+        ),
+        (
+            ["setuptools"],
+            MUSL,
+            "Alpine",
+            f"{APK} build-base gfortran",
+            (build.COMPILER, build.FORTRAN),
+        ),
+        (
+            ["setuptools"],
+            LINUX,
+            "Debian or Ubuntu",
+            f"{APT} build-essential gfortran",
+            (build.COMPILER, build.FORTRAN),
+        ),
+        (
+            ["setuptools"],
+            RHEL8,
+            "RHEL or Amazon Linux",
+            f"{DNF} gcc gcc-c++ make gcc-gfortran",
+            (build.COMPILER, build.FORTRAN),
+        ),
+    ],
+)
+def test_system_packages_with_fortran(requires, targets, distro, command, needs):
+    (target,) = targets
+    bi = build.BuildInfo(tuple(build.Requirement(r) for r in requires), None, False, False, fortran=True)
+    found = build.system_packages(bi, target)
+    assert found is not None
+    assert (found.distro, found.command, found.needs) == (distro, command, needs)
+
+
+@pytest.mark.parametrize("platform", ["win-amd64", "macos-arm64"])
+def test_system_packages_fortran_non_linux_is_none(platform):
+    (target,) = build_targets(["3.13"], [platform])
+    bi = build.BuildInfo((build.Requirement("meson-python"),), "mesonpy", False, False, fortran=True)
+    assert build.system_packages(bi, target) is None
+
+
+def test_describe_with_fortran():
+    bi = build.BuildInfo((build.Requirement("meson-python>=0.15"),), "mesonpy", False, False, fortran=True)
+    assert describe(bi, LINUX) == "at least a C/C++ compiler (meson-python>=0.15), a Fortran compiler"
+    # Even with a pure backend, fortran=True must never claim "no compiler".
+    pure_bi = build.BuildInfo((build.Requirement("flit-core"),), "flit_core.buildapi", False, False, fortran=True)
+    assert describe(pure_bi, LINUX) == "at least a Fortran compiler, flit-core"
+    assert not build.no_compiled_files(
+        build.BuildInfo((), None, False, False, no_compiled_files=True, fortran=True), LINUX
+    )
+
+
+@pytest.mark.parametrize(
+    ("requires", "backend", "fortran", "expected"),
+    [
+        (["maturin>=1,<2"], "maturin", False, [build.RUST]),
+        (["setuptools", "setuptools-rust"], None, False, [build.RUST]),
+        (["scikit-build-core>=0.10", "pybind11"], "scikit_build_core.build", False, [build.CMAKE]),
+        (["meson-python", "Cython>=3"], "mesonpy", False, [build.COMPILER]),
+        (["meson-python", "cython"], "mesonpy", True, [build.COMPILER, build.FORTRAN]),
+        # describe's order, whatever the requirements' order.
+        (["cython", "cmake", "maturin"], None, True, [build.RUST, build.CMAKE, build.COMPILER, build.FORTRAN]),
+        (["flit-core"], "flit_core.buildapi", True, [build.FORTRAN]),  # a pure backend still needs Fortran here
+        (["setuptools>=61", "wheel"], "setuptools.build_meta", False, []),  # nothing proven, not "nothing needed"
+        (["flit_core >=3.2,<4"], "flit_core.buildapi", False, []),  # describe's "no compiler"
+        ([], None, False, []),
+        (["maturin; sys_platform == 'win32'", "setuptools"], None, False, []),  # the marker doesn't hold on Linux
+    ],
+)
+def test_needs_for(requires, backend, fortran, expected):
+    bi = build.BuildInfo(info(requires, backend).requires, backend, False, False, fortran=fortran)
+    assert build.needs_for(bi, LINUX) == expected
+    for need in expected:  # each is named in the text line too
+        assert need in (describe(bi, LINUX) or "")
+
+
+def test_needs_for_reads_requirements_past_the_ones_describe_shows():
+    # Past build.SHOWN requirements, describe says "and N more" to keep the line short. JSON has room: the need
+    # is still named, as --fix's build_packages.needs names it.
+    reqs = [f"plain-{i}" for i in range(build.SHOWN)] + ["maturin"]
+    bi = info(reqs)
+    assert build.needs_for(bi, LINUX) == [build.RUST]
+    assert "Rust" not in (describe(bi, LINUX) or "") and "and 1 more" in (describe(bi, LINUX) or "")
+
+
+def test_cli_build_needs_without_a_build_system_table(capsys, tmp_path, fake_pypi, fake_files):
+    # A setup.py-only sdist: there are no requirements to list, but its meson.build still proves Fortran.
+    data = sdist(
+        tmp_path,
+        member("nowheels-0.9/setup.py", b"setup(ext_modules=[])\n"),
+        member("nowheels-0.9/meson.build", b"project('nowheels', 'c', 'fortran')\n"),
+        name="nowheels-0.9.tar.gz",
+    )
+    fake_files.files["nowheels-0.9.tar.gz"] = data
+    _, out, _ = run(capsys, uv_lock(tmp_path, sha256=sha(data)), *TARGETS, "--explain", "--build-info", "--json")
+    package = json.loads(out)["packages"][0]
+    assert package["build_requires"] is None
+    assert package["build_needs"] == {"linux-x86_64": ["a Fortran compiler"], "win-amd64": ["a Fortran compiler"]}
+
+
+def test_cli_explain_and_fix_with_fortran_sdist(capsys, tmp_path, fake_pypi, fake_files):
+    data = sdist(
+        tmp_path,
+        member("nowheels-0.9/pyproject.toml", MESON_PYPROJECT),
+        member("nowheels-0.9/meson.build", b"project('nowheels', 'c', 'cpp', 'fortran')\n"),
+        name="nowheels-0.9.tar.gz",
+    )
+    fake_files.files["nowheels-0.9.tar.gz"] = data
+    lock = uv_lock(tmp_path, sha256=sha(data))
+
+    _, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info")
+    assert "  build needs: at least a C/C++ compiler (meson-python, cython), a Fortran compiler" in out
+    _, out_json, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--json")
+    needs = ["a C/C++ compiler", "a Fortran compiler"]  # the same as the text line, by source target (#957)
+    assert json.loads(out_json)["packages"][0]["build_needs"] == {"linux-x86_64": needs, "win-amd64": needs}
+
+    # Cached answer round-trips with fortran=True and no further download.
+    fake_files.calls.clear()
+    _, cached, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info")
+    assert fake_files.calls == []
+    assert cached == out
+
+    _, out, _ = run(capsys, lock, *FIX_TARGETS, "--build-info")
+    assert (
+        "    to build it from source on linux-x86_64, it needs at least a C/C++ compiler and a Fortran compiler: "
+        f"{APT} build-essential gfortran on Debian or Ubuntu ({HEADERS}); {TOOLS_ONLY}"
+    ) in out
+    assert (
+        "    to build it from source on musl-x86_64, it needs at least a C/C++ compiler and a Fortran compiler: "
+        f"{APK} build-base gfortran on Alpine ({HEADERS}); {TOOLS_ONLY}"
+    ) in out
+
+    _, out_json, _ = run(capsys, lock, *FIX_TARGETS, "--build-info", "--json")
+    fixes = json.loads(out_json)["packages"][0]["fix"]
+    assert fixes["linux-x86_64"]["build_packages"] == {
+        "distro": "Debian or Ubuntu",
+        "command": f"{APT} build-essential gfortran",
+        "packages": ["build-essential", "gfortran"],
+        "needs": ["a C/C++ compiler", "a Fortran compiler"],
+        "distro_python": ["python3-dev"],
+    }
+    assert fixes["musl-x86_64"]["build_packages"] == {
+        "distro": "Alpine",
+        "command": f"{APK} build-base gfortran",
+        "packages": ["build-base", "gfortran"],
+        "needs": ["a C/C++ compiler", "a Fortran compiler"],
+        "distro_python": ["python3-dev"],
+    }
+    assert fixes["win-amd64"]["build_packages"] is None
+
+    _, out_md, _ = run(capsys, lock, *FIX_TARGETS, "--distro", "rhel-8", "--build-info", "--markdown")
+    assert (
+        "to build it from source on linux-x86_64, it needs at least a C/C++ compiler and a Fortran compiler: "
+        f"`{DNF} gcc gcc-c++ make gcc-gfortran` on RHEL or Amazon Linux "
+        f"(and `python3.13-devel` with the distro's own Python); {TOOLS_ONLY}"
+    ) in out_md
+
+
+def test_fix_names_blas_for_a_package_links_names(capsys, tmp_path, fake_pypi, fake_files, monkeypatch):
+    monkeypatch.setitem(build.LINKS, "nowheels", build.BLAS)  # as for scipy, without a scipy release to serve
+    pyproject = b'[build-system]\nrequires = ["setuptools", "cython>=3"]\nbuild-backend = "setuptools.build_meta"\n'
+    fake_files.files["nowheels-0.9.tar.gz"] = nowheels_sdist(tmp_path, pyproject)
+    lock = uv_lock(tmp_path)
+    blas_too = (
+        "these are build tools and a BLAS/LAPACK library: other libraries the package links against (e.g. libxml2 "
+        "and libxslt for lxml) aren't named"
+    )
+
+    _, out, _ = run(capsys, lock, *FIX_TARGETS, "--build-info")
+    assert (
+        "    to build it from source on linux-x86_64, it needs at least a C/C++ compiler and a BLAS/LAPACK library: "
+        f"{APT} build-essential libopenblas-dev liblapack-dev pkg-config on Debian or Ubuntu ({HEADERS}); {blas_too}"
+    ) in out
+    assert (
+        "    to build it from source on musl-x86_64, it needs at least a C/C++ compiler and a BLAS/LAPACK library: "
+        f"{APK} build-base openblas-dev pkgconf on Alpine ({HEADERS}); {blas_too}"
+    ) in out
+
+    _, out, _ = run(capsys, lock, *FIX_TARGETS, "--build-info", "--json")
+    assert json.loads(out)["packages"][0]["fix"]["musl-x86_64"]["build_packages"] == {
+        "distro": "Alpine",
+        "command": f"{APK} build-base openblas-dev pkgconf",
+        "packages": ["build-base", "openblas-dev", "pkgconf"],
+        "needs": ["a C/C++ compiler", "a BLAS/LAPACK library"],
+        "distro_python": ["python3-dev"],
+    }
+
+    # RHEL gets the compiler only, and the line says the library is needed but not named there, and why.
+    _, out, _ = run(capsys, lock, *FIX_TARGETS, "--distro", "rhel-9", "--build-info")
+    assert (
+        "    to build it from source on linux-x86_64, it needs at least a C/C++ compiler: dnf install -y gcc "
+        "gcc-c++ make on RHEL or Amazon Linux (and python3.13-devel with the distro's own Python); these are build "
+        "tools only: it also needs a BLAS/LAPACK library, which isn't named here because openblas-devel is in "
+        "CodeReady Linux Builder (PowerTools on RHEL 8), which a fresh image doesn't enable; other libraries the "
+        "package links against (e.g. libxml2 and libxslt for lxml) aren't named either"
+    ) in out
+    assert TOOLS_ONLY not in out
+
+
+def test_cache_roundtrip_fortran():
+    answer = {
+        "requires": ["meson-python"],
+        "backend": "mesonpy",
+        "backend_path": False,
+        "build_script": False,
+        "fortran": True,
+    }
+    cache.save_build(PYPI, "scipy", "1.14.0", "a" * 64, answer)
+    loaded = cache.load_build(PYPI, "scipy", "1.14.0", "a" * 64)
+    assert loaded == {"answer": answer}
+    bi = build._info(loaded["answer"])
+    assert bi is not None and bi.fortran is True
+
+
+@pytest.mark.parametrize(
+    "build_file",
+    [
+        member("x-1.0/meson.build", b"project('x', 'c', 'fortran')\n"),
+        member("x-1.0/CMakeLists.txt", b"project(x LANGUAGES C Fortran)\n"),
+    ],
+)
+def test_lookup_finds_fortran_without_a_build_system_table(tmp_path, fake_files, build_file):
+    # A setup.py-only sdist, with no pyproject.toml: the root build file still proves a Fortran compiler.
+    data = x_sdist(tmp_path, member("x-1.0/setup.py", b"setup(ext_modules=[])\n"), build_file)
+    fake_files.files["x-1.0.tar.gz"] = data
+    p = pkg(sha256=sha(data))
+    found = build.lookup(p, LOCK, phase(), write_cache=True)
+    assert found is not None and found.fortran is True and found.has_pyproject is False
+    assert cache.load_build(PYPI, "x", "1.0", sha(data))["answer"]["fortran"] is True
+    calls = len(fake_files.calls)
+    assert build.lookup(p, LOCK, phase(), read_cache=True) == found
+    assert len(fake_files.calls) == calls  # from the cache
+    # --fix names the C compiler with it: f2py's wrappers are C, and Alpine's gfortran doesn't bring musl-dev.
+    packages = build.system_packages(found, MUSL[0])
+    assert packages is not None and packages.command == f"{APK} build-base gfortran"

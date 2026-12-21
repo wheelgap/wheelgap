@@ -4,6 +4,8 @@ Run wheelgap in CI so a dependency bump that drops a platform's wheels fails the
 Always say which Python and platforms you ship to: otherwise the CI runner's own Python is checked. For the pull request
 gate, let the Python come from the project (a `.python-version`, `python` in [`[tool.wheelgap]`](configuration.md), or
 `--dockerfile`), so a pull request that bumps it is checked on the new one; for a plain check, pass `-p` and `-t`.
+Considering a short CI script that matches wheel filenames on PyPI instead? [Why not a short script?](why-not-a-script.md)
+lists the cases where a filename check gives the wrong verdict or upgrade command, each backed by pip or uv, as applicable.
 
 ## Keep builds off
 
@@ -22,9 +24,60 @@ Packages explicitly allowed to build still show as `source` and pass this gate. 
 [GitHub Action](#github-action), put the same thing in `args` (`uv.lock -t linux-x86_64 --fail-on missing`)
 and leave out `compare-to`, so any `missing` package fails, not only a new one.
 
+### With the Action's `lockdown` input {#lockdown}
+
+`lockdown: true` does both halves in one workflow. While the project has no build settings, the run's summary page
+shows the plan `wheelgap lockdown` prints (with `comment: true`, so does a pull request comment), and nothing fails.
+Once the settings are in, the same step is the gate: it fails when a package needs a build the settings refuse, and
+names the `no-binary-package` line (or pip's `--no-binary` lines) that would allow it, keeping the names already
+there. A package with a wheel on some targets and a build on others can't be allowed exactly, since listing it would
+make it build everywhere, so it gets `--fix`'s way out instead (an upgrade, else a gap wheel).
+
+`lockdown` is new in wheelgap 0.20.0, so the workflow below pins that release; it works once 0.20.0 is out.
+
+```yaml
+# .github/workflows/wheelgap-lockdown.yml
+name: wheelgap lockdown
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write  # for the comment only
+jobs:
+  lockdown:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: wheelgap/wheelgap@v0.20.0
+        with:
+          args: uv.lock -p 3.13 -t linux-x86_64,linux-aarch64  # the lockfile first, then the targets you install on
+          lockdown: true
+          comment: true  # the plan, then any build the settings refuse, in one comment edited on later pushes
+```
+
+- `args` starts with the lockfile: a project's `uv.lock`, or a requirements file. A `poetry.lock`, `pdm.lock` or
+  `pylock.toml` is refused: the Action doesn't plan a `poetry.toml`'s lines yet, and the gate can't see the others'
+  settings (`pyproject.toml`'s `[tool.pdm.resolution]`, or the install command). Run `wheelgap lockdown` on them for
+  the plan; for a `poetry.lock`, `wheelgap --fail-on missing` is the gate once the keys are in `poetry.toml`. `args`
+  can't set `--fail-on`, `--exit-zero`, `--json`, `--markdown`, `--lockdown` or `--write`, which the Action sets
+  itself.
+- Without `comment: true`, drop `pull-requests: write`: the job summary has everything.
+- A package wheelgap couldn't look up fails the gate too, as it does with `--fail-on missing`.
+- `lockdown` can't be combined with `dist` or `watch`.
+
+With [`compare-to`](#compare-to) as well, a pull request fails only on a build it adds or a package it makes worse,
+as usual, while the build settings stay the same. A pull request that changes them (turns on `no-build`, or edits
+`no-binary-package`) is checked differently: every build the lockfile needs is checked against its new settings,
+since that's the change that makes an existing build start failing. Each side's settings are read from its own
+`pyproject.toml` or `uv.toml` beside the lockfile; settings the base reads from a parent folder count as a change.
+
 ## GitHub Action
 
-Copy this workflow as it is; it works in public and private repositories:
+**After 0.19.0:** [`wheelgap init`](cli.md#init) writes this workflow for you, with a `[tool.wheelgap]` table of the
+Pythons and platforms your CI and Dockerfiles already name; it shows both and asks first.
+
+Or copy this workflow as it is; it works in public and private repositories:
 
 ```yaml
 # .github/workflows/wheelgap.yml
@@ -41,7 +94,7 @@ jobs:
         with:
           fetch-depth: 0  # the base branch's lockfile is read from git
           persist-credentials: false
-      - uses: wheelgap/wheelgap@v0.18.0
+      - uses: wheelgap/wheelgap@v0.19.0
         with:
           args: uv.lock -t linux-x86_64,linux-aarch64  # Python from .python-version; no such file? add -p 3.13
           compare-to: base  # fail only on gaps this pull request adds or makes worse
@@ -73,7 +126,7 @@ branch too):
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: wheelgap/wheelgap@v0.18.0
+- uses: wheelgap/wheelgap@v0.19.0
   with:
     args: uv.lock -p 3.13 -t linux-x86_64,linux-aarch64
 ```
@@ -85,6 +138,7 @@ The gap table also goes to the run's summary page.
 | --- | --- | --- |
 | `args` | `""` | the arguments passed to wheelgap, as on the [command line](cli.md) |
 | `summary` | `"true"` | also write the gap table to the job summary page (skipped when `args` include `--json`); `"false"` turns it off |
+| `share` | `"true"` | for a public github.com repository, end that summary with a link that reruns the same check on the [repo checker](https://wheelgap.github.io/tracker/check/); see [below](#share) |
 | `compare-to` | `""` | `base`, or a git ref such as `origin/main`, to fail only when the pull request makes the lockfile worse; see [below](#compare-to) |
 | `comment` | `"false"` | with `compare-to`: also post one pull request comment when something got worse, and edit it on later runs |
 | `fix` | `"true"` | with `compare-to`: say how to fix each gap that got worse, as [`--fix`](cli.md#fix) does; `"false"` looks nothing up; see [below](#pr-gate) |
@@ -98,6 +152,149 @@ or not `comment: true` posts it.
 
 The step's result is wheelgap's exit code: [`--fail-on missing`](cli.md#fail-on), [`--ignore`](cli.md#ignore) and
 [`--exit-zero`](cli.md#exit-zero) in `args` work as they do on the command line.
+
+### Workflow status badge
+
+Add the workflow badge to your README, replacing `OWNER`, `REPO`, the workflow filename and the branch
+with your own values:
+
+```markdown
+[![wheelgap](https://github.com/OWNER/REPO/actions/workflows/wheelgap.yml/badge.svg?branch=main)](https://github.com/OWNER/REPO/actions/workflows/wheelgap.yml)
+```
+
+A pull-request-only workflow gives the default-branch badge no status. Keep the
+`pull_request` trigger and add a push to your default branch and a weekly schedule.
+The schedule runs on the default branch and picks up upstream wheel changes even when
+your repository has no new commits:
+
+```yaml
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 6 * * 1'
+```
+
+On a push or scheduled run, check the whole lockfile. `compare-to: base` requires a
+`pull_request` event, and `comment: true` needs a pull request to post to. If you use
+the pull-request gate above in the same workflow, make those inputs conditional:
+
+```yaml
+          compare-to: ${{ github.event_name == 'pull_request' && 'base' || '' }}
+          comment: ${{ github.event_name == 'pull_request' && 'true' || 'false' }}
+```
+
+Keep the checkout history for the PR comparison. The whole-lockfile check only needs
+`contents: read`. If you want PR comments, grant `pull-requests: write` only to the PR
+job, or omit `comment` and use the job summary with read-only permissions.
+
+A passing badge means no gap matched the configured `--fail-on` statuses. A failing
+badge means the check found a gap that trips that setting, or the workflow errored.
+A badge with no status means the workflow has not run on the selected branch.
+
+### Without the Action {#without-the-action}
+
+Use `wheelgap init --no-action --yes` if you want the pull request gate without the wheelgap GitHub Action.
+The workflow still needs GitHub's checkout action. It uses plain shell steps, installs only the verified wheels
+for an exact wheelgap release and its dependency, and compares the pull request's checkout with its base commit.
+If neither side names a target Python, the gate refuses to use the runner's own Python.
+
+The check still fails on new or worse gaps and flags the lockfile in GitHub. Details are in the step log; the
+summary shows the outcome. It does not post or update PR comments, emit package-level annotations, or add the
+Action's suggested fixes. No pull request write permission is needed. Review and update both wheel hashes when
+changing the tool pins.
+
+```yaml
+name: wheelgap
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  wheels:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0  # the base branch's lockfile is read from git
+          persist-credentials: false
+      - name: Install wheelgap
+        shell: bash
+        run: |
+          python3 -I -m venv "$RUNNER_TEMP/wheelgap"
+          "$RUNNER_TEMP/wheelgap/bin/python" -I -m pip --isolated install --index-url https://pypi.org/simple \
+            --require-hashes --only-binary=:all: -r /dev/stdin <<'REQUIREMENTS'
+          wheelgap==0.19.0 --hash=sha256:52b5849d9fd3f30658db4f9a80038b54d73378037cc974c867c64c88f99effbc
+          packaging==26.3 --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
+          REQUIREMENTS
+      - name: Check for new wheel gaps
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          lockfile=uv.lock
+          # The checkout is the pull request merged into its base branch; its first parent is that base, so the
+          # comparison is exactly what merging changes (as the Action's compare-to: base does).
+          parents=($(git cat-file commit HEAD | awk '/^$/ { exit } /^parent / { print $2 }'))
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" || "${#parents[@]}" != 2 \
+                || "${parents[1]}" != "$HEAD_SHA" ]]; then
+            echo "::error::Expected actions/checkout's merge commit of the pull request"
+            echo 'Wheelgap could not find the base commit. See the check log.' >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          old="${parents[0]}:./$lockfile"
+          test ! -e "$old" && test ! -L "$old" \
+            || { echo "::error::A file in the checkout shadows the base lockfile"; exit 2; }
+          report=$(mktemp "$RUNNER_TEMP/wheelgap.XXXXXX")
+          trap 'rm -f "$report"' EXIT
+          result=0
+          "$RUNNER_TEMP/wheelgap/bin/python" -I -m wheelgap.diff "$old" "./$lockfile" --json \
+            > "$report" || result=$?
+          if [[ "$result" == 0 || "$result" == 1 ]]; then
+            "$RUNNER_TEMP/wheelgap/bin/python" -I - "$report" <<'PYTHON' || result=2
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as f:
+              report = json.load(f)
+          if "running_python" in report:
+              sys.exit("Specify a project Python in pyproject.toml, .python-version, or with -p.")
+          print(json.dumps(report, indent=2))
+          PYTHON
+          fi
+          case "$result" in
+            0) echo 'No new or worse wheel gaps.' >> "$GITHUB_STEP_SUMMARY" ;;
+            1) echo '::error file=uv.lock::Wheelgap found new or worse gaps; see the check log.'
+               echo 'New or worse wheel gaps. See the check log.' >> "$GITHUB_STEP_SUMMARY" ;;
+            *) echo '::error::Wheelgap could not compare the lockfiles; see the check log.'
+               echo 'Wheelgap could not compare the lockfiles. See the check log.' >> "$GITHUB_STEP_SUMMARY" ;;
+          esac
+          exit "$result"
+```
+
+This example assumes the generated `[tool.wheelgap]` table or the project's `.python-version` alongside
+the lockfile. If there is no `pyproject.toml`, init writes the selected target settings into the check command.
+
+### Sharing the result {#share}
+
+For a public repository on github.com, the job summary ends with "Share this result:" and a link to the
+[repo checker](https://wheelgap.github.io/tracker/check/) with the same file, Pythons and platforms, so anyone can
+see the result and share its card. The link is built from wheelgap's own `--json` report of the run, so `-p next`,
+`-t all` and aliases are named as the page names them. Set `share: "false"` to leave it out.
+
+The link is only added when the page can rerun exactly this check, and is left out:
+
+- for a private repository, on GitHub Enterprise Server, and on `schedule` events, whose payload doesn't say whether
+  the repository is public;
+- with `compare-to` or `dist`, with `summary: "false"`, and when no report was written;
+- when `args` hold anything but one input and `-p`, `-t`, `--explain` and `--quiet`/`--no-quiet` (so not for
+  `diff`, `--dockerfile`, `--glibc`, `--ignore`, `--no-dev` and the like), or the input's `[tool.wheelgap]` sets
+  anything but `python`, `targets` and `quiet`;
+- when the run read more than one file, the file isn't in a checkout of this same repository, or a Python or
+  platform isn't one the page checks (such as `linux-riscv64` from `-t everything`).
+
+The page checks the repository's default branch, so on a `pull_request` run the link shows the default branch's
+result, not the pull request's.
 
 ### Only fail when a pull request makes things worse {#compare-to}
 
@@ -118,7 +315,7 @@ jobs:
         with:
           fetch-depth: 0  # the base branch's lockfile is read from git
           persist-credentials: false
-      - uses: wheelgap/wheelgap@v0.18.0
+      - uses: wheelgap/wheelgap@v0.19.0
         with:
           args: uv.lock -t linux-x86_64,linux-aarch64,musl-aarch64  # Python from .python-version; no such file? add -p 3.13
           compare-to: base
@@ -129,8 +326,9 @@ jobs:
   `--glibc`, `--musl`, `--macos`, `--distro`, `--ios`, `--android-api` and `--dockerfile`; anything else exits 2. The step exits 1 when something
   got worse and 0 when nothing did, but only when `wheelgap diff`'s exit code and its report agree; anything else, such
   as bad input or a run that printed no report, exits 2.
-- The lockfile must exist on both sides: one the pull request adds exits 2. A requirements file that includes others
-  with `-r` or `-c` exits 2 too, because only the lockfile itself (and the `pyproject.toml` beside it) is read from git.
+- The lockfile must exist on both sides: one the pull request adds exits 2. A requirements file's `-r` and `-c`
+  includes are read from the same git ref on the old side, so a change to one of them is compared too; an include
+  that's a URL or points outside the repository still exits 2.
 - `compare-to: base` needs a `pull_request` event and the commit `actions/checkout` checks out for it by default: the
   merge of the pull request into its base branch. It compares with that merge commit's first parent, the base branch the
   pull request is merged onto, and fetches it if the checkout is shallow (the default). When the
@@ -184,7 +382,7 @@ summary for the comparison, and can comment on the pull request.
 - uses: actions/checkout@v7
   with:
     fetch-depth: 0  # so git can read the base branch's lockfile
-- uses: wheelgap/wheelgap@v0.18.0
+- uses: wheelgap/wheelgap@v0.19.0
   with:
     args: diff origin/${{ github.base_ref }}:uv.lock uv.lock -p 3.13 -t linux-x86_64,linux-aarch64
     summary: "false"
@@ -211,7 +409,7 @@ jobs:
         with:
           fetch-depth: 0  # the base branch's lockfile is read from git
           persist-credentials: false
-      - uses: wheelgap/wheelgap@v0.18.0
+      - uses: wheelgap/wheelgap@v0.19.0
         with:
           args: uv.lock -t linux-x86_64,linux-aarch64,win-arm64  # or: uv.lock --dockerfile Dockerfile
           compare-to: base
@@ -283,7 +481,28 @@ For a pull request that adds `pyyaml==6.0.3` to a `uv.lock`, checked on Python 3
 > - wheelgap doesn't resolve dependencies: the rest of them must allow these releases.
 > - Gap wheels are unofficial: built by wheelgap from the PyPI sdist, not by the package's maintainers ([how to use them](recipes.md#installing-from-the-gap-wheel-index)).
 
-The job summary has the same report, so a run that can't comment still shows it.
+When wheelgap has an exact official upgrade for a gap, the comment also ends with a collapsed
+**Prompt for a coding agent**, to paste into one. For the same `pyyaml==6.0.3`, pinned in a `pyproject.toml` beside a
+`uv.lock` at the root, with `compare-to: base` on a pull request to `main`, it reads:
+
+```text
+Fix the new wheel gaps in uv.lock without changing the Python version or the platforms this project ships to.
+
+1. Upgrade these packages to releases that have wheels for every target:
+   pyyaml on linux-x86_64, pyyaml on win-arm64: In pyproject.toml, change pyyaml==6.0.3 to pyyaml>=6.0.4; then, in the project folder, run uv lock, then uv sync: uv moves each to the newest release your constraints allow, so check that it's at least pyyaml==6.0.4, then run wheelgap again.
+2. Check the result. This should report no new gaps:
+   uvx wheelgap@latest diff origin/main:./uv.lock uv.lock -p 3.15 -t linux-x86_64,win-arm64
+
+Don't pin a package back to an older release, change requires-python, add a package index, or vendor wheels to make a gap go away. If an upgrade won't lock, stop and report the conflict instead.
+```
+
+The check repeats the gate's own `args` (a Dockerfile or libc version too), and compares with `origin/` and the base
+branch's name for `compare-to: base`, or the ref you gave. The prompt has only the upgrades `--fix` gives an exact
+command or requirements pin edit for (`fix_commands` in [`wheelgap diff --fix --json`](diff.md#json)), for packages
+with one official release for all their gaps, whose files, folders and requirements have plain shapes. Anything else,
+such as a requirement to relax, an override or a gap wheel, stays in the Fix column only, and the prompt then asks to
+report the gaps left rather than work around them. It's left out when `args` has an option it can't repeat.
+The job summary has the report and fixes, so a run that can't comment still shows them.
 
 **Package names are attacker-controlled.** A pull request can put any text in its lockfile, so everything the comment
 quotes from it (names, versions, paths, the fix's commands) is escaped into `<code>` and can't add links, @mentions,
@@ -342,7 +561,7 @@ Put [`--fix`](cli.md#fix) in `args` to see which gaps a wheel on wheelgap's
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: wheelgap/wheelgap@v0.18.0
+- uses: wheelgap/wheelgap@v0.19.0
   with:
     args: uv.lock -p 3.14 -t win-arm64 --fix
 ```
@@ -364,6 +583,65 @@ To watch a platform before you support it, put `--advisory` in `args`:
 `args: uv.lock -t linux-x86_64,win-arm64 --advisory win-arm64`. Its gaps show on the summary page, marked as
 advisory, but don't fail the job. See [`--advisory`](cli.md#advisory).
 
+### Watching for a fix {#watch}
+
+A gap you can't fix yet, such as a package with no wheel for the next Python, often gets a fix later: a release with
+the wheel, or a [gap wheel](#fix). `watch: true` checks for one on a schedule and tells you in your own repository: when
+a gap gets a fix it didn't have on the last run, it opens one issue ("wheelgap: 2 gaps now have a fix") that lists
+each gap with its fix and where the fix was found (the release's files on PyPI, or the gap wheel and its sha256),
+never a predicted date. Later runs edit that issue as fixes come and go, and close it when none is left. If you close
+it yourself, it stays closed until a gap gets a fix it didn't have then. It never comments, and opens no more than
+that one issue per lockfile.
+
+Under the fixes, the issue also lists the gaps that still have none where the
+[coverage tracker](https://wheelgap.github.io/tracker/) knows how the wheel stands upstream, with the line
+[`--fix` prints](output.md#upstream-status): nobody has asked yet, an open issue, an open pull request, or merged but
+not released. When one of those moves, the issue is edited in the same quiet way. Those gaps alone never open, reopen
+or close the issue: that stays with the gaps that have a fix. A run that can't read the tracker's feed leaves the
+issue as it is on that account, and keeps the list it had when it edits the issue for a fix. The list gives way to
+the fixes when the issue would be too long for GitHub: it is cut to fewer gaps and "and N more", or left out. (Not in a release yet.)
+
+`watch` and `dry-run` are new in wheelgap 0.20.0, so the workflow below pins that release; it works once
+0.20.0 is out.
+
+```yaml
+# .github/workflows/wheelgap-watch.yml
+name: wheelgap watch
+on:
+  schedule:
+    - cron: "17 6 * * 1"  # Mondays
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Show the issue on the run's summary page instead of opening or editing it
+        type: boolean
+        default: true
+permissions:
+  contents: read
+  issues: write
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: wheelgap/wheelgap@v0.20.0
+        with:
+          args: uv.lock -p 3.15 -t linux-x86_64,linux-aarch64  # the lockfile first, then what you wait on
+          watch: true
+          dry-run: ${{ inputs.dry-run || false }}
+```
+
+- `args` starts with the lockfile, then the Pythons and platforms, as for a plain check. Gaps don't fail the job:
+  the issue is the report. It fails only when it can't check, or can't read or write the issue.
+- Run it from the Actions tab with `dry-run` on first: the run's summary page shows the issue it would open, edit or
+  close, and nothing is written.
+- `issues: write` is the only write permission it needs. A GitHub App's token works too: set `comment-author` to the
+  App's login (`my-app[bot]`), so only that login's issue is read and written.
+- It runs on `schedule`, `workflow_dispatch` and `push` events, not on pull requests, and can't be combined with
+  `compare-to`, `dist` or `lockdown`.
+
 ### Your own workflow steps
 
 Outside the Action, run wheelgap with `pipx run` (installed on GitHub's hosted runners) or `uvx`, and write the
@@ -372,7 +650,7 @@ Markdown report to the summary page:
 ```yaml
 - run: |
     set -o pipefail
-    pipx run --spec wheelgap==0.18.0 wheelgap uv.lock -p 3.13 -t linux-x86_64,linux-aarch64 --markdown | tee -a "$GITHUB_STEP_SUMMARY"
+    pipx run --spec wheelgap==0.19.0 wheelgap uv.lock -p 3.13 -t linux-x86_64,linux-aarch64 --markdown | tee -a "$GITHUB_STEP_SUMMARY"
 ```
 
 ## pre-commit
@@ -380,7 +658,7 @@ Markdown report to the summary page:
 ```yaml
 repos:
   - repo: https://github.com/wheelgap/wheelgap
-    rev: v0.18.0
+    rev: v0.19.0
     hooks:
       - id: wheelgap
 ```
@@ -432,7 +710,7 @@ wheelgap:
         - uv.lock
         - pyproject.toml
   script:
-    - uvx wheelgap@0.18.0 uv.lock -p 3.13 -t linux-x86_64,linux-aarch64 --junit wheelgap-junit.xml
+    - uvx wheelgap@0.19.0 uv.lock -p 3.13 -t linux-x86_64,linux-aarch64 --junit wheelgap-junit.xml
   artifacts:
     when: always
     reports:
@@ -481,7 +759,7 @@ Windows on ARM wheels that every release since 46.0.0 had:
 ```yaml
 - name: Build
   run: uv build
-- uses: wheelgap/wheelgap@v0.18.0
+- uses: wheelgap/wheelgap@v0.19.0
   with:
     dist: dist
     args: -p 3.13 -t win-arm64,linux-aarch64,musl-aarch64

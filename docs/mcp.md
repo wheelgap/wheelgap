@@ -1,8 +1,8 @@
 # Set up wheelgap-mcp in your agent
 
 `wheelgap-mcp` is wheelgap's [MCP](https://modelcontextprotocol.io/) server. It
-runs over stdio and gives an agent nine read-only tools: `check_project`, `check_package`,
-`check_lockfile`, `check_dockerfile`, `check_dist`, `diff_lockfiles`, `explain_install_failure`,
+runs over stdio and gives an agent ten read-only tools: `check_project`, `check_package`,
+`check_lockfile`, `lockdown`, `check_dockerfile`, `check_dist`, `diff_lockfiles`, `explain_install_failure`,
 `suggest_targets` and `list_targets`. Every
 client below starts it with the same command:
 
@@ -20,7 +20,7 @@ too.
 
 ## Tools
 
-All nine are read-only. Package checks look packages up on PyPI, or on a mirror of PyPI's JSON API set with
+All ten are read-only. Package checks look packages up on PyPI, or on a mirror of PyPI's JSON API set with
 `WHEELGAP_INDEX_URL` in the server's environment (not a `/simple` URL).
 Any tool that looks up packages rejects a `/simple` `WHEELGAP_INDEX_URL`
 before making a lookup; before 0.15.0, `check_package`, `explain_install_failure` and `diff_lockfiles`
@@ -43,13 +43,14 @@ the command line. `list_targets` and `suggest_targets` contact nothing. Like whe
   targets return `ok: null` and `passes: null`, not a compatibility verdict:
   so do several Dockerfiles, one that isn't at the root, a Dockerfile that
   can't be read, and CI files that can't be read when CI supplies an axis.
-  Otherwise the answer is the same as `check_lockfile` with `fix: true`;
+  Otherwise the answer is the same as `check_lockfile` with `fix: true`, `share_url` included;
   offline projects keep offline mode and omit network-dependent fixes.
   Confirm CI and Docker image defaults match the intended deployment.
   This checks the selected project input, not every Dockerfile install.
 - `check_package`: one package, the latest release or a given version, on each
   target. `explain: true` adds why each target with a gap can't use its
-  wheels, and `dependencies: true` checks what it installs too. The response's
+  wheels, `dependencies: true` checks what it installs too, and `build_info: true`
+  adds `no_compiled_files`, as `--json --explain --build-info` does. The response's
   `assumes` includes the platform version floors used for the check.
 - `check_lockfile`: the same answer as `wheelgap PATH --json`, `[tool.wheelgap]`
   settings included: the packages with gaps, the ones it skipped (git, path and
@@ -64,7 +65,24 @@ the command line. `list_targets` and `suggest_targets` contact nothing. Like whe
   (the path to it on each gap target) and `direct` (the direct dependencies
   behind it). It's refused where `--deps` is: lockfiles, offline, and another
   index. With `fix: true` it also returns the [gap wheels](#gap-wheels-fix) that fill
-  its gaps, as `--fix` does (`check_dockerfile` takes it too).
+  its gaps, as `--fix` does (`check_dockerfile` takes it too). `share_url` is the
+  [repo checker](https://wheelgap.github.io/tracker/check/) link that reruns the same check, as
+  [`--share`](cli.md#share) prints it, for a public github.com repository whose checked file is the same as on its
+  default branch, and `null` whenever `--share` would print no link (a private or non-GitHub repository, a local
+  change, or a check the page can't repeat, such as one with `glibc`, `extras` or `offline`). Finding out asks
+  `api.github.com` once, without a token, and only when the check could be shared. The tool descriptions tell the
+  agent to offer the link to the user, never to post it itself.
+- `lockdown`: the plan [`wheelgap lockdown PATH --json`](cli.md#lockdown) prints, for a project's `uv.lock` or a
+  requirements file: the settings that stop packages from building from source at install time (uv's `no-build`
+  with `no-binary-package`, or pip's `--only-binary :all:` then `--no-binary` lines), naming only the packages that
+  still have to build. It returns the `lockdown` key of `--lockdown --json` as it is (`complete`, `installer`,
+  `file`, `table`, `shared`, `settings`, `targets`, `allowed`, `split`, `unknown`, `missing`, `direct`, `uncovered`,
+  `narrowed`, and `format` with `format`), plus `path` and `notes`. It takes `check_lockfile`'s arguments except
+  `environment`, `pyodide_lock` and `fix` (it looks up each split package's way out itself unless offline), and
+  `format` (`env` or `dockerfile`, as [`--lockdown-format`](cli.md#lockdown-format)). It never writes: the
+  description tells the agent to apply the settings only when `complete` is true, to tell the user what's missing
+  instead when it isn't, and to ask first when `shared` is true. `wheelgap lockdown --write` applies a plan from a
+  shell. An input that already restricts builds is refused, as on the command line.
 - `check_dockerfile`: the answer of
   `wheelgap PATH --dockerfile DOCKERFILE --json` (`PATH` defaults to the
   Dockerfile's folder), plus the `image` it read (`python`, `platform`,
@@ -113,7 +131,11 @@ the command line. `list_targets` and `suggest_targets` contact nothing. Like whe
   `Preparing metadata` and `pip subprocess to install build dependencies` (since pip 25.3, `installing build dependencies for NAME`) failures count, for the sdist collected last; a version
   pip's lines don't name comes from an exact pin on a `pip install` line in the
   log; and with no version anywhere the latest release is checked, with a `notes`
-  entry saying so, instead of a tool error. Each package that failed to build (at most 50)
+  entry saying so, instead of a tool error. A slow install's log, with no failed build
+  but packages built from source on the way (uv's `Built NAME==VERSION`, pip's `Created wheel for NAME`), is read
+  too, as `--from-log` reads it: those packages are checked, uv's under uv's Requires-Python rule, the reply adds
+  `"built": true` and `from_log_notes` (a `sdist-only` entry for each release that publishes no wheel at all),
+  and `notes` says they built rather than failed. Each package that failed to build (at most 50)
   is checked at the version the log names, as `check_package` does with
   `explain: true`. Pass `python` and `targets` for the machine the install ran
   on: the log doesn't say, so without them the server's Python and the default
@@ -206,6 +228,7 @@ for `check_dist` the nearest folder above the dist folder with a
 | `pyodide_lock` | string | none | Absolute path or https URL of a Pyodide release's `pyodide-lock.json`, so packages that release ships itself count as 'bundled' on pyodide targets for its Python. |
 | `explain` | boolean | `false` | Also return `rejected` (and `via`, always empty for one package) and `issues_url` (the package's issue tracker from PyPI metadata): why each source or missing target can't use the published wheels. |
 | `dependencies` | boolean | `false` | Also check everything the package installs (its dependency tree, resolved from PyPI for each target, as `--deps` does) and return `dependency_gaps`. |
+| `build_info` | boolean | `false` | Also return `no_compiled_files`: download the package's sdist from PyPI (as `--build-info` does) when some target builds from source, and say whether it has no compiled-language files (`true`), has some or may compile (`false`), or has no answer (`null`: no source target, another index, an sdist that couldn't be downloaded or read, was refused, was over a size limit or was a `.zip`, a pass that was unsure, or an sdist with no `[build-system]` table that doesn't plainly have no compiled-language files). |
 
 #### `check_lockfile`
 
@@ -238,6 +261,29 @@ leaving the argument out. Other inputs (requirements files, `Pipfile.lock`, `pyl
 `# /// script` block) refuse these arguments, and unknown names and incompatible combinations (`only_groups` with
 `extras` on a `uv.lock` or `pyproject.toml`, `no_dev` with `groups: ["dev"]`) return the command line's error.
 
+#### `lockdown`
+
+The same arguments as `check_lockfile`, except `environment`, `pyodide_lock` and `fix`, plus `format`:
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `path` | string | required | Absolute path or `file://` URI of the project's `uv.lock` (or its folder) or a requirements file (a relative path is looked for in the client's roots if it shares them, else in the server's working directory). |
+| `python` | string | `[tool.wheelgap] python`, then `.python-version`, else the server's | Target Python version(s), comma-separated, e.g. '3.13' or '3.12,3.14t' (t = free-threaded); 'next' and 'next-t' mean the newest CPython wheelgap knows. |
+| `targets` | array of strings | `[tool.wheelgap] targets`, then `[tool.uv] required-environments`, else the four default platforms | Platforms, e.g. ['linux-aarch64', 'musl-x86_64', 'win-arm64', 'pyodide'], Docker platforms such as 'linux/arm64', or the groups 'all', 'everything' and 'mobile'. `list_targets` gives every name. |
+| `glibc` | string | `[tool.wheelgap] glibc` or `distro`, else `2.36` | glibc version for `linux-*` targets, e.g. '2.28' for a RHEL 8 image. |
+| `musl` | string | `[tool.wheelgap] musl` or `distro`, else `1.2` | musl version for `musl-*` (Alpine) targets. |
+| `macos` | string | `[tool.wheelgap] macos`, else `14.0` | Oldest macOS version to support. |
+| `ios` | string | `[tool.wheelgap] ios`, else `13.0` | Oldest iOS version to support, e.g. '15.0'. |
+| `android_api` | string | `[tool.wheelgap] android-api`, else `24` | Minimum Android API level to support, e.g. '26'. |
+| `offline` | boolean | `[tool.wheelgap] offline`; left out, a lockfile that lists its files is read without the index (not the same as `false`) | `true` uses only files recorded in the lockfile and never contacts the index. `false` (before, the same as leaving it out) rechecks on the index, as `--online` does, and overrides `offline = true` in the project for this call. Omit to use the project's default. `false` asks the index again for every PyPI package in the lockfile (one request each, cache not read); packages the lock says came from another index keep their locked files. |
+| `dependencies` | boolean | `false` | Plan for everything a requirements file installs in turn, resolved from PyPI's metadata as `--deps` does, not only the lines in it (`uncovered` says when that's left out). Refused for a `uv.lock`, offline and another index. |
+| `extras` | array of strings | `[tool.wheelgap] extras`, else every extra of a `uv.lock` or `poetry.lock`, none of a `pyproject.toml` | Install these extras, as `--extra NAME`: a uv or Poetry project extra, or a `pyproject.toml` `[project] optional-dependencies` group. Not for `pdm.lock`. |
+| `all_extras` | boolean | `false` | Install every extra, as `--all-extras` (`uv.lock`, `poetry.lock`, `pyproject.toml`). |
+| `groups` | array of strings | `[tool.wheelgap] groups`, else every group of a lockfile, none of a `pyproject.toml` | Include these dependency groups, as `--group NAME` (`uv.lock`, Poetry 2.x `poetry.lock`, `pdm.lock`, or `pyproject.toml` `[dependency-groups]`). |
+| `only_groups` | array of strings | none | Check only these dependency groups, as `--only-group NAME`: the project's own dependencies are left out unless a group names them. |
+| `no_dev` | boolean | `false` | Leave out the `dev` group, as `--no-dev` (`uv.lock`, Poetry 2.x `poetry.lock`, `pdm.lock`; refused for `pyproject.toml`, where no group is checked unless selected). |
+| `format` | string | settings-file lines | `env` or `dockerfile`: give `settings` as uv's environment variables, as `--lockdown-format` does. Only for a `uv.lock`. |
+
 #### `check_dockerfile`
 
 | Argument | Type | Default | Description |
@@ -246,6 +292,7 @@ leaving the argument out. Other inputs (requirements files, `Pipfile.lock`, `pyl
 | `path` | string | the Dockerfile's folder | Absolute path or `file://` URI of the lockfile or project directory. Not with `inputs: true`. |
 | `inputs` | boolean | `false` | Check the requirements files the Dockerfile's final stage installs with `RUN pip install -r FILE`, instead of a lockfile, as `--dockerfile-inputs` does. |
 | `context` | string | the Dockerfile's folder | With `inputs: true`, absolute path or `file://` URI of the folder the build context starts from, as `--dockerfile-context DIR` (for `docker build -f docker/Dockerfile .`, the folder that `.` is). |
+| `target` | string | the last stage | The stage the build builds, as `docker build --target STAGE` (or `target:` in a compose file) names it, as `--dockerfile-target STAGE`: that stage is read instead of the last one, and nothing after it is. The result's `image` then has its `stage`. |
 | `build_args` | object (string values) | `{}` | The build's `--build-arg` values, e.g. {'PYTHON_VERSION': '3.13'}: each replaces the default of the global ARG it names, as in docker build. |
 | `targets` | array of strings | the image's platform | Platforms to check instead of the image's, e.g. ['linux/arm64'] (with an Alpine image, Docker platforms mean musl). |
 | `fix` | boolean | `false` | Also return `gap_wheels`: the gaps a wheel on wheelgap's [gap wheel index](https://wheelgap.github.io/wheels/) fills, as `--fix` does. One request to wheelgap.github.io that names no package. Also each gap's `fix` (a newer release with the wheel first), with one pypi.org request per gap package from PyPI. See [Gap wheels](#gap-wheels-fix). |
@@ -324,7 +371,9 @@ No arguments.
 - `gap_wheel_about`: the page on how the wheels are built and checked;
 - each entry of `gaps` gets `fix`, by target (labelled like `results`): its way out, as
   [`packages[].fix`](output.md#fix) of `--json --fix`: `upgrade` (a newer release has the wheel, with `version` and
-  `how`) first, then `gap_wheel`, else `none` with a `reason`; and `fix_summary` counts them.
+  `how`) first, then `gap_wheel`, else `none` with a `reason` and, when the tracker knows it, `upstream`:
+  [where the wheel stands upstream](output.md#upstream-status), with the sentence to pass on in `text`; and
+  `fix_summary` counts them.
   `fix_commands` carries the same structured upgrade advice as the CLI, with full Python and platform labels in
   `targets` and `expect`. Entries without `command` require manual action; verify the expected versions before
   running subsequent steps. See [JSON output](output.md#fix).
@@ -474,6 +523,182 @@ Windows, double the backslashes in JSON: `"C:\\Users\\you\\.local\\bin\\uvx.exe"
 `~/Library/Logs/Claude` (macOS), `%APPDATA%\Claude\logs` (Windows) or
 `~/.config/Claude/logs` (Linux). Docs:
 [Connect to local MCP servers](https://modelcontextprotocol.io/docs/develop/connect-local-servers).
+
+## Goose
+
+Run `goose info` to find your `config.yaml` (usually
+`~/.config/goose/config.yaml` on Linux and macOS, `%APPDATA%\Block\goose\config\config.yaml` on Windows). Add `wheelgap` under
+`extensions:`; if that section already exists, keep your other extensions.
+
+```yaml
+extensions:
+  wheelgap:
+    name: wheelgap
+    type: stdio
+    cmd: uvx
+    args: ["--from", "wheelgap", "wheelgap-mcp"]
+    enabled: true
+```
+
+Start a new Goose session and ask it to call the wheelgap `list_targets` tool.
+It should return supported platform names and version defaults without a
+package lookup. If Goose can't find `uvx`, use the absolute path to the
+executable in `cmd`. Docs: [Goose extensions](https://goose-docs.ai/docs/getting-started/using-extensions/).
+
+## Gemini CLI
+
+From wheelgap 0.20.0, install it as a Gemini CLI extension:
+
+```bash
+gemini extensions install https://github.com/wheelgap/wheelgap
+```
+
+Gemini CLI installs an extension from the repository's latest release, and 0.19.0 doesn't have the extension
+file yet, so until 0.20.0 is out, use the `settings.json` snippet below.
+
+That adds the MCP server (started with `uvx --from wheelgap wheelgap-mcp`) and a short context file telling
+Gemini when to call it. Restart Gemini CLI and run `/mcp` to see the wheelgap tools listed. To add only the
+server instead, put it under `mcpServers` in `~/.gemini/settings.json` (or a project's `.gemini/settings.json`):
+
+```json
+{
+  "mcpServers": {
+    "wheelgap": {
+      "command": "uvx",
+      "args": ["--from", "wheelgap", "wheelgap-mcp"]
+    }
+  }
+}
+```
+
+Docs: [Gemini CLI extensions](https://geminicli.com/docs/extensions/).
+
+## Zed
+
+Open **Settings** > **AI** > **MCP Servers**, click **Add Server** and choose
+**Add Local Server**, or run `zed: open settings file` and add `wheelgap` under
+`context_servers` (keep any servers already there):
+
+```json
+{
+  "context_servers": {
+    "wheelgap": {
+      "command": "uvx",
+      "args": ["--from", "wheelgap", "wheelgap-mcp"],
+      "env": {}
+    }
+  }
+}
+```
+
+Back in **Settings** > **AI** > **MCP Servers**, the dot next to `wheelgap`
+turns green ("Server is active") once it has started. Docs:
+[Zed MCP](https://zed.dev/docs/ai/mcp).
+
+## Windsurf (Devin Desktop)
+
+Windsurf is now called Devin Desktop. Its MCP servers live in
+`~/.config/devin/mcp_config.json` (`%APPDATA%\devin\mcp_config.json` on Windows)
+for every project, or in `.devin/mcp_config.json` in a project to share them with
+your team:
+
+```json
+{
+  "mcpServers": {
+    "wheelgap": {
+      "command": "uvx",
+      "args": ["--from", "wheelgap", "wheelgap-mcp"]
+    }
+  }
+}
+```
+
+Then open **Customize** > **MCPs** in the Agents window and refresh the
+**This computer** list to see `wheelgap`. Docs:
+[Devin Desktop MCP](https://docs.devin.ai/desktop/cascade/mcp) and its
+[config format](https://docs.devin.ai/cli/extensibility/mcp/configuration).
+
+## Cline
+
+In the Cline extension, click the **MCP Servers** icon at the top of the Cline
+panel, open the **Configure** tab and click **Configure MCP Servers**. That
+opens `cline_mcp_settings.json`; add `wheelgap` under `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "wheelgap": {
+      "command": "uvx",
+      "args": ["--from", "wheelgap", "wheelgap-mcp"],
+      "disabled": false
+    }
+  }
+}
+```
+
+With the Cline CLI, one command does it (its file is
+`~/.cline/data/settings/cline_mcp_settings.json`, or whatever
+`CLINE_MCP_SETTINGS_PATH` names):
+
+```bash
+cline mcp add wheelgap --yes -- uvx --from wheelgap wheelgap-mcp
+```
+
+`cline mcp` then lists the configured servers and whether each is enabled. Docs:
+[Cline MCP configuration](https://docs.cline.bot/mcp/configuring-mcp-servers).
+
+## JetBrains AI Assistant and Junie
+
+**AI Assistant:** open **Settings** > **Tools** > **AI Assistant** > **Model
+Context Protocol (MCP)**, click **Add**, choose **STDIO** and paste:
+
+```json
+{
+  "mcpServers": {
+    "wheelgap": {
+      "command": "uvx",
+      "args": ["--from", "wheelgap", "wheelgap-mcp"]
+    }
+  }
+}
+```
+
+Choose whether it's for every project or only this one, click **OK**, then
+**Apply** to start it. The **Status** column shows whether it connected, and
+clicking the status icon lists its tools.
+
+**Junie:** put the same JSON in `.junie/mcp/mcp.json` at the project root to
+share it with your team, or in `~/.junie/mcp/mcp.json` to have it in every
+project. Run `/mcp` in Junie: `wheelgap` should show as **Active**, and
+`/mcp wheelgap` lists its tools.
+
+Docs: [AI Assistant MCP](https://www.jetbrains.com/help/ai-assistant/mcp.html)
+and [Junie MCP](https://junie.jetbrains.com/docs/junie-cli-mcp-configuration.html).
+
+## Amp
+
+```bash
+amp mcp add wheelgap -- uvx --from wheelgap wheelgap-mcp
+```
+
+Or add it under `amp.mcpServers` in `~/.config/amp/settings.json` (every
+project) or `.amp/settings.json` (this project):
+
+```json
+{
+  "amp.mcpServers": {
+    "wheelgap": {
+      "command": "uvx",
+      "args": ["--from", "wheelgap", "wheelgap-mcp"]
+    }
+  }
+}
+```
+
+Amp won't run a server from a project's `.amp/settings.json` until you approve
+it: the CLI asks the first time, `amp mcp doctor` shows `awaiting approval`
+until then, and `amp mcp approve wheelgap` approves it. Docs:
+[Amp MCP](https://ampcode.com/docs/customize/mcp).
 
 ## Try it
 

@@ -530,6 +530,31 @@ def test_suggest_applies_uvs_exclude_newer_cutoff():
     assert later.found == {linux: "2.0"} and later.beyond == {}
 
 
+def test_suggest_keeps_the_requires_python_of_the_files_uv_sees():
+    # #1038: --fix reads the named release's Requires-Python, of its live files within uv's exclude-newer, to keep the
+    # older Pythons of a uv.lock that the release leaves out.
+    from datetime import UTC, datetime
+
+    (linux,) = build_targets(["3.15"], ["linux-x86_64"])
+    lin = "cp315-cp315-manylinux_2_17_x86_64"
+    releases = {
+        "1.0": [_at("1.0", "cp314-cp314-manylinux_2_17_x86_64", "2024-01-01T00:00:00Z")],
+        "2.0": [
+            {**_at("2.0", lin, "2024-08-10T00:00:00Z"), "requires_python": ">=3.11"},
+            {**_at("2.0", "cp310-cp310-manylinux_2_17_x86_64", "2024-08-10T00:00:00Z"), "yanked": True},
+            _at("2.0", "py3-none-any", "2024-08-20T00:00:00Z"),  # declares none
+        ],
+    }
+    assert suggest.suggest(releases, "1.0", [linux]).requires_python == {linux: (">=3.11", None)}
+    within = suggest.suggest(releases, "1.0", [linux], cutoff=datetime(2024, 8, 15, tzinfo=UTC))
+    assert within.found == {linux: "2.0"} and within.requires_python == {linux: (">=3.11",)}
+    # Past the cutoff, which must move past its last file: all of them.
+    beyond = suggest.suggest(releases, "1.0", [linux], cutoff=datetime(2024, 8, 1, tzinfo=UTC))
+    assert beyond.beyond and beyond.requires_python == {linux: (">=3.11", None)}
+    # Not part of what a suggestion is.
+    assert within == suggest.Suggestion({linux: "2.0"}, cutoff=datetime(2024, 8, 15, tzinfo=UTC))
+
+
 def test_suggest_with_a_cutoff_skips_a_release_of_unknown_age():
     from datetime import UTC, datetime
 

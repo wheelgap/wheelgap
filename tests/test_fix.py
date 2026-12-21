@@ -20,6 +20,7 @@ INDEX = "https://wheelgap.github.io/wheels/simple/"
 DOWNLOAD = "https://github.com/wheelgap/wheels/releases/download/gap-wheels/"
 FT_WHEEL = "nowheels-0.9-cp314-cp314t-win_arm64.whl"
 NOWHEELS = ["nowheels==0.9", "-p", "3.14t", "-t", "win-arm64"]
+SDIST_ONLY = "publishes no wheel for any Python or platform, only its sdist (every install builds it)"
 NOTHING_FITS = "wheelgap: note: --fix: no wheel on the gap wheel list fetched at "
 UNREADABLE = "wheelgap: note: couldn't read the gap wheel list, so --fix suggests no gap wheels"
 FIX_HINT = (
@@ -536,7 +537,7 @@ def test_unreadable_list_is_a_note_with_the_same_exit_code(capsys, fake_pypi, ga
     code, out, err = run(capsys, *NOWHEELS, "--fix")
     assert code == code_plain == 1
     assert out == without_fix_hint(out_plain) + (
-        f"\n{summary(1, 0, 0, 1)}\n\nNo fix yet:\n  nowheels 0.9: no newer release has a wheel for win-arm64\n"
+        f"\n{summary(1, 0, 0, 1)}\n\nNo fix yet:\n  nowheels 0.9: {SDIST_ONLY}\n"
     )
     assert UNREADABLE in err and NOTHING_FITS not in err
     _, out, err = run(capsys, *NOWHEELS, "--fix", "-q")
@@ -1501,14 +1502,115 @@ def test_fix_names_same_named_inputs_by_their_paths(capsys, fake_pypi, gap_wheel
     args = [*inputs, "-p", "3.14t", "-t", "win-arm64", "--fix"]
     _, out, _ = run(capsys, *args)
     assert f" · {shown[0]} + {shown[1]} · " in out
-    assert f"In {shown[0]}, change the pins to fixme==1.3.\n" in out
-    assert f"In {shown[2]}, change the pins to fixme==1.3.\n" in out
+    # One line names both (#868); --json's `how` stays each input's own.
+    assert f"In {shown[0]} and {shown[2]}, change the pins to fixme==1.3.\n" in out
     _, data, _ = gap_wheels_json(capsys, *args)
     assert data["sources"] == shown[:2]  # the same key, a more precise value
     assert [p["fix"]["win-arm64"]["how"] for p in data["packages"]] == [
         f"In {shown[0]}, change the pins to fixme==1.3.",
         f"In {shown[2]}, change the pins to fixme==1.3.",
     ]
+
+
+@pytest.mark.parametrize(
+    ("hashed", "how"),
+    [
+        (False, "In a/requirements.txt and b/requirements.txt, change the pins to fixme==1.3."),
+        (
+            True,
+            "a/requirements.txt and b/requirements.txt pin hashes, so instead of editing the pins to fixme==1.3, "
+            "regenerate each: pip-compile --upgrade-package fixme==1.3, or uv pip compile --upgrade-package "
+            "fixme==1.3 with the options you made it with.",
+        ),
+    ],
+)
+def test_fix_lists_and_counts_a_package_two_inputs_pin_once(
+    capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch, hashed, how
+):
+    # #868: a package pinned at the same version in two inputs was counted twice ("2 can be fixed" for one line), and
+    # each file got its own copy of the same line. It's one gap and one line naming both files now.
+    monkeypatch.chdir(tmp_path)
+    hashes = f" --hash=sha256:{'cd' * 32}" if hashed else ""
+    for folder, text in {"a": f"fixme==1.0{hashes}\nnowheels==0.9{hashes}\n", "b": f"fixme==1.0{hashes}\n"}.items():
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "requirements.txt").write_text(text, encoding="utf-8")
+    args = ["a/requirements.txt", "b/requirements.txt", "-p", "3.14t", "-t", "win-arm64", "--fix"]
+    _, out, _ = run(capsys, *args)
+    assert f"\n{summary(2, 1, 0, 1, packages=2)}\n" in out
+    assert out.count(" -> 1.3: ") == 1 and out.count("fixme==1.3") == (3 if hashed else 1)
+    assert f"\n{how}\n" in out
+    _, out, _ = run(capsys, *args, "--markdown")
+    assert f"\n{summary(2, 1, 0, 1, packages=2)}\n" in out
+    assert out.count("- `fixme 1.0 -> 1.3`: win-arm64\n") == 1
+    assert "`a/requirements.txt` and `b/requirements.txt`" in out
+    _, data, _ = gap_wheels_json(capsys, *args)
+    # --json is unchanged: each input keeps its own entry, and fix_summary counts those entries.
+    assert data["fix_summary"]["gaps"] == 3
+    assert [(p["name"], p["fix"]["win-arm64"]["kind"]) for p in data["packages"]] == [
+        ("fixme", "upgrade"),
+        ("fixme", "upgrade"),
+        ("nowheels", "none"),
+    ]
+
+
+def test_fix_keeps_one_line_per_file_when_their_pins_differ(capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch):
+    # #868: only the same line is merged; a file with more to change keeps its own line, and each names its file.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.txt").write_text("fixme==1.0\n", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("fixme==1.0\n", encoding="utf-8")
+    (tmp_path / "c.txt").write_text("fixme==1.0\nlaggard==1.0\n", encoding="utf-8")
+    (tmp_path / "d.txt").write_text("FixMe==1.0\n", encoding="utf-8")  # the same package, however it's spelt
+    _, out, _ = run(capsys, "a.txt", "b.txt", "c.txt", "d.txt", "-p", "3.14t", "-t", "win-arm64", "--fix")
+    assert f"\n{summary(2, 2, 0, 0, packages=2)}\n" in out
+    assert "\n  fixme 1.0 -> 1.3: win-arm64\n  laggard 1.0 -> 1.3: win-arm64\nIn " in out
+    assert "\nIn a.txt and b.txt, change the pins to fixme==1.3.\n" in out
+    assert "\nIn c.txt, change the pins to fixme==1.3, laggard==1.3.\n" in out
+    assert "\nIn d.txt, change the pins to FixMe==1.3.\n" in out
+
+
+def test_fix_counts_a_gap_wheel_per_spelling_as_it_lists_them(capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch):
+    # #868 review: the gap wheel list keeps each spelling of a name apart (each gets its own hash hint), so the
+    # summary counts them apart too.
+    monkeypatch.chdir(tmp_path)
+    gap_wheels.add("nowheels", "0.9", FT_WHEEL, target="3.14t win-arm64")
+    for folder, name in {"a": "NoWheels", "b": "nowheels"}.items():
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "requirements.txt").write_text(f"{name}==0.9\n", encoding="utf-8")
+    _, out, _ = run(capsys, "a/requirements.txt", "b/requirements.txt", "-p", "3.14t", "-t", "win-arm64", "--fix")
+    assert "\n  NoWheels 0.9: win-arm64\n  nowheels 0.9: win-arm64\n" in out
+    assert f"\n{summary(2, 0, 2, 0)}\n" in out
+
+
+def test_fix_says_a_shared_include_line_once(capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch):
+    # #868 review: input a has a -c constraint that holds laggard back, so it keeps its own lines, which name the -r
+    # include both inputs share; b's shared line for that include is the same line, said once.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "common.txt").write_text("fixme==1.0\n", encoding="utf-8")
+    (tmp_path / "c.txt").write_text("laggard<1.3\n", encoding="utf-8")
+    for folder, text in {
+        "a": "-c ../c.txt\n-r ../common.txt\nlaggard==1.0\n",
+        "b": "-r ../common.txt\n",
+    }.items():
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "requirements.txt").write_text(text, encoding="utf-8")
+    _, out, _ = run(capsys, "a/requirements.txt", "b/requirements.txt", "-p", "3.14t", "-t", "win-arm64", "--fix")
+    assert out.count("change the pins to fixme==1.3.") == 1
+
+
+def test_fix_counts_an_upgrade_once_per_line_when_each_file_has_a_note(
+    capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch
+):
+    # #868: two files that pin the same release but each hold it within their own -c constraint get an upgrade line
+    # each (the note names the file), so the summary counts both, as listed.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "constraints.txt").write_text("fixme<2\n", encoding="utf-8")
+    for folder in ("a", "b"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "requirements.txt").write_text("-c ../constraints.txt\nfixme==1.0\n", encoding="utf-8")
+    args = ["a/requirements.txt", "b/requirements.txt", "-p", "3.14t", "-t", "win-arm64", "--fix"]
+    _, out, _ = run(capsys, *args)
+    assert out.count(" -> 1.3: win-arm64") == 2
+    assert f"\n{summary(2, 2, 0, 0)}\n" in out
 
 
 @pytest.mark.parametrize(
@@ -1532,9 +1634,9 @@ def test_fix_names_an_included_file_that_shares_a_label_with_an_input(
     inputs = [str(tmp_path / "a" / "requirements.txt"), str(tmp_path / "b" / "req.txt")]
     args = [*inputs, "-p", "3.14t", "-t", "win-arm64", "--fix"]
     _, out, _ = run(capsys, *args)
-    assert f"In {shown[0]}, change the pins to fixme==1.3.\n" in out
-    assert f"In {shown[2]}, change the pins to fixme==1.3.\n" in out
-    assert out.count("change the pins to fixme==1.3.\n") == 2
+    # #872: the two files need the same change, so they share one line that names both of them.
+    assert f"In {shown[0]} and {shown[2]}, change the pins to fixme==1.3.\n" in out
+    assert out.count("change the pins to fixme==1.3.\n") == 1
     _, data, _ = gap_wheels_json(capsys, *args)
     assert data["sources"] == shown[:2]
     assert [p["fix"]["win-arm64"]["how"] for p in data["packages"]] == [
@@ -1933,6 +2035,191 @@ def test_fix_relaxed_changes_only_the_specifier(written, shown):
     assert fix.relaxed(written, "0.30.0") == shown
 
 
+PANDAS = "manylinux_2_17_x86_64.manylinux2014_x86_64"
+
+
+def pandas_project(tmp_path, monkeypatch, requires_python=">=3.10,<3.15", settings="", new_requires=">=3.11"):
+    """#1038's example: a uv project that requires pandas>=2.1.1,<3, locked at 2.3.3, which has no cp315 wheel; 3.0.6
+    has one, and requires Python >=3.11. `settings`: the project's [tool.uv] table, if any."""
+
+    def files(version, pythons, requires):
+        names = [f"pandas-{version}-cp{p}-cp{p}-{PANDAS}.whl" for p in pythons] + [f"pandas-{version}.tar.gz"]
+        return [{"filename": name, "requires_python": requires} for name in names]
+
+    old = files("2.3.3", ["310", "311", "312", "313", "314"], ">=3.9")
+    new = files("3.0.6", ["311", "312", "313", "314", "315"], new_requires)
+    monkeypatch.setitem(FAKE_INDEX, "pandas", {"2.3.3": old, "3.0.6": new})
+    tool = f"\n[tool.uv]\n{settings}\n" if settings else ""
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "app"\nversion = "0"\nrequires-python = "{requires_python}"\n'
+        f'dependencies = ["pandas>=2.1.1,<3"]\n{tool}',
+        encoding="utf-8",
+    )
+    wheels = ", ".join(f'{{ url = "https://files.example/{f["filename"]}" }}' for f in old[:-1])
+    (tmp_path / "uv.lock").write_text(
+        f'version = 1\nrequires-python = "{requires_python.replace(",", ", ")}"\n\n'
+        '[[package]]\nname = "app"\nversion = "0"\nsource = { editable = "." }\n'
+        'dependencies = [{ name = "pandas" }]\n\n'
+        '[package.metadata]\nrequires-dist = [{ name = "pandas", specifier = ">=2.1.1,<3" }]\n\n'
+        '[[package]]\nname = "pandas"\nversion = "2.3.3"\nsource = { registry = "https://pypi.org/simple" }\n'
+        f'sdist = {{ url = "https://files.example/pandas-2.3.3.tar.gz" }}\nwheels = [{wheels}]\n',
+        encoding="utf-8",
+    )
+    return [str(tmp_path / "uv.lock"), "-p", "3.15", "-t", "linux-x86_64", "--fix"]
+
+
+@pytest.mark.parametrize(
+    ("requires_python", "new", "options"),
+    [
+        # #1038: pandas>=3.0.6 left Python 3.10 no release, and the lock unsatisfiable. With the cap lifted, uv locks
+        # 2.3.3 for 3.10 and 3.x from 3.11 on, but only with --upgrade-package: the lock's 2.3.3 still satisfies it.
+        (">=3.10,<3.15", "pandas>=2.1.1,<4", " --upgrade-package pandas"),
+        (">=3.11,<3.15", "pandas>=3.0.6", ""),  # it leaves no Python of the lock out: the lower bound rises, as before
+    ],
+)
+def test_fix_lifts_the_cap_when_the_release_leaves_out_an_older_python_of_the_lock(
+    capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch, requires_python, new, options
+):
+    args = pandas_project(tmp_path, monkeypatch, requires_python)
+    _, out, _ = run(capsys, *args)
+    how = (
+        f"In {tmp_path / 'pyproject.toml'}, change pandas>=2.1.1,<3 to {new}; then, in {tmp_path}, run "
+        f"uv lock{options}, then uv sync: uv moves each to the newest release your constraints allow, so check that "
+        "it's at least pandas==3.0.6, then run wheelgap again."
+    )
+    assert f"{how}\n" in out
+    _, data, _ = gap_wheels_json(capsys, *args)
+    cell = data["packages"][0]["fix"]["linux-x86_64"]
+    assert cell["how"] == how
+    assert cell["edits"] == [{"file": str(tmp_path / "pyproject.toml"), "from": "pandas>=2.1.1,<3", "to": new}]
+    (step,) = data["fix_commands"]
+    assert step["command"] == ["uv", "lock", *options.split()]
+    assert step["edits"] == [
+        {"file": str(tmp_path / "pyproject.toml"), "from": "pandas>=2.1.1,<3", "to": new, "script": False}
+    ]
+    assert step["expect"] == [{"package": "pandas", "at_least": "3.0.6", "targets": ["linux-x86_64"]}]
+
+
+@pytest.mark.parametrize(
+    ("lock_floor", "suggested"),
+    [
+        (">=3.11", "pandas>=2.1.1,<4"),
+        (">=3.11.1", "pandas>=3.0.6"),
+        # uv's floor for these two is Excluded(3.11), which it orders below Included(3.11.1): the cap lift is safe
+        (">=3.11,!=3.11.0", "pandas>=2.1.1,<4"),
+        (">3.11.0", "pandas>=2.1.1,<4"),
+    ],
+)
+def test_fix_uses_the_uv_locks_first_patch(capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch, lock_floor, suggested):
+    args = pandas_project(tmp_path, monkeypatch, lock_floor, new_requires=">=3.11.1")
+    _, data, _ = gap_wheels_json(capsys, *args)
+    assert data["packages"][0]["fix"]["linux-x86_64"]["edits"][0]["to"] == suggested
+
+
+def test_fix_lifts_the_cap_in_a_pep_723_script_lock(capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch):
+    args = pandas_project(tmp_path, monkeypatch, ">=3.11", new_requires=">=3.11.1")
+    script = tmp_path / "tool.py"
+    script.write_text(
+        '# /// script\n# requires-python = ">=3.11"\n# dependencies = ["pandas>=2.1.1,<3"]\n# ///\n',
+        encoding="utf-8",
+    )
+    lock = tmp_path / "tool.py.lock"
+    original = (tmp_path / "uv.lock").read_text(encoding="utf-8")
+    marker = '[[package]]\nname = "pandas"'
+    lock.write_text(
+        original.split("[[package]]", 1)[0]
+        + '[manifest]\nrequirements = [{ name = "pandas", specifier = ">=2.1.1,<3" }]\n\n'
+        + marker
+        + original.split(marker, 1)[1],
+        encoding="utf-8",
+    )
+    _, data, _ = gap_wheels_json(capsys, str(lock), *args[1:])
+    (step,) = data["fix_commands"]
+    assert step["edits"] == [
+        {"file": str(script), "from": "pandas>=2.1.1,<3", "to": "pandas>=2.1.1,<4", "script": True}
+    ]
+    assert step["command"] == ["uv", "lock", "--script", str(script), "--upgrade-package", "pandas"]
+
+
+def test_fix_lifts_a_zero_major_cap_to_one():
+    assert fix.lifted("foo>=0.5,<0.6", "0.9.0") == "foo>=0.5,<1"
+
+
+def test_one_landing_keeps_the_replacement_releases_python_metadata(monkeypatch):
+    targets = build_targets(["3.13", "3.14"], ["win-arm64"])
+    row = Row(Package("x", "1"), dict.fromkeys(targets, Status.SOURCE))
+    source = Source("uv.lock", kind="uv", requires_python=">=3.13")
+    initial = fix.Cell(row, targets[0], source, fix.UPGRADE, "2", requires_python=(">=3.12",))
+    landed = fix.Cell(row, targets[1], source, fix.UPGRADE, "3", requires_python=(None, ">=3.13.1"))
+    otherwise = fix.Cell(row, targets[1], source, fix.NONE)
+    parents = fix.UvParents()
+    monkeypatch.setattr(parents, "has_wheel", lambda *_: True)
+    first, second = fix._one_landing([initial, landed], {id(landed): otherwise}, parents)
+    assert first.version == second.version == "3"
+    assert first.requires_python == second.requires_python == (None, ">=3.13.1")
+    assert fix._leaves_out_floor(first)
+
+
+@pytest.mark.parametrize(
+    "settings", ['fork-strategy = "fewest"', 'resolution = "lowest-direct"', 'prerelease = "allow"']
+)
+def test_fix_says_to_split_the_requirement_when_uv_may_not_fork_for_the_release(
+    capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch, settings
+):
+    # #1038: with these settings, uv may keep one release for every Python (or the lowest), so a lifted cap may leave
+    # the lock as it is, and no edit is named: a requirement per Python range gets the release in for the newer ones.
+    args = pandas_project(tmp_path, monkeypatch, settings=settings)
+    _, out, _ = run(capsys, *args)
+    assert (
+        "Relax pandas>=2.1.1,<3 where the project requires it, so it allows pandas==3.0.6 (pandas==3.0.6 leaves out "
+        "Python 3.10, which the lock covers: split its requirement with a python_version marker, so Python 3.10 "
+        f"keeps an older release); then, in {tmp_path}, run uv lock --upgrade-package pandas --refresh-package app, "
+        "then uv sync: "
+    ) in out
+    assert "change pandas" not in out
+    _, data, _ = gap_wheels_json(capsys, *args)
+    assert data["packages"][0]["fix"]["linux-x86_64"]["edits"] is None
+    (step,) = data["fix_commands"]
+    assert "command" not in step and step["reason"]
+
+
+@pytest.mark.parametrize(
+    ("written", "shown"),
+    [
+        ("pandas>=2.1.1,<3", "pandas>=2.1.1,<4"),
+        ("pandas<3,>=2.1.1", "pandas<4,>=2.1.1"),  # the new cap goes where the old one was
+        ("pandas<=2.3.3", "pandas<4"),
+        # A pin becomes its lower bound, capped the same way.
+        ("pandas == 2.3.3", "pandas>=2.3.3,<4"),
+        ("pandas~=2.3", "pandas>=2.3,<4"),
+        ("pandas==2.*", "pandas>=2,<4"),
+        ("pandas==2.3.3,<3", "pandas>=2.3.3,<4"),
+        # Only the specifier changes: the name's spelling, extras, spacing before the marker and the marker stay.
+        (
+            "Pandas[pyarrow] >= 2.1.1, < 3 ; python_version >= '3.10'",
+            "Pandas[pyarrow]>=2.1.1,<4 ; python_version >= '3.10'",
+        ),
+        ("pandas (>=2.1.1,<3)", "pandas>=2.1.1,<4"),
+        # Every older release it allows stays allowed, so an exclusion below the release stays; one of it goes.
+        ("pandas>=2.1.1,!=2.2.0,<3", "pandas>=2.1.1,!=2.2.0,<4"),
+        ("pandas>=2.1.1,!=3.0.6", "pandas>=2.1.1"),
+        ("pandas>=2.1.1,!=3.0.*,<3", "pandas>=2.1.1,<4"),
+        ("pandas>=2.1.1,<3,<=3.5", "pandas>=2.1.1,<=3.5"),  # still capped: no cap of its own
+        ("pandas>3.1", None),  # a lower bound leaves it out
+        ("pandas===2.3.3", None),
+        ("not a requirement", None),
+        ("pandas @ https://example.com/pandas.tar.gz", None),
+    ],
+)
+def test_fix_lifted_keeps_every_older_release_allowed(written, shown):
+    assert fix.lifted(written, "3.0.6") == shown
+
+
+def test_fix_lifted_leaves_a_pre_release_out():
+    # Only a specifier that names a pre-release lets uv pick one by default, and <4 names none.
+    assert fix.lifted("pandas>=2.1.1,<3", "3.0.0rc1") is None
+
+
 def test_fix_quotes_the_requirement_as_the_file_writes_it(capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch):
     # #862 review: asyncpg[sa]==0.29.0 was quoted as asyncpg==0.29.0, which isn't in the file, and replaced by
     # asyncpg>=0.30.0, which drops the extra (lxml[html_clean] lost lxml-html-clean); spaces broke a find-and-replace.
@@ -2107,6 +2394,28 @@ def test_fix_private_package_gets_no_upgrade_lookup(capsys, fake_pypi, gap_wheel
         "Newer releases of fixme weren't looked up: wheelgap can't tell they come from PyPI, so their names stay "
         "private (see how-it-works.md#pypi-origin).\n"
     ) in out
+
+
+@pytest.mark.parametrize(
+    ("entry", "looked_up"),
+    [
+        # pdm lock --static-urls: the files are PyPI's own, so the name may go to pypi.org (#702).
+        ('{url = "https://files.pythonhosted.org/packages/aa/bb/fixme-1.0.tar.gz", hash = "sha256:00"}', True),
+        ('{url = "https://pkgs.example.com/files/fixme-1.0.tar.gz", hash = "sha256:00"}', False),
+        ('{file = "fixme-1.0.tar.gz", hash = "sha256:00"}', False),  # PDM's default: a name and nothing else
+    ],
+)
+def test_fix_pdm_lock_upgrade_lookup_by_its_file_urls(capsys, fake_pypi, gap_wheels, tmp_path, entry, looked_up):
+    (tmp_path / "pdm.lock").write_text(
+        '[metadata]\ngroups = ["default"]\nstrategy = ["cross_platform", "static_urls"]\n\n'
+        f'[[package]]\nname = "fixme"\nversion = "1.0"\nrequires_python = ">=3.9"\nfiles = [{entry}]\n',
+        encoding="utf-8",
+    )
+    code, out, _ = run(capsys, str(tmp_path / "pdm.lock"), "-p", "3.14t", "-t", "win-arm64", "--fix")
+    assert code == 1
+    assert bool([url for url in fake_pypi if url.endswith("/fixme/json")]) is looked_up
+    assert ("Run pdm update fixme for pdm.lock" in out) is looked_up
+    assert ("Newer releases of fixme weren't looked up" in out) is not looked_up
 
 
 def test_fix_with_another_index_makes_no_upgrade_lookup(capsys, fake_pypi, fake_simple, gap_wheels):
@@ -2875,6 +3184,29 @@ def child_on_pypi(monkeypatch, meta):
                 meta.files.setdefault(f["filename"] + ".metadata", metadata(name="childpkg", version=v))
 
 
+def test_diff_fix_uv_lock_held_back_by_locked_parent(capsys, fake_pypi, meta, gap_wheels, tmp_path, monkeypatch):
+    # `wheelgap diff --fix` reads a locked parent's hold the way `wheelgap uv.lock --fix` does: pydantic 2.10.0 pins
+    # pydantic-core==2.27.0, so `uv lock --upgrade-package pydantic-core` moves nothing, and neither the fix nor the
+    # Action's agent prompt (fix_commands) may say to run it.
+    from wheelgap.diff import main as diff_main
+
+    monkeypatch.setitem(FAKE_INDEX, "childpkg", CHILD_RELEASES)
+    meta.files[PARENT_WHEEL + ".metadata"] = metadata("childpkg==1.0")
+    (tmp_path / "old").mkdir()
+    old, new = tmp_path / "old" / "uv.lock", tmp_path / "uv.lock"
+    old.write_text(
+        held_lock(app_deps="[]", app_requires="[]").split('\n[[package]]\nname = "parentpkg"')[0], encoding="utf-8"
+    )
+    new.write_text(held_lock(), encoding="utf-8")
+    assert diff_main([str(old), str(new), "-p", "3.13", "-t", "win-arm64", "--fix", "--json"]) == 1
+    data = json.loads(capsys.readouterr().out)
+    (child,) = [e for e in data["new"] if e["name"] == "childpkg"]
+    fixed = child["targets"]["win-arm64"]["fix"]
+    assert (fixed["kind"], fixed["reason"]) == ("none", "held_back")
+    assert fixed["held_by"] == [{"package": "parentpkg", "requires": "childpkg==1.0"}] and fixed["newer"] == "2.0"
+    assert not [c for c in data["fix_commands"] if "childpkg" in c["packages"] and c.get("command")]
+
+
 def test_fix_uv_lock_held_back_by_locked_parent(capsys, fake_pypi, meta, gap_wheels, tmp_path, monkeypatch):
     # A locked parent's exact pin on a transitive dependency rules out upgrading that child (#840): read from the
     # METADATA of the parent's own wheel on files.pythonhosted.org, never from PyPI's JSON.
@@ -2898,6 +3230,8 @@ def test_fix_uv_lock_held_back_by_locked_parent(capsys, fake_pypi, meta, gap_whe
         "reason": "held_back",
         "abi3_only": False,
         "build_packages": None,
+        "newer": "2.0",
+        "held_by": [{"package": "parentpkg", "requires": "childpkg==1.0"}],
     }
 
 
@@ -3355,6 +3689,10 @@ def test_fix_uv_lock_held_back_parent_newest_release_decides(
         # leaves out 3.12, which the lock covers: uv forks the lock by Python, and wheelgap doesn't follow a fork
         (">=3.12", ">=3.13", True),
         (">=3.13", ">=3.13", False),
+        # #1042: the lock's floor is its first patch (3.12.0), not a late one, so >=3.12.1 leaves it out
+        (">=3.12", ">=3.12.1", True),
+        (">=3.12.1", ">=3.12.1", False),
+        (">3.12.0", ">=3.12.1", True),  # uv reads the exclusive floor as below 3.12.1
     ],
 )
 def test_fix_uv_lock_held_back_parent_new_release_python(
@@ -4068,3 +4406,149 @@ def test_fix_uv_lock_held_back_on_one_python_lands_for_all(
         assert fixes["3.13 win-arm64"]["version"] == "2.0"
         assert fixes["3.14 win-arm64"]["kind"] == "none" and fixes["3.14 win-arm64"]["reason"] == "held_back"
         assert step["command"] == ["uv", "lock", "--upgrade-package", "childpkg"]
+
+
+def test_a_release_with_only_an_sdist_says_so(capsys, fake_pypi):
+    # #1065: no other Python or platform helps either, so the line names none; a package with wheels for other
+    # targets (fastlib, winonly) keeps "no newer release has a wheel for ...".
+    args = ["nowheels==0.9", "fastlib==2.0.0", "winonly==311", "-p", "3.14", "-t", "win-arm64", "-t", "linux-x86_64"]
+    _, out, _ = run(capsys, *args, "--fix")
+    assert f"  nowheels 0.9: {SDIST_ONLY}\n" in out
+    assert "nowheels 0.9: no newer release" not in out
+    assert "  fastlib 2.0.0: no newer release has a wheel for win-arm64, linux-x86_64\n" in out
+    assert "  winonly 311: no newer release has a wheel for win-arm64, linux-x86_64\n" in out
+
+    code, data, _ = gap_wheels_json(capsys, *args, "--fix")
+    fixes = {p["name"]: p["fix"] for p in data["packages"] if "fix" in p}
+    assert {t: c["reason"] for t, c in fixes["nowheels"].items()} == {
+        "win-arm64": "sdist_only",
+        "linux-x86_64": "sdist_only",
+    }
+    assert {c["reason"] for c in fixes["fastlib"].values()} == {"no_newer_release"}
+    assert {c["reason"] for c in fixes["winonly"].values()} == {"no_newer_release"}
+    assert data["fix_summary"]["none"] == 6  # still counted as no fix
+
+
+def test_a_row_another_target_can_fix_keeps_the_usual_line(capsys, fake_pypi, gap_wheels):
+    # #1065: nowheels publishes only an sdist, but a gap wheel fills 3.14t, so "no Python or platform helps" would be
+    # wrong: the unfixed target is named as usual.
+    gap_wheels.add("nowheels", "0.9", "nowheels-0.9-cp314-cp314t-win_arm64.whl", sha256="cd" * 32)
+    _, out, _ = run(capsys, *NOWHEELS, "-p", "3.14", "--fix")
+    assert "  nowheels 0.9: no newer release has a wheel for 3.14 win-arm64\n" in out
+    assert SDIST_ONLY not in out
+
+
+# A release whose every file is ruled out only by Requires-Python (#1077).
+
+CAPPED = ["capped==1.0", "-p", "3.15", "-t", "linux-x86_64"]
+CAP_CELL = "missing (Requires-Python <3.15 leaves out 3.15)"
+CAP_REASON = "the release's Requires-Python (<3.15) leaves out Python 3.15"
+
+
+def test_fix_names_the_requires_python_cap_instead_of_a_missing_wheel(capsys, fake_pypi):
+    code, out, _ = run(capsys, *CAPPED, "--fix")
+    assert code == 1
+    assert f"  capped 1.0: {CAP_REASON}\n" in out
+    assert "ask for a wheel" not in out
+    assert CAP_CELL in out
+
+
+def test_fix_json_gives_the_python_excluded_reason(capsys, fake_pypi):
+    code, out, _ = run(capsys, *CAPPED, "--fix", "--json")
+    assert code == 1
+    data = json.loads(out)
+    _assert_matches_output_schema(data)
+    (pkg,) = data["packages"]
+    (fix_cell,) = pkg["fix"].values()
+    assert fix_cell["kind"] == "none"
+    assert fix_cell["reason"] == "python_excluded"
+    assert fix_cell["requires_python"] == "<3.15"
+
+
+def test_a_newer_release_that_admits_the_python_still_wins(capsys, fake_pypi):
+    code, out, _ = run(capsys, "cappednew==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix", "--json")
+    assert code == 1  # the checked release still has a gap; the upgrade is the fix
+    data = json.loads(out)
+    (pkg,) = data["packages"]
+    (fix_cell,) = pkg["fix"].values()
+    assert fix_cell["kind"] == "upgrade"
+    _, text, _ = run(capsys, "cappednew==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix")
+    assert "No fix yet" not in text
+
+
+def test_a_release_where_only_some_files_are_capped_keeps_the_current_behaviour(capsys, fake_pypi):
+    _, text, _ = run(capsys, "cappedpartial==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix")
+    assert "Requires-Python" not in text
+    code, out, _ = run(capsys, "cappedpartial==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix", "--json")
+    data = json.loads(out)
+    (pkg,) = data["packages"]
+    (fix_cell,) = pkg["fix"].values()
+    assert fix_cell["reason"] == "no_newer_release"
+
+
+def test_a_cap_on_wheels_that_dont_fit_the_target_still_asks_for_a_wheel(capsys, fake_pypi):
+    code, out, _ = run(capsys, "cappedcp39==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix", "--json")
+    (pkg,) = json.loads(out)["packages"]
+    (fix_cell,) = pkg["fix"].values()
+    assert fix_cell["reason"] == "no_newer_release"
+    _, text, _ = run(capsys, "cappedcp39==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix")
+    assert "Requires-Python" not in text
+
+
+def test_a_capped_sdist_names_the_cap_not_the_sdist(capsys, fake_pypi):
+    code, out, _ = run(capsys, "cappedsdist==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix")
+    assert code == 1
+    assert f"  cappedsdist 1.0: {CAP_REASON}\n" in out
+    assert SDIST_ONLY not in out
+
+
+def _bare(tmp_path, *names):
+    reqs = tmp_path / "requirements.txt"
+    reqs.write_text("".join(f"{n}\n" for n in names), encoding="utf-8")
+    return str(reqs)
+
+
+def _cells(out):
+    """Each target's cell, across the rows a package gets when its Pythons resolve apart (as a pin does)."""
+    return {t: s for p in json.loads(out)["packages"] for t, s in p["results"].items() if s != "n/a"}
+
+
+@pytest.mark.parametrize("pythons", ["3.15", "3.14,3.15"])
+def test_an_unpinned_capped_sdist_is_missing_not_source(capsys, fake_pypi, tmp_path, pythons):
+    # pip refuses every file of the release there, the sdist included, so it doesn't build it either (#1080).
+    code, out, _ = run(capsys, _bare(tmp_path, "cappedsdist"), "-p", pythons, "-t", "linux-x86_64", "--json")
+    if "," in pythons:
+        assert _cells(out) == {"3.14 linux-x86_64": "source", "3.15 linux-x86_64": "missing"}
+    else:
+        assert _cells(out) == {"linux-x86_64": "missing"}
+    assert code == 1
+
+
+def test_an_unpinned_capped_release_gets_the_python_excluded_fix_reason(capsys, fake_pypi, tmp_path):
+    reqs = _bare(tmp_path, "capped")
+    code, out, _ = run(capsys, reqs, "-p", "3.14,3.15", "-t", "linux-x86_64", "--json")
+    assert _cells(out) == {"3.14 linux-x86_64": "wheel", "3.15 linux-x86_64": "missing"}
+    assert code == 1
+    _, out, _ = run(capsys, reqs, "-p", "3.15", "-t", "linux-x86_64", "--fix", "--json")
+    (pkg,) = json.loads(out)["packages"]
+    (fix_cell,) = pkg["fix"].values()
+    assert fix_cell["reason"] == "python_excluded"
+    _, text, _ = run(capsys, reqs, "-p", "3.15", "-t", "linux-x86_64", "--fix")
+    assert "  capped 2.0: the release's Requires-Python (<3.15) leaves out Python 3.15" in text
+
+
+def test_an_unpinned_package_whose_latest_admits_every_python_is_unchanged(capsys, fake_pypi, tmp_path):
+    # The usual case is still resolved once for all Pythons: a newer release that admits them all wins.
+    code, out, _ = run(capsys, _bare(tmp_path, "cappednew"), "-p", "3.14,3.15", "-t", "linux-x86_64", "--json")
+    (pkg,) = json.loads(out)["packages"]
+    assert pkg["version"] == "2.0"
+    assert set(pkg["results"].values()) == {"wheel"}
+    assert code == 0
+
+
+def test_a_range_where_every_release_is_capped_names_the_cause(capsys, fake_pypi, tmp_path):
+    reqs = tmp_path / "requirements.txt"
+    reqs.write_text("capped>=1.0,<3\n", encoding="utf-8")
+    code, out, err = run(capsys, str(reqs), "-p", "3.15", "-t", "linux-x86_64", "--fix")
+    assert "could not check capped: every release matching <3,>=1.0 requires Python <3.15" in err + out
+    assert "no release matches" not in err + out

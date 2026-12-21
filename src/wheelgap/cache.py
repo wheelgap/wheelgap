@@ -23,9 +23,13 @@ from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
+from packaging.utils import canonicalize_name
+
 MAX_AGE = 24 * 60 * 60  # seconds: new wheels for an existing release show up within a day
 GAP_WHEELS_MAX_AGE = 60 * 60  # seconds: new gap wheels are published often, but an hour avoids CI stampedes
+UPSTREAM_STATUS_MAX_AGE = 6 * 60 * 60  # seconds: the tracker rebuilds the feed nightly
 GAP_WHEELS_RECHECK_AGE = 5 * 60  # seconds: don't re-fetch an empty-fill cached list fetched minutes ago
+UPSTREAM_STATUS_RETRY_AGE = 5 * 60  # seconds: don't ask again for an upstream status feed that just failed
 PRUNE_EVERY = 24 * 60 * 60  # seconds between two prunes of expired entries
 # The only files prune() and clear() ever delete: entries (_path's names) and leftovers of an interrupted save.
 _ENTRY = re.compile(r"[0-9a-f]{64}\.json", re.ASCII)
@@ -201,11 +205,12 @@ _BUILD_FIELDS: dict[str, type | tuple[type, ...]] = {
 _BUILD_OPTIONAL: dict[str, type | tuple[type, ...]] = {
     "has_pyproject": bool,
     "no_compiled_files": (bool, type(None)),
+    "fortran": bool,
 }
 
 
 def _build_key(index: str, sha256: str) -> str:
-    return f"build-v2 {sha256} {index}"
+    return f"build-v3 {sha256} {index}"
 
 
 def load_build(index: str, name: str, version: str, sha256: str) -> dict | None:
@@ -252,6 +257,64 @@ def save_gap_wheels(url: str, doc: dict) -> None:
     """Store the gap wheel list read from `url`, once gapwheels.parse has accepted it (a failed fetch saves nothing,
     so it never replaces the last good list)."""
     _save(f"gap-wheels-v1 {url}", "list", "schema-1", "document", doc)
+
+
+def load_upstream_status(url: str, max_age: float | None = None) -> dict | None:
+    """--fix: the upstream status feed read from `url` (pypi.UPSTREAM_STATUS_URL), or None for a miss.
+    upstream.parse checks it again."""
+    age = UPSTREAM_STATUS_MAX_AGE if max_age is None else max_age
+    doc = _load(f"upstream-status-v1 {url}", "feed", "schema-1", "document", max_age=age)
+    return doc if isinstance(doc, dict) and doc.get("schema") == 1 and isinstance(doc.get("packages"), dict) else None
+
+
+def save_upstream_status(url: str, doc: dict) -> None:
+    """Store the upstream status feed read from `url`, once upstream.parse has accepted it (a failed fetch saves
+    nothing, so it never replaces the last good feed)."""
+    _save(f"upstream-status-v1 {url}", "feed", "schema-1", "document", doc)
+
+
+def _upstream_status_failed_key(url: str) -> str:
+    return f"upstream-status-failed-v1 {url}"
+
+
+def upstream_status_failed_recently(url: str) -> bool:
+    """--fix: whether a fetch of the upstream status feed at `url` failed less than UPSTREAM_STATUS_RETRY_AGE ago, so
+    repeated runs on one machine don't each wait for a feed that isn't there (#1055)."""
+    failed = _load(_upstream_status_failed_key(url), "feed", "schema-1", "failed", max_age=UPSTREAM_STATUS_RETRY_AGE)
+    return failed is True
+
+
+def save_upstream_status_failure(url: str) -> None:
+    """Remember that the upstream status feed at `url` couldn't be fetched (see upstream_status_failed_recently)."""
+    _save(_upstream_status_failed_key(url), "feed", "schema-1", "failed", True)
+
+
+def load_pytorch_names(index: str, max_age: float = MAX_AGE) -> frozenset[str] | None:
+    """#958: the canonical names the PyTorch index at `index` serves (see pytorch.py), or None: not cached, older
+    than max_age, unreadable, or not a non-empty list of names (pytorch._parse never accepts an empty listing)."""
+    names = _load(f"pytorch-names-v2 {index}", "list", "names", "names", max_age=max_age)
+    if isinstance(names, list) and names and all(isinstance(name, str) for name in names):
+        return frozenset(canonicalize_name(name) for name in names)
+    return None
+
+
+def save_pytorch_names(index: str, names: list[str]) -> None:
+    """Store the names the PyTorch index serves, once pytorch._parse has accepted the listing (a failed fetch
+    saves nothing, so it never replaces the last good list)."""
+    _save(f"pytorch-names-v2 {index}", "list", "names", "names", names)
+
+
+def load_tracker_packages(url: str) -> list[str] | None:
+    """Cached tracker package index from `url`, or None on miss/expiry."""
+    doc = _load(f"tracker-packages-v1 {url}", "list", "schema-1", "packages")
+    if isinstance(doc, list) and all(isinstance(x, str) for x in doc):
+        return doc
+    return None
+
+
+def save_tracker_packages(url: str, names: list[str]) -> None:
+    """Cache the tracker package index read from `url` for 24 hours."""
+    _save(f"tracker-packages-v1 {url}", "list", "schema-1", "packages", names)
 
 
 def load_notes(source: str, name: str) -> list | None:

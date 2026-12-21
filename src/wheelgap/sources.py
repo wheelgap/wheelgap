@@ -10,7 +10,8 @@ import shlex
 import subprocess
 import tomllib
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from fnmatch import fnmatchcase
@@ -32,7 +33,7 @@ from packaging.version import InvalidVersion, Version
 from . import cutoff as cutoffs
 from .cutoff import describe, is_duration, parse_cutoff
 from .logsafe import looks_like_token, redact, redact_url
-from .targets import PLATFORMS
+from .targets import PLATFORMS, python_check_version
 
 if TYPE_CHECKING:
     from .targets import Target
@@ -104,11 +105,16 @@ class Package:
     # Not compared: it's filtered by each Python's Requires-Python, and two Pythons that pick the same release with
     # the same files are one row (pypi._resolve_pythons) whatever older releases they could fall back to.
     older_files: list[str] | None = field(default=None, repr=False, compare=False)
+    # The input package keeps per-Python fallback data when equal picked releases share a report row.
+    older_files_by_python: dict[str, list[str] | None] = field(default_factory=dict, repr=False, compare=False)
     # uv.lock / pylock.toml: the sdist's URL and sha256, as the lock records them (for --build-info).
     sdist_url: str | None = None
     sdist_sha256: str | None = None
     # This run found the package on pypi.org's JSON API (pypi.fill), so its name is public there.
     found_on_pypi: bool = False
+    # Every file the lock records is a URL on PyPI's file host that names this release (pdm.lock with `static_urls`),
+    # so the release is PyPI's and its name public there, whichever index listed it (pypi_file_urls).
+    pypi_files: bool = False
     # `files` are only some of the release's files (pixi.lock records the one it picked per platform), so the
     # package is looked up on its index anyway, and skipped as a private index if it can't be.
     partial_files: bool = False
@@ -147,6 +153,9 @@ class Package:
     project_urls: dict[str, str] | None = None
     home_page: str | None = None
     exclude_newer: datetime | None = field(default=None, repr=False, compare=False)
+    # A date cutoff uv reads in a time zone wheelgap doesn't know (a Dockerfile's build): exclude_newer is the earliest
+    # it can be, and this the latest. A file uploaded between them makes the package unknown (cutoff.zone_window).
+    exclude_newer_until: datetime | None = field(default=None, repr=False, compare=False)
     # Requirements files: the line's sha384 and sha512 `--hash` values (`sha512:<hex>`), which no index digest can be
     # matched against. Beside sha256 ones, they make a target with no fitting listed file `unknown` (check.check).
     other_hashes: frozenset[str] = frozenset()
@@ -246,6 +255,8 @@ class Source:
     # and wheels (see check.pdm_target_value).
     pdm_targets: list[dict] = field(default_factory=list)
     pdm_target_note: str | None = None
+    # poetry.lock only: what to say about the poetry.toml installer settings applied to it, when it has any.
+    poetry_build_note: str | None = None
     # Scripts and pyproject.toml: uv's exclude-newer (#521). A file uploaded at or after the cutoff isn't installed;
     # exclude-newer-package gives the packages it names their own cutoff, or none (uv's `false`: None here).
     exclude_newer: datetime | None = None
@@ -400,6 +411,10 @@ def pythons_outside_lock(source: Source, targets: Iterable[Target], *, bounds_on
     out = []
     for t in targets:
         # A minor is served if any of its releases fits: its first and last patch, or a version the spec names.
+        if t.python_patch is not None:
+            if not spec.contains(t.python_patch, prereleases=True):
+                out.append(t.python)
+            continue
         tries = [Version(f"{t.major}.{t.minor}.0"), Version(f"{t.major}.{t.minor}.999")]
         for s in spec:
             try:
@@ -419,7 +434,7 @@ def uv_ignores_python_rejection(requires: str, python: str) -> bool:
     # https://github.com/astral-sh/uv/blob/0.13.9/crates/uv-distribution-types/src/requires_python.rs#L246-L275
     try:
         spec = SpecifierSet(requires)
-        target = Version(f"{python}.99")
+        target = Version(python_check_version(python))
         if spec.contains(target):
             return False
 
@@ -671,6 +686,33 @@ def tool_table(data: dict, path: Path | str) -> dict:
     return tool
 
 
+# gh:OWNER/NAME (ghrepo.py) checks a temporary folder that stands for the repository's checkout. The folders above it
+# are this machine's, not the repository's, so the searches that go on past a checkout's root (uv's settings and
+# workspace discovery) stop at it instead of reading files out there. A plain global, not a ContextVar: lookups that
+# run in worker threads must see it too.
+_CEILING: tuple[Path, ...] = ()
+
+
+@contextmanager
+def search_ceiling(root: Path) -> Iterator[None]:
+    """While in this block, nothing above `root` is searched for settings or a workspace."""
+    global _CEILING
+    before = _CEILING
+    _CEILING = (Path(os.path.normpath(root.absolute())), root.resolve())
+    try:
+        yield
+    finally:
+        _CEILING = before
+
+
+def _up_from(folder: Path) -> list[Path]:
+    """`folder` and the folders above it, as far as a search may go (see _CEILING)."""
+    folders = [folder, *folder.parents]
+    if not _CEILING:
+        return folders
+    return [d for d in folders if any(d == c or c in d.parents for c in _CEILING)]
+
+
 # The shared reader of the uv settings uv applies to an input (#810, #811, #812): a project's uv.lock, a script's
 # lock, a pyproject.toml and a script all go through _find_uv_settings and _uv_build_policy, and a pyproject.toml
 # or script's requirements through UvRules.apply as well.
@@ -719,7 +761,7 @@ def _find_uv_settings(folder: Path, own: Path | None = None) -> tuple[Path, dict
     each folder from it up to the filesystem root, its uv.toml, else a pyproject.toml with a [tool.uv] table. uv
     skips a pyproject.toml without one, and one it can't read (`own`, the input's own pyproject.toml, is an error
     instead), and it doesn't stop at a repository root."""
-    for directory in (folder, *folder.parents):
+    for directory in _up_from(folder):
         for name in ("uv.toml", "pyproject.toml"):
             config = directory / name
             if config.is_file() and (settings := _uv_settings_file(config, strict=config == own)) is not None:
@@ -731,7 +773,7 @@ def _refuse_unparseable_workspace_parent(folder: Path, what: Path) -> None:
     """uv sync and uv lock look for a project's workspace through the first pyproject.toml in a folder above it, and
     stop with an error when that one can't be parsed (uv 0.13.1: "Failed to parse"), past a repository root too.
     Settings discovery only warns about it, but the project can't be synced, so refuse rather than answer."""
-    for directory in folder.parents:
+    for directory in _up_from(folder)[1:]:
         candidate = directory / "pyproject.toml"
         if candidate.is_file():
             try:
@@ -1609,6 +1651,80 @@ def _poetry_edges(p: dict) -> list[Edge]:
 
 
 def parse_poetry_lock(path: Path) -> Source:
+    source = _parse_poetry_lock(path)
+    _poetry_build_restrictions(path, source)
+    return source
+
+
+def _poetry_filter(config: Path, key: str, value: object) -> frozenset[str]:
+    """An [installer] only-binary or no-binary value as Poetry's PackageFilterPolicy holds it (Poetry 2.5.3): a
+    string is split on commas, each name canonicalized, and "true"/"1" mean :all:, "false"/"0" :none:; a list is
+    taken as it is, so a name in it matches only when written in canonical form (as `poetry config` writes it).
+
+    Poetry puts whatever the value holds in a frozenset and looks package names up in it, which decides the odd
+    values too (checked with Poetry 2.5.3): a list item that isn't a string (`[1]`, `[true]`) stays in the set and
+    matches no package, so it is dropped here; a table is read by its keys, `{":all:" = true}` included; a list or
+    table inside a list, a number and `true` make Poetry fail, on a TypeError."""
+    if not value and not isinstance(value, str) or value == "":
+        return frozenset()  # Poetry reads false, an empty list or an empty string as no list
+    if isinstance(value, str):
+        if value in ("true", "false", "1", "0"):
+            return frozenset([":all:" if value in ("true", "1") else ":none:"])
+        names = [n for v in value.split(",") if (n := v.strip())]
+        return frozenset(n if re.match(r":(all|none):", n) else canonicalize_name(n) for n in names)
+    if isinstance(value, list) and not any(isinstance(n, (list, dict)) for n in value):
+        return frozenset(n for n in value if isinstance(n, str))
+    if isinstance(value, dict):
+        return frozenset(value)
+    # Poetry fails on anything else (true, a number, a list inside the list) when it installs.
+    raise SourceError(f"{config}: [installer] {key} must be a string or a list of strings")
+
+
+def _poetry_build_restrictions(path: Path, source: Source) -> None:
+    """Apply the installer.only-binary and installer.no-binary settings of the poetry.toml beside the lock, as Poetry
+    2.2.0 and later's Chooser.choose_for does for packages from an index: a name in one list wins over the other's
+    :all:. Poetry builds git, directory, file and url packages whatever they say, and wheelgap skips those."""
+    config = _input_folder(path) / "poetry.toml"
+    if not config.is_file():
+        return
+    try:
+        installer = tomllib.loads(config.read_text(encoding="utf-8-sig")).get("installer", {})
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise SourceError(f"{config}: can't read it for its installer settings ({e})") from None
+    if not isinstance(installer, dict):
+        raise SourceError(f"{config}: installer must be a table")
+    only = _poetry_filter(config, "only-binary", installer.get("only-binary"))
+    no = _poetry_filter(config, "no-binary", installer.get("no-binary"))
+    if not only and not no:
+        return
+    relies_on_22 = False
+    for pkg in source.packages:
+        if pkg.skip:
+            continue
+        name = pkg.key
+        restrictions = []
+        if name in only or (":all:" in only and name not in no):
+            pkg.only_binary = True
+            restrictions.append(f"{config.name} installer.only-binary")
+        if name in no or (":all:" in no and name not in only):
+            pkg.no_binary = True
+            restrictions.append(f"{config.name} installer.no-binary")
+        relies_on_22 |= (":all:" in only and name in no) or (":all:" in no and name in only)
+        pkg.install_policy = ", ".join(restrictions) or None
+    keys = " and ".join(f"installer.{k}" for k, v in (("only-binary", only), ("no-binary", no)) if v)
+    note = (
+        f"{config.name}'s {keys} applied as Poetry 2.2.0 or later reads them; POETRY_INSTALLER_ONLY_BINARY and "
+        "POETRY_INSTALLER_NO_BINARY override them, and a key it leaves out can come from Poetry's global config, "
+        "which wheelgap doesn't read"
+    )
+    if only:
+        note += "; Poetry 1.x ignores installer.only-binary"
+    if relies_on_22:
+        note += "; Poetry 2.0 and 2.1 refuse both files of a package named in one list while the other is :all:"
+    source.poetry_build_note = note
+
+
+def _parse_poetry_lock(path: Path) -> Source:
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     metadata = data.get("metadata", {})
     legacy_files = metadata.get("files", {})
@@ -1856,8 +1972,48 @@ def _add_once(pkgs: list[Package], seen: dict[tuple[str, str | None], Package], 
             first.skip = "private index"  # pinned to two indexes: no single lookup is safe for both
     if first.locked_requires_python != pkg.locked_requires_python:
         first.locked_requires_python = None  # conflicting entries can't establish a release-wide restriction
+    first.pypi_files = first.pypi_files and pkg.pypi_files  # both entries must place the release on PyPI
     if first.markers is not None:
         first.markers = None if pkg.markers is None else first.markers + pkg.markers
+
+
+PYPI_FILES = "files.pythonhosted.org"
+
+
+def pypi_file_urls(entries: object, pkg: Package) -> bool:
+    """Whether a lock's file entries are all `url`s on PyPI's file host (https, port 443) whose file names are this
+    release's wheels or sdists: what `pdm lock --static-urls` writes for a package from PyPI. PyPI never reuses a
+    file name and only takes a project's own, so those files are PyPI's and so is the name, even when a proxy index
+    listed them. Anything else, including PDM's default `file` entries (names only), says nothing: False."""
+    if not (isinstance(entries, list) and entries and pkg.version):
+        return False
+    try:
+        version = Version(pkg.version)
+    except InvalidVersion:
+        return False
+    for entry in entries:
+        url = entry.get("url") if isinstance(entry, dict) else None
+        if not isinstance(url, str) or not url.isascii() or not url.isprintable() or " " in url:
+            return False
+        try:
+            parts = urlparse(url)
+            if parts.scheme != "https" or parts.hostname != PYPI_FILES or parts.port not in (None, 443):
+                return False
+        except ValueError:  # a malformed port or host
+            return False
+        if parts.username is not None or parts.password is not None or parts.query or parts.params:
+            return False
+        name = unquote(posixpath.basename(parts.path))
+        try:
+            if name.endswith(".whl"):
+                found, found_version, _, _ = parse_wheel_filename(name)
+            else:
+                found, found_version = parse_sdist_filename(name)
+        except (InvalidWheelFilename, InvalidSdistFilename, InvalidVersion):
+            return False
+        if found != pkg.key or found_version != version:
+            return False
+    return True
 
 
 def parse_pdm_lock(path: Path) -> Source:
@@ -1900,6 +2056,7 @@ def parse_pdm_lock(path: Path) -> Source:
                             break
             if entries is not None:
                 pkg.files = [f for f in (_filename(e, path.name, pkg.name) for e in entries) if f]
+                pkg.pypi_files = pypi_file_urls(entries, pkg)
             # Not in either place: leave files as None so the PyPI lookup fills them in.
         requires = p.get("requires_python")
         # Only with inherit_metadata, which records each package's marker (see Package.locked_requires_python).
@@ -2162,7 +2319,7 @@ def _workspace_root(path: Path, data: dict) -> tuple[Path, dict, bool] | None:
     if not isinstance(data.get("project"), dict) or "workspace" in uv or uv.get("managed") is False:
         return None  # a workspace root itself, or a file uv doesn't treat as a workspace project
     project = Path(os.path.normpath(path.absolute())).parent
-    for directory in project.parents:
+    for directory in _up_from(project)[1:]:
         if (root := directory / "pyproject.toml").is_file():
             try:
                 root_data = tomllib.loads(root.read_text(encoding="utf-8-sig"))

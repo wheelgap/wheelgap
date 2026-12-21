@@ -11,8 +11,9 @@ import wheelgap
 from wheelgap import Status, cache, pypi
 from wheelgap.check import RANGE_NEWEST_REASON, check, explain, explain_lines
 from wheelgap.cli import main
+from wheelgap.cutoff import parse_cutoff, zone_window
 from wheelgap.pyodide import PyodideLockError, load_pyodide_lock
-from wheelgap.sources import Package, Source, SourceError, load_inputs
+from wheelgap.sources import Package, Source, SourceError, load_inputs, restore_uv_python_files
 from wheelgap.targets import Target
 
 
@@ -20,20 +21,6 @@ from wheelgap.targets import Target
 @pytest.mark.parametrize(
     "candidate,spec,metadata,reason,expected",
     [
-        (
-            "2.0",
-            ">=1",
-            {"requires_python": ">=3.8,<3.12"},
-            "uv may install uvrange 2.0",
-            None,
-        ),
-        (
-            "2.0rc1",
-            ">=1,<=2.0rc1",
-            {},
-            "specifier explicitly names a pre-release",
-            None,
-        ),
         (
             "2.0rc1",
             ">=1",
@@ -135,11 +122,6 @@ def test_uv_range_metadata(fake_pypi, fake_simple, monkeypatch, simple, candidat
         assert uv_pkg.version is None
         assert uv_pkg.files is None
 
-        if reason == "uv may install uvrange 2.0":
-            assert "pip would install 1.0" in uv_pkg.error
-            assert "Requires-Python" in uv_pkg.error
-            assert "3.13" in uv_pkg.error
-
     else:
         assert uv_pkg.error is None
         assert uv_pkg.version == pip_pkg.version == expected
@@ -206,14 +188,14 @@ def test_uv_range_refuses_missing_selected_python_metadata(fake_pypi, fake_simpl
             "2.0",
             "2.0",
         ),
-        # pip skips the newest release, while uv ignores its upper bound.
+        # pip skips the newest release, while uv ignores its upper bound: the answer is uv's (#643).
         (
             [
                 ("1.0", ">=3.8"),
                 ("2.0", ">=3.8,<3.12"),
             ],
             "1.0",
-            None,
+            "2.0",
         ),
         # An available pre-release is harmless if both pick a stable release.
         (
@@ -260,25 +242,72 @@ def test_uv_range_compares_release_selections(
     assert pip_pkg.error is None
     assert pip_pkg.version == expected_pip
 
-    if expected_uv is None:
-        assert uv_pkg.error is not None
-        assert "Requires-Python" in uv_pkg.error
-        assert "uv may install uvcompare 2.0" in uv_pkg.error
-        assert "pip would install 1.0" in uv_pkg.error
-        assert "3.13" in uv_pkg.error
-        assert uv_pkg.version is None
-        assert uv_pkg.files is None
-    else:
-        assert uv_pkg.error is None
-        assert uv_pkg.version == expected_uv
+    assert uv_pkg.error is None
+    assert uv_pkg.version == expected_uv
+    if expected_uv == expected_pip:
         assert uv_pkg.files == pip_pkg.files
+        assert uv_pkg.requires_python_rejected == {}
+    else:
+        # The files pip refuses are marked so, for restore_uv_python_files to give back with pip_refuses.
+        assert uv_pkg.files == []
+        assert uv_pkg.requires_python_rejected == {"uvcompare-2.0-py3-none-any.whl": "requires Python >=3.8,<3.12"}
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_uv_range_follows_uv_past_a_requires_python_upper_bound(fake_pypi, fake_simple, monkeypatch, simple):
+    # #643: uv checks only the lower bound of Requires-Python, for a range as for a pin (uv 0.13.10 installs sktime
+    # 0.20.1, Requires-Python <3.12, for sktime>=0.20,<0.21 on Python 3.13, where pip finds no release). The answer is
+    # uv's release, with the files pip refuses marked so; on 3.11 both installers take it as it is.
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvupper",
+        {
+            "1.0": [{"filename": "uvupper-1.0-py3-none-any.whl", "requires_python": ">=3.8,<3.12"}],
+            "2.0": [
+                {"filename": "uvupper-2.0-py3-none-any.whl", "requires_python": ">=3.8"},
+                {"filename": "uvupper-2.0-cp313-cp313-manylinux_2_17_x86_64.whl", "requires_python": ">=3.8,<3.13"},
+            ],
+        },
+    )
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+    pip_none = Package("uvupper", None, spec="<2")
+    uv_none = Package("uvupper", None, spec="<2", uv_resolution=True)
+    uv_extra = Package("uvupper", None, spec=">=2", uv_resolution=True)
+    uv_multi = Package("uvupper", None, spec="<2", uv_resolution=True)
+
+    pypi.fill_all([pip_none, uv_none, uv_extra], python="3.13", **options)
+    pypi.fill_all([uv_multi], pythons=("3.11", "3.13"), **options)
+
+    # #1077: the one release <2 allows needs Python <3.12, so pip's error says that, not a bare "no release".
+    assert pip_none.error == "every release matching <2 requires Python >=3.8,<3.12"
+    assert uv_none.error is None and uv_none.version == "1.0"
+    assert uv_none.files == []
+    assert uv_none.requires_python_rejected == {"uvupper-1.0-py3-none-any.whl": "requires Python >=3.8,<3.12"}
+    # The same release for both installers, but uv takes a file pip refuses.
+    assert uv_extra.error is None and uv_extra.version == "2.0"
+    assert uv_extra.files == ["uvupper-2.0-py3-none-any.whl"]
+    assert uv_extra.requires_python_rejected == {
+        "uvupper-2.0-cp313-cp313-manylinux_2_17_x86_64.whl": "requires Python >=3.8,<3.13"
+    }
+    assert uv_multi.resolutions["3.11"].files == ["uvupper-1.0-py3-none-any.whl"]
+    assert uv_multi.resolutions["3.11"].requires_python_rejected == {}
+    assert uv_multi.resolutions["3.13"].files == []
+
+    # As for a uv.lock checked with --online: the files come back for the check, listed in pip_refuses.
+    restore_uv_python_files([uv_none, uv_extra], ["3.13"])
+    linux = Target(3, 13, False, "linux-x86_64")
+    for pkg in (uv_none, uv_extra):
+        variant = pkg.resolutions["3.13"]
+        assert variant.pip_refuses == pkg.requires_python_rejected
+        (row,) = check([Source("uv", [variant])], [linux])
+        assert row.results[linux] is Status.WHEEL
 
 
 @pytest.mark.parametrize("simple", [False, True])
 @pytest.mark.parametrize("sdist", [False, True])
 def test_uv_range_passes_over_a_release_with_no_file_for_the_python(fake_pypi, fake_simple, monkeypatch, simple, sdist):
     # uv ignores 2.0's upper bound on 3.13, but 2.0 only has cp312 wheels: uv can't install it and takes 1.0, as pip
-    # does. With an sdist uv could build 2.0, so the picks may differ.
+    # does. With an sdist uv builds 2.0, which is then the answer.
     newest = [{"filename": "uvskip-2.0-cp312-cp312-manylinux_2_17_x86_64.whl", "requires_python": "<3.13"}]
     if sdist:
         newest.append({"filename": "uvskip-2.0.tar.gz", "requires_python": "<3.13"})
@@ -295,11 +324,10 @@ def test_uv_range_passes_over_a_release_with_no_file_for_the_python(fake_pypi, f
 
     assert pip_pkg.error is None and pip_pkg.version == "1.0"
     if sdist:
-        assert uv_pkg.error == (
-            "uv pip install: uvskip>=1: Requires-Python: uv may install uvskip 2.0, whose Requires-Python leaves out "
-            "3.13; pip would install 1.0"
-        )
-        assert uv_pkg.version is None
+        assert uv_pkg.error is None
+        assert uv_pkg.version == "2.0"
+        assert uv_pkg.files == []
+        assert set(uv_pkg.requires_python_rejected) == {f["filename"] for f in newest}
     else:
         assert uv_pkg.error is None
         assert uv_pkg.version == "1.0"
@@ -340,7 +368,7 @@ def test_uv_bare_name_resolves_per_python(fake_pypi, fake_simple, simple):
     pypi.fill_all([uv_multi], pythons=("3.9", "3.13"), **options)
 
     assert pip_pkg.error is None
-    assert pip_pkg.version == "2.0"
+    assert pip_pkg.version == "1.0"  # 2.0 requires >=3.10, so pip takes 1.0 on 3.9 too (#1080)
 
     assert uv_pkg.error is None
     assert uv_pkg.version == "1.0"
@@ -562,11 +590,157 @@ def test_uv_range_fallback_uses_uvs_requires_python_rule(fake_pypi, fake_simple,
     assert pip_row.results[aarch64] is Status.MISSING
 
 
+_DJANGO_LIKE = {
+    "4.2.30": [{"filename": "djangolike-4.2.30-py3-none-any.whl", "requires_python": ">=3.8"}],
+    "5.0a1": [{"filename": "djangolike-5.0a1-py3-none-any.whl", "requires_python": ">=3.10"}],
+    "5.0rc1": [{"filename": "djangolike-5.0rc1-py3-none-any.whl", "requires_python": ">=3.10"}],
+    "5.0": [{"filename": "djangolike-5.0-py3-none-any.whl", "requires_python": ">=3.10"}],
+    "5.0.1": [{"filename": "djangolike-5.0.1-py3-none-any.whl", "requires_python": ">=3.10"}],
+}
+
+
 @pytest.mark.parametrize("simple", [False, True])
-@pytest.mark.parametrize("spec", [">=1.0rc1", ">=0.9"])
-def test_uv_range_fallback_takes_prereleases_only_when_named(fake_pypi, fake_simple, monkeypatch, simple, spec):
-    # uv's default pre-release policy: 1.0rc1 is a fallback only for a range that names a pre-release; pip keeps it
-    # either way (it decides among the candidates that fit the target).
+@pytest.mark.parametrize(
+    ("spec", "pip_version", "uv_version"),
+    [
+        # #643: uv's default takes a final release first, even where the specifier names a pre-release. uv 0.13.10
+        # installs Django 4.2.30 for Django>=4.2,<=5.0rc1 on Python 3.11; pip installs 5.0rc1.
+        (">=4.2,<=5.0rc1", "5.0rc1", "4.2.30"),
+        # A pre-release only when the range allows no final release; both installers take 5.0rc1 here.
+        (">=5.0a1,<=5.0rc1", "5.0rc1", "5.0rc1"),
+        (">4.2.999,<5.0.1,!=5.0", "5.0rc1", "5.0rc1"),
+        (">=5.0a1", "5.0.1", "5.0.1"),
+    ],
+)
+def test_uv_range_takes_a_final_release_first(
+    fake_pypi, fake_simple, monkeypatch, simple, spec, pip_version, uv_version
+):
+    monkeypatch.setitem(FAKE_INDEX, "djangolike", _DJANGO_LIKE)
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+    pip_pkg = Package("djangolike", None, spec=spec)
+    uv_pkg = Package("djangolike", None, spec=spec, uv_resolution=True)
+
+    pypi.fill_all([pip_pkg, uv_pkg], python="3.11", **options)
+
+    assert pip_pkg.error is None and pip_pkg.version == pip_version
+    assert uv_pkg.error is None and uv_pkg.version == uv_version
+    assert uv_pkg.files == [f"djangolike-{uv_version}-py3-none-any.whl"]
+
+
+def _uploaded(filename, when):
+    return {"filename": filename, "requires_python": None, "upload_time_iso_8601": f"{when}T00:00:00Z"}
+
+
+_UPLOADED = {
+    "1.0": [_uploaded("uvaged-1.0-py3-none-any.whl", "2024-01-01")],
+    "2.0": [_uploaded("uvaged-2.0-py3-none-any.whl", "2024-06-01"), _uploaded("uvaged-2.0.tar.gz", "2024-06-03")],
+}
+
+
+@pytest.mark.parametrize(
+    ("cutoff", "version", "files"),
+    [
+        ("2024-05-01T00:00:00Z", "1.0", ["uvaged-1.0-py3-none-any.whl"]),
+        ("2024-06-02T00:00:00Z", "2.0", ["uvaged-2.0-py3-none-any.whl"]),  # each file on its own: not the sdist
+        ("2024-07-01T00:00:00Z", "2.0", ["uvaged-2.0-py3-none-any.whl", "uvaged-2.0.tar.gz"]),
+    ],
+)
+def test_uv_range_leaves_out_files_uploaded_after_exclude_newer(fake_pypi, monkeypatch, cutoff, version, files):
+    # #643: uv's exclude-newer applies before its pick, so a release with no file left isn't a candidate.
+    monkeypatch.setitem(FAKE_INDEX, "uvaged", _UPLOADED)
+    pkg = Package("uvaged", None, spec=">=1", uv_resolution=True, exclude_newer=parse_cutoff(cutoff))
+
+    pypi.fill_all([pkg], python="3.12")
+
+    assert pkg.error is None and pkg.version == version and pkg.files == files
+
+
+def test_uv_range_exclude_newer_needs_the_json_api(fake_simple, monkeypatch):
+    monkeypatch.setitem(FAKE_INDEX, "uvaged", _UPLOADED)
+    pkg = Package("uvaged", None, spec=">=1", uv_resolution=True, exclude_newer=parse_cutoff("2024-05-01T00:00:00Z"))
+
+    pypi.fill_all([pkg], python="3.12", simple_index="https://private.example/simple")
+
+    assert pkg.version is None and "exclude-newer needs upload times" in pkg.error
+
+
+def test_uv_range_date_cutoff_in_an_unknown_time_zone(fake_pypi, monkeypatch):
+    # A date read in the build's time zone: 2.0's wheel (1 June, 00:00Z) is before 31 May's end from UTC-12 and
+    # after it from UTC+14, so the package is unknown; 1 June's end is past every file of 2.0 but the sdist.
+    monkeypatch.setitem(FAKE_INDEX, "uvaged", _UPLOADED)
+    pkg = Package("uvaged", None, spec=">=1", uv_resolution=True)
+    pkg.exclude_newer, pkg.exclude_newer_until = zone_window("2024-05-31")
+
+    pypi.fill_all([pkg], python="3.12")
+
+    assert pkg.version is None and "uvaged-2.0-py3-none-any.whl was uploaded at 2024-06-01T00:00:00Z" in pkg.error
+    pkg = Package("uvaged", None, spec=">=1", uv_resolution=True)
+    pkg.exclude_newer, pkg.exclude_newer_until = zone_window("2024-06-01")
+    pypi.fill_all([pkg], python="3.12")
+    assert pkg.error is None and pkg.files == ["uvaged-2.0-py3-none-any.whl"]
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_uv_range_falls_back_to_older_prereleases_when_it_takes_one(fake_pypi, fake_simple, monkeypatch, simple):
+    # The pick is a pre-release, so an older pre-release is a fallback for a target the pick has no file for.
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvallpre",
+        {
+            "1.0b1": [{"filename": "uvallpre-1.0b1-py3-none-any.whl", "requires_python": None}],
+            "1.0rc1": [{"filename": "uvallpre-1.0rc1-cp313-cp313-manylinux_2_17_x86_64.whl", "requires_python": None}],
+        },
+    )
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+    uv_pkg = Package("uvallpre", None, uv_resolution=True)
+    aarch64 = Target(3, 13, False, "linux-aarch64")
+
+    pypi.fill_all([uv_pkg], python="3.13", **options)
+
+    assert uv_pkg.error is None and uv_pkg.version == "1.0rc1"
+    assert uv_pkg.older_files == ["uvallpre-1.0b1-py3-none-any.whl"]
+    (row,) = check([Source("uv", [uv_pkg])], [aarch64])
+    assert row.results[aarch64] is Status.UNKNOWN
+
+
+@pytest.mark.parametrize("simple", [False, True])
+@pytest.mark.parametrize(
+    ("final", "reason"),
+    [
+        # A final release uv can't take on this Python: whether uv then takes the pre-release isn't modelled.
+        (
+            {"filename": "uvprefall-1.0-py3-none-any.whl", "requires_python": ">=3.14"},
+            "a pre-release may be selected where a final release can't be installed",
+        ),
+        (
+            {"filename": "uvprefall-1.0-cp312-cp312-manylinux_2_17_x86_64.whl", "requires_python": None},
+            "a pre-release may be selected where a final release can't be installed",
+        ),
+    ],
+)
+def test_uv_range_refuses_a_prerelease_past_a_final_release_it_cant_take(
+    fake_pypi, fake_simple, monkeypatch, simple, final, reason
+):
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvprefall",
+        {"1.0": [final], "2.0rc1": [{"filename": "uvprefall-2.0rc1-py3-none-any.whl", "requires_python": None}]},
+    )
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+    uv_pkg = Package("uvprefall", None, spec=">=1", uv_resolution=True)
+
+    pypi.fill_all([uv_pkg], python="3.13", **options)
+
+    assert uv_pkg.error == f"uv pip install: uvprefall>=1: {reason}"
+    assert uv_pkg.version is None
+
+
+@pytest.mark.parametrize("simple", [False, True])
+@pytest.mark.parametrize("spec", [">=1.0rc1", ">=0.9", ""])
+def test_uv_range_fallback_takes_prereleases(fake_pypi, fake_simple, monkeypatch, simple, spec):
+    # uv's default pre-release policy falls back to a pre-release once every final release is rejected, whether or not
+    # the range names one: uv 0.13.13 installs 1.0rc1 for each of these on aarch64 (--python-platform
+    # aarch64-manylinux_2_28), where 2.0 has only an x86-64 wheel. pip keeps it too.
     monkeypatch.setitem(
         FAKE_INDEX,
         "uvfallpre",
@@ -575,24 +749,21 @@ def test_uv_range_fallback_takes_prereleases_only_when_named(fake_pypi, fake_sim
             "2.0": [{"filename": "uvfallpre-2.0-cp313-cp313-manylinux_2_17_x86_64.whl", "requires_python": None}],
         },
     )
-    uv_named = spec == ">=1.0rc1"
     aarch64 = Target(3, 13, False, "linux-aarch64")
     uv_pkg = Package("uvfallpre", None, spec=spec, uv_resolution=True)
     pip_pkg = Package("uvfallpre", None, spec=spec)
 
-    for pkg, takes_pre in ((uv_pkg, uv_named), (pip_pkg, True)):
-        assert pypi._fallback_prereleases(spec, None, pkg.uv_resolution) is takes_pre
-    if uv_named:
-        return  # a uv range naming a pre-release is refused before any fallback is looked at
+    for pkg in (uv_pkg, pip_pkg):
+        assert pypi._fallback_prereleases(None, pkg.uv_resolution) is True
+    assert pypi._fallback_prereleases(False, True) is True  # uv doesn't read a requirements file's --only-final
 
     options = {"simple_index": "https://private.example/simple"} if simple else {}
     pypi.fill_all([uv_pkg, pip_pkg], python="3.13", **options)
     assert uv_pkg.error is None and uv_pkg.version == pip_pkg.version == "2.0"
-    assert uv_pkg.older_files == []
-    assert pip_pkg.older_files == ["uvfallpre-1.0rc1-py3-none-any.whl"]
+    assert uv_pkg.older_files == pip_pkg.older_files == ["uvfallpre-1.0rc1-py3-none-any.whl"]
     uv_row, pip_row = check([Source("uv", [uv_pkg]), Source("pip", [pip_pkg])], [aarch64])
 
-    assert uv_row.results[aarch64] is Status.MISSING
+    assert uv_row.results[aarch64] is Status.UNKNOWN
     assert pip_row.results[aarch64] is Status.UNKNOWN
 
 
@@ -691,7 +862,7 @@ def test_uv_range_refuses_unsupported_metadata(entries, reason):
         "2.0": entries,
     }
 
-    assert pypi._uv_range_refusal(pkg, releases, "requires_python") == (f"uv pip install: uvinvalid>=1: {reason}")
+    assert pypi._uv_range_pick(pkg, releases, "requires_python") == (f"uv pip install: uvinvalid>=1: {reason}", None)
 
 
 @pytest.mark.parametrize("python,expected", [("3.9", "1.0"), ("3.13", "2.0"), (None, "2.0")])
@@ -767,7 +938,9 @@ def test_range_multiple_pythons_failure_is_scoped(fake_pypi, fake_simple, capsys
     rows = json.loads(capsys.readouterr().out)["packages"]
     failed = next(row for row in rows if row["error"])
     passed = next(row for row in rows if not row["error"])
-    assert failed["error"] == "no release matches >=2 for Python 3.9"
+    # #1077: the only release >=2 allows needs Python >=3.10, so the error says that, on the JSON API and a
+    # simple index alike; 3.13 still installs 2.0, so the failure stays scoped to 3.9.
+    assert failed["error"] == "every release matching >=2 requires Python >=3.10"
     assert failed["version"] is None
     assert failed["results"] == {"3.9 linux-x86_64": "unknown", "3.13 linux-x86_64": "n/a"}
     assert passed["version"] == "2.0"
@@ -863,11 +1036,13 @@ def test_range_multiple_pythons_marker_excludes_incompatible_python(fake_pypi, t
     assert list(result.statuses.values()) == [Status.NOT_NEEDED, Status.WHEEL]
 
 
-def test_range_multiple_pythons_keeps_bare_names(fake_pypi, capsys, tmp_path, monkeypatch):
+def test_a_bare_name_checks_per_python_the_release_pip_takes(fake_pypi, capsys, tmp_path, monkeypatch):
+    # pythonranged 2.0 requires >=3.10, so pip installs 1.0 on 3.9 and 2.0 on 3.13; one lookup serves both (#1080).
     monkeypatch.chdir(tmp_path)
     assert main(["pythonranged", "-p", "3.9,3.13", "-t", "linux", "--json"]) == 0
-    (row,) = json.loads(capsys.readouterr().out)["packages"]
-    assert row["version"] == "2.0" and set(row["results"].values()) == {"wheel"}
+    rows = json.loads(capsys.readouterr().out)["packages"]
+    cells = {(r["version"], t): s for r in rows for t, s in r["results"].items() if s != "n/a"}
+    assert cells == {("1.0", "3.9 linux-x86_64"): "wheel", ("2.0", "3.13 linux-x86_64"): "wheel"}
     assert len(fake_pypi) == 1
 
 
@@ -1018,7 +1193,8 @@ def test_range_requires_python_mixed_files(monkeypatch, yanked, expected):
 def test_range_requires_python_no_compatible_release(fake_pypi):
     pkg = pypi.fill(Package("pythonranged", None, spec=">=2"), python="3.9")
     assert pkg.version is None and pkg.files is None
-    assert pkg.error == "no release matches >=2 for Python 3.9"
+    # #1077: the only matching release needs Python >=3.10, so the error names that, not a bare "no release".
+    assert pkg.error == "every release matching >=2 requires Python >=3.10"
 
 
 @pytest.mark.parametrize("python,expected", [("3.9", None), ("3.13", "2.0")])
@@ -1033,9 +1209,10 @@ def test_range_requires_python_mirror_fallback(monkeypatch, python, expected):
         assert not pkg.error and pkg.files == ["x-2.0.tar.gz"]
 
 
-def test_range_requires_python_keeps_bare_names_unchanged(fake_pypi):
+def test_a_bare_name_takes_the_newest_release_that_admits_the_python(fake_pypi):
     pkg = pypi.fill(Package("pythonranged", None), python="3.9")
-    assert pkg.version == "2.0" and not pkg.error and pkg.files == ["pythonranged-2.0-py3-none-any.whl"]
+    assert pkg.version == "1.0" and not pkg.error and pkg.files == ["pythonranged-1.0-py3-none-any.whl"]
+    assert pypi.fill(Package("pythonranged", None), python="3.13").version == "2.0"
 
 
 def test_pin_requires_python_drops_incompatible_files(fake_pypi):
@@ -1661,15 +1838,25 @@ HALF_WIN = "halfhashed-1.0-cp313-cp313-win_amd64.whl"
         ("halfhashed", {"9" * 64}, [HALF_LINUX, HALF_WIN, "halfhashed-1.0.tar.gz"], None),
     ],
 )
-def test_requirement_hashes_pick_files_as_pip_does(fake_pypi, name, hashes, files, error):
-    pkg = pypi.fill(Package(name, "1.0", origin="requirements.txt", hashes=frozenset(hashes)))
+@pytest.mark.parametrize("simple", [False, True])
+def test_requirement_hashes_pick_files_as_pip_does(fake_pypi, fake_simple, name, hashes, files, error, simple):
+    pkg = _fill_pinned(Package(name, "1.0", origin="requirements.txt", hashes=frozenset(hashes)), simple)
     assert pkg.files == files and pkg.error == error
 
 
-def test_requirement_hashes_name_the_wheels_they_leave_out(fake_pypi):
-    pkg = pypi.fill(Package("hashpkg", "1.0", origin="base.txt", hashes=frozenset({"3" * 64})))
+def _fill_pinned(pkg: Package, simple: bool) -> Package:
+    """PyPI's JSON API, or a simple index (#953), which must give the same answer."""
+    if simple:
+        pypi.fill_all([pkg], simple_index="https://private.example/simple")
+        return pkg
+    return pypi.fill(pkg)
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_requirement_hashes_name_the_wheels_they_leave_out(fake_pypi, fake_simple, simple):
+    pkg = _fill_pinned(Package("hashpkg", "1.0", origin="base.txt", hashes=frozenset({"3" * 64})), simple)
     assert pkg.hash_rejected == dict.fromkeys([HASHPKG_LINUX, HASHPKG_WIN], "its hash isn't listed in base.txt")
-    half = pypi.fill(Package("halfhashed", "1.0", origin="base.txt", hashes=frozenset({"6" * 64})))
+    half = _fill_pinned(Package("halfhashed", "1.0", origin="base.txt", hashes=frozenset({"6" * 64})), simple)
     assert half.hash_rejected == {HALF_WIN: "its hash isn't listed in base.txt"}
 
 
@@ -1775,3 +1962,142 @@ def test_a_pre_release_with_a_file_here_counts_as_a_fallback(fake_pypi, capsys, 
     main(["prefall>=1", "-p", "3.13", "-t", "macos-arm64", "--json"])
     (row,) = json.loads(capsys.readouterr().out)["packages"]
     assert row["results"]["macos-arm64"] == "unknown"
+
+
+def test_bare_name_api_and_cli_report_same_range_fallback(fake_pypi, capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "apifallback",
+        {
+            "1.0": ["apifallback-1.0-cp313-cp313-macosx_11_0_arm64.whl"],
+            "2.0": ["apifallback-2.0-cp313-cp313-manylinux_2_17_x86_64.whl"],
+        },
+    )
+    targets = wheelgap.make_targets(python="3.13", platforms=["macos-arm64", "linux-x86_64", "win-amd64"])
+    result = wheelgap.check_package("apifallback", targets=targets)
+    main(["apifallback", "-p", "3.13", "-t", "macos-arm64,linux-x86_64,win-amd64", "--json", "--explain"])
+    (row,) = json.loads(capsys.readouterr().out)["packages"]
+    assert row["results"] == {"macos-arm64": "unknown", "linux-x86_64": "wheel", "win-amd64": "missing"}
+    assert result.statuses == {target: Status(row["results"][target.platform]) for target in targets}
+    assert result.unknown_reasons[targets[0]] == row["unknown_reasons"]["macos-arm64"]
+    pinned = wheelgap.check_package("apifallback", "2.0", targets=targets)
+    assert pinned.statuses[targets[0]] is Status.MISSING
+    assert not pinned.unknown_reasons
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_marker_group_checks_fallback_against_intersected_ranges(
+    fake_pypi, fake_simple, capsys, tmp_path, monkeypatch, simple
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "markfallback",
+        {
+            "1.0": [
+                "markfallback-1.0-cp313-cp313-macosx_11_0_arm64.whl",
+                "markfallback-1.0-cp313-cp313-manylinux_2_17_x86_64.whl",
+            ],
+            "2.0": ["markfallback-2.0-cp313-cp313-win_amd64.whl"],
+        },
+    )
+    (tmp_path / "requirements.txt").write_text(
+        'markfallback>=1\nmarkfallback>=2; sys_platform == "darwin"\n', encoding="utf-8"
+    )
+    index = ["--index-url", "https://private.example/simple"] if simple else []
+    main(["requirements.txt", "-p", "3.13", "-t", "macos-arm64,linux-x86_64,win-amd64", "--json", *index])
+    (row,) = json.loads(capsys.readouterr().out)["packages"]
+    assert row["version"] == "2.0"
+    assert row["results"] == {"macos-arm64": "missing", "linux-x86_64": "unknown", "win-amd64": "wheel"}
+
+
+@pytest.mark.parametrize("simple", [False, True])
+@pytest.mark.parametrize("allow_older", [False, True])
+def test_hashed_range_only_falls_back_to_a_listed_hash(
+    fake_pypi, fake_simple, capsys, tmp_path, monkeypatch, simple, allow_older
+):
+    monkeypatch.chdir(tmp_path)
+    older, newest = "a" * 64, "b" * 64
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "hashfallback",
+        {
+            "1.0": [
+                {"filename": "hashfallback-1.0-cp313-cp313-macosx_11_0_arm64.whl", "digests": {"sha256": older}},
+                {"filename": "hashfallback-1.0-cp313-cp313-win_amd64.whl", "digests": {"sha256": "c" * 64}},
+            ],
+            "2.0": [
+                {"filename": "hashfallback-2.0-cp313-cp313-manylinux_2_17_x86_64.whl", "digests": {"sha256": newest}}
+            ],
+        },
+    )
+    hashes = f"--hash=sha256:{newest}" + (f" --hash=sha256:{older}" if allow_older else "")
+    (tmp_path / "requirements.txt").write_text(f"hashfallback>=1 {hashes}\n", encoding="utf-8")
+    index = ["--index-url", "https://private.example/simple"] if simple else []
+    main(["requirements.txt", "-p", "3.13", "-t", "macos-arm64,linux-x86_64,win-amd64", "--json", *index])
+    (row,) = json.loads(capsys.readouterr().out)["packages"]
+    assert row["version"] == "2.0"
+    assert row["results"] == {
+        "macos-arm64": "unknown" if allow_older else "missing",
+        "linux-x86_64": "wheel",
+        "win-amd64": "missing",
+    }
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_hashed_range_falls_back_to_a_file_the_index_gives_no_hash_for(
+    fake_pypi, fake_simple, capsys, tmp_path, monkeypatch, simple
+):
+    # As pip does (_filter_hashes), a file with no sha256 from the index isn't left out: pip checks it after the
+    # download, so an older release's file with no digest may install where the chosen release has none.
+    monkeypatch.chdir(tmp_path)
+    newest = "b" * 64
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "nodigest",
+        {
+            "1.0": [{"filename": "nodigest-1.0-cp313-cp313-win_amd64.whl"}],
+            "2.0": [{"filename": "nodigest-2.0-cp313-cp313-manylinux_2_17_x86_64.whl", "digests": {"sha256": newest}}],
+        },
+    )
+    (tmp_path / "requirements.txt").write_text(f"nodigest>=1 --hash=sha256:{newest}\n", encoding="utf-8")
+    index = ["--index-url", "https://private.example/simple"] if simple else []
+    main(["requirements.txt", "-p", "3.13", "-t", "linux-x86_64,win-amd64", "--json", *index])
+    (row,) = json.loads(capsys.readouterr().out)["packages"]
+    assert row["version"] == "2.0"
+    assert row["results"] == {"linux-x86_64": "wheel", "win-amd64": "unknown"}
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_shared_range_row_uses_fallback_for_each_python(fake_pypi, fake_simple, capsys, tmp_path, monkeypatch, simple):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "pyfallback",
+        {
+            "1.0": [{"filename": "pyfallback-1.0-py3-none-any.whl", "requires_python": ">=3.13"}],
+            "2.0": ["pyfallback-2.0-py3-none-win_amd64.whl"],
+        },
+    )
+    index = ["--index-url", "https://private.example/simple"] if simple else []
+    main(["pyfallback>=1", "-p", "3.12,3.13", "-t", "linux-x86_64", "--json", *index])
+    (row,) = json.loads(capsys.readouterr().out)["packages"]
+    assert row["results"] == {"3.12 linux-x86_64": "missing", "3.13 linux-x86_64": "unknown"}
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_pinned_requirement_hash_filters_files_as_pip_does(fake_pypi, fake_simple, simple):
+    # A pinned requirement with --hash must leave out the files pip would refuse, on either index. The JSON path
+    # does; a simple index must match it (#953). With only the sdist's hash, both wheels are wheelgap's "missing".
+    pkg = Package("hashpkg", "1.0", origin="requirements.txt", hashes=frozenset({"3" * 64}))
+    if simple:
+        pypi.fill_all([pkg], simple_index="https://private.example/simple")
+    else:
+        pypi.fill(pkg)
+    assert pkg.files == ["hashpkg-1.0.tar.gz"]
+    assert pkg.hash_rejected == dict.fromkeys([HASHPKG_LINUX, HASHPKG_WIN], "its hash isn't listed in requirements.txt")
+    targets = [Target(3, 13, False, "linux-x86_64"), Target(3, 13, False, "win-amd64")]
+    (row,) = check([Source("requirements", [pkg])], targets)
+    assert row.results[targets[0]] is Status.SOURCE  # only the sdist is left: it builds
+    assert row.results[targets[1]] is Status.SOURCE

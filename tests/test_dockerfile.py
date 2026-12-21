@@ -2,6 +2,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from wheelgap.dockerfile import (
     _Shell,
     _ShellError,
     _syntax_directive,
+    base_distro_release,
     dockerfile_requirements,
     last_from,
     parse_from,
@@ -27,6 +29,28 @@ from wheelgap.dockerfile import (
     read_dockerfile,
 )
 from wheelgap.sources import SourceError, load_inputs
+
+
+@pytest.mark.parametrize(
+    ("image", "release"),
+    [
+        ("debian:12", "debian-12"),
+        ("debian:bookworm", "debian-12"),
+        ("debian:trixie", "debian-13"),
+        ("ubuntu:22.04", "ubuntu-22.04"),
+        ("ubuntu:jammy", "ubuntu-22.04"),
+        ("docker.io/library/debian:12@sha256:abc", "debian-12"),
+        ("python:3.13-slim", None),  # built on trixie, but its Python is in /usr/local
+        ("python:3.11-slim-bookworm", None),
+        ("ghcr.io/astral-sh/uv:python3.13-bookworm-slim", None),
+        ("debian", None),  # no tag and no release in DISTROS for bullseye's python: images here
+        ("debian:11", "debian-11"),
+        ("node:22-slim", None),
+        (None, None),
+    ],
+)
+def test_base_distro_release(image, release):
+    assert base_distro_release(image) == release
 
 
 @pytest.mark.parametrize(
@@ -223,18 +247,15 @@ def test_parse_image_still_refuses_a_tag_with_two_pre_release_parts(tag):
 
 
 @pytest.mark.parametrize("quiet", [False, True])
-def test_cli_notes_a_patch_pinned_image(tmp_path, capsys, fake_pypi, quiet):
+def test_cli_checks_a_patch_pinned_image(tmp_path, capsys, fake_pypi, quiet):
     path = tmp_path / "Dockerfile"
     path.write_text("FROM python:3.9.1-slim\n", encoding="utf-8")
     main(["purewheel", "--dockerfile", str(path), "--json", *(["--quiet"] if quiet else [])])
     captured = capsys.readouterr()
-    note = (
-        f"wheelgap: note: {path}: python:3.9.1-slim pins Python 3.9.1; wheelgap checks 3.9 at its newest patch "
-        "release, so a package that needs a later 3.9 patch isn't flagged"
-    )
-    assert (note in captured.err) is not quiet
-    targets = json.loads(captured.out)["targets"]
-    assert [(t["python"], t["platform"]) for t in targets] == [("3.9", "linux-x86_64")]  # the check is unchanged
+    assert "newest patch release" not in captured.err
+    assert json.loads(captured.out)["targets"] == [
+        {"label": "linux-x86_64", "python": "3.9", "python_patch": "3.9.1", "platform": "linux-x86_64"}
+    ]
 
 
 @pytest.mark.parametrize(
@@ -600,6 +621,96 @@ def test_scratch_after_stages_keeps_the_usual_error(tmp_path):
     text = "FROM python:3.13-alpine AS build\nRUN pip wheel . -w /w\nFROM scratch\nCOPY --from=build /w /w\n"
     with pytest.raises(DockerfileError, match="FROM scratch: the image starts empty"):
         read_dockerfile(_dockerfile(tmp_path, text))
+
+
+@pytest.mark.parametrize("target", ["runtime", "RunTime"])
+def test_dockerfile_target_reads_that_stage(tmp_path, target):
+    # #888: docker build --target runtime builds the first stage; the stages after it, even ones wheelgap would
+    # refuse as the final image, aren't read. Names match case-insensitively, as BuildKit's do.
+    text = (
+        "FROM python:3.13-alpine AS base\nFROM base AS RunTime\nRUN pip install six\n"
+        "FROM python:3.12-slim AS test\nFROM bse\nFROM scratch\n"
+    )
+    image = read_dockerfile(_dockerfile(tmp_path, text), target=target)
+    assert image == ImageTarget("3.13", "musl-x86_64", musl="1.2")
+    assert image.stage_line == 2
+    assert read_dockerfile(_dockerfile(tmp_path, text), target="test") == ImageTarget(
+        "3.12", "linux-x86_64", glibc="2.41"
+    )
+    assert read_dockerfile(_dockerfile(tmp_path, text), target="test").stage_line == 4
+    assert read_dockerfile(_dockerfile(tmp_path, "FROM python:3.13\n")).stage_line is None
+
+
+def test_dockerfile_target_reads_global_args_and_build_args(tmp_path):
+    text = "ARG PY=3.12\nFROM python:${PY}-slim AS runtime\nFROM python:${OTHER}-slim AS test\n"
+    image = read_dockerfile(_dockerfile(tmp_path, text), {"PY": "3.13"}, target="runtime")
+    assert image == ImageTarget("3.13", "linux-x86_64", glibc="2.41")
+    assert image.build_args == (("PY", "3.13"),)
+
+
+@pytest.mark.parametrize(
+    ("text", "target", "error"),
+    [
+        (
+            "FROM python:3.13 AS base\nFROM base AS runtime\nFROM runtime\n",
+            "Test",
+            r"--dockerfile-target Test: no stage is named test \(the stages are base, runtime\)",
+        ),
+        ("FROM python:3.13\nFROM python:3.12\n", "runtime", r"no stage is named runtime \(the Dockerfile has no named"),
+        # An unnamed stage can't be chosen: BuildKit's --target takes a name only.
+        ("FROM python:3.13\nFROM python:3.12 AS test\n", "0", r"no stage is named 0 \(the stages are test\)"),
+        # Which of two stages of the same name a build picks isn't certain.
+        (
+            "FROM python:3.13 AS runtime\nFROM python:3.12 AS RUNTIME\n",
+            "runtime",
+            r"two stages are named runtime \(lines 1 and 2\)",
+        ),
+        # A FROM whose name can't be read may be the stage asked for.
+        ("FROM python:3.13 AS base\nFROM --platform python:3.12 AS runtime\n", "runtime", "--platform needs a value"),
+    ],
+)
+def test_dockerfile_target_that_isnt_a_stage_is_an_error(tmp_path, text, target, error):
+    path = _dockerfile(tmp_path, text)
+    with pytest.raises(DockerfileError, match=error):
+        read_dockerfile(path, target=target)
+    with pytest.raises(DockerfileError, match=error):
+        dockerfile_requirements(path, target=target)
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        "RUN cat <<EOF\nnever ends\n",  # an unterminated heredoc
+        "RUN cat <<A <<B\nA\nFROM python:3.12\n",  # the second heredoc never ends: its body runs to the end
+    ],
+)
+def test_dockerfile_target_still_parses_the_whole_file(tmp_path, after):
+    # #888: docker build --target parses the whole Dockerfile, so a syntax error after the stage still fails it.
+    path = _context(tmp_path, "FROM python:3.13-slim AS runtime\nCOPY requirements.txt .\n" + _INSTALL + after)
+    with pytest.raises(DockerfileError, match="unterminated heredoc"):
+        read_dockerfile(path, target="runtime")
+    with pytest.raises(DockerfileError, match="unterminated heredoc"):
+        dockerfile_requirements(path, target="runtime")
+
+
+@pytest.mark.parametrize(
+    ("after", "error"),
+    [
+        ("FROM python:3.12 AS 1bad\n", "invalid stage name '1bad'"),
+        ("FROM --foo=bar python:3.12\n", "unknown flag '--foo=bar'"),
+        ("FROM --platform python:3.12\n", "--platform needs a value"),
+        ("FROM python:3.12 AS a b\n", "expected 'IMAGE' or 'IMAGE AS NAME'"),
+    ],
+)
+def test_dockerfile_target_still_rejects_a_bad_from_after_it(tmp_path, after, error):
+    # BuildKit parses every FROM before it picks the --target stage, so one it rejects after the stage fails the
+    # build too, as it does without --dockerfile-target.
+    path = _context(tmp_path, "FROM python:3.13-slim AS runtime\nCOPY requirements.txt .\n" + _INSTALL + after)
+    for target in ("runtime", None):
+        with pytest.raises(DockerfileError, match=re.escape(error)):
+            read_dockerfile(path, target=target)
+        with pytest.raises(DockerfileError, match=re.escape(error)):
+            dockerfile_requirements(path, target=target)
 
 
 _HEREDOC_LIKE_LINES = [
@@ -1168,7 +1279,7 @@ def test_dockerfile_requirements_reads(tmp_path, dockerfile, files, expected):
         ),
         (
             "FROM python:3.13\nWORKDIR /app\nCOPY . .\nRUN python3 -mpip install uwsgi/\n",
-            ":4: pip install uwsgi/: a project",
+            ":4: /app/uwsgi/pyproject.toml isn't copied",
         ),
         (
             "FROM python:3.13\nARG PIP_INDEX_URL=https://user:secret@example.test/simple\nWORKDIR /app\nCOPY . .\n"
@@ -1185,7 +1296,7 @@ def test_dockerfile_requirements_reads(tmp_path, dockerfile, files, expected):
             "FROM python:3.13\nWORKDIR /app\nCOPY . .\nRUN pip install -r requirements.txt && pip download six\n",
             ":4: `pip download`: only `install` is read of pip's commands",
         ),
-        ("FROM python:3.13\nWORKDIR /app\nCOPY . .\nRUN pip install .\n", ":4: pip install \\.: a project folder"),
+        ("FROM python:3.13\nWORKDIR /app\nCOPY . .\nRUN pip install .\n", ":4: /app/pyproject.toml isn't copied"),
         ("FROM python:3.13\nWORKDIR /app\nCOPY . .\nRUN uv pip install -r requirements.txt\n", ":4: .*needs --system"),
         ("FROM python:3.13\nWORKDIR /app\nCOPY . .\nRUN pip install -r $REQS\n", ":4: .*\\$REQS isn't a value"),
         (
@@ -3220,8 +3331,8 @@ def test_cli_dockerfile_inputs_uv_sync_pin_cant_share_the_run(tmp_path, capsys, 
     ) in capsys.readouterr().err
 
 
-def test_cli_dockerfile_inputs_uv_sync_pin_patch_is_noted(tmp_path, capsys, fake_pypi, fixtures):
-    """A patch pin is checked at X.Y's newest patch, as an image's patch pin is."""
+def test_cli_dockerfile_inputs_uv_sync_pin_patch_is_checked(tmp_path, capsys, fake_pypi, fixtures):
+    """The copied .python-version selects an exact patch for uv sync."""
     (tmp_path / "uv.lock").write_bytes((fixtures / "uvproj/uv.lock").read_bytes())
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
     (tmp_path / ".python-version").write_text("3.12.4\n", encoding="utf-8")
@@ -3234,6 +3345,50 @@ def test_cli_dockerfile_inputs_uv_sync_pin_patch_is_noted(tmp_path, capsys, fake
     captured = capsys.readouterr()
     out = json.loads(captured.out)
     assert [target["python"] for target in out["targets"]] == ["3.12"]
+    assert out["targets"][0]["python_patch"] == "3.12.4"
+    assert "newest patch release" not in captured.err
+
+
+def _uv_sync_with_pip(tmp_path, fixtures, image, pin):
+    (tmp_path / "uv.lock").write_bytes((fixtures / "uvproj/uv.lock").read_bytes())
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / ".python-version").write_text(f"{pin}\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("purewheel==3.1\n", encoding="utf-8")
+    return _context(
+        tmp_path,
+        f"FROM {image}\nWORKDIR /app\nCOPY uv.lock pyproject.toml .python-version requirements.txt ./\n"
+        "RUN pip install -r requirements.txt && uv sync --locked\n",
+        files=(),
+    )
+
+
+def test_cli_dockerfile_inputs_uv_sync_patch_pin_beside_pip_checks_the_minor(tmp_path, capsys, fake_pypi, fixtures):
+    """A patch pin of the image's own minor, beside a pip install of the image's Python: one run can't check both
+    patches, so the minor is checked, with a note, as before patch pins were read."""
+    path = _uv_sync_with_pip(tmp_path, fixtures, "python:3.12-slim", "3.12.4")
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "-t", "linux-x86_64", "--json"]) != 2
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["targets"] == [
+        {"label": "linux-x86_64", "python": "3.12", "platform": "linux-x86_64"}
+    ]
+    assert ".python-version pins Python 3.12.4; wheelgap checks 3.12 at its newest patch release" in captured.err
+
+
+def test_cli_dockerfile_inputs_uv_sync_minor_pin_takes_the_images_patch(tmp_path, capsys, fake_pypi, fixtures):
+    """An X.Y pin finds the patch-pinned image's own Python, which the pip install uses too."""
+    path = _uv_sync_with_pip(tmp_path, fixtures, "python:3.12.4-slim", "3.12")
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "-t", "linux-x86_64", "--json"]) != 2
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["targets"][0]["python_patch"] == "3.12.4"
+    assert "can't answer for both" not in captured.err
+
+
+def test_cli_dockerfile_inputs_uv_sync_patch_pin_with_a_minor_p_is_noted(tmp_path, capsys, fake_pypi, fixtures):
+    path = _uv_sync_with_pip(tmp_path, fixtures, "python:3.12-slim", "3.12.4")
+    argv = ["--dockerfile", str(path), "--dockerfile-inputs", "-p", "3.12", "-t", "linux-x86_64", "--json"]
+    assert main(argv) != 2
+    captured = capsys.readouterr()
+    assert "python_patch" not in json.loads(captured.out)["targets"][0]
     assert ".python-version pins Python 3.12.4; wheelgap checks 3.12 at its newest patch release" in captured.err
 
 
@@ -3408,6 +3563,693 @@ def test_dockerfile_inputs_uv_install_under_copy_dot(tmp_path):
 
 
 _KEPT_RUN = "FROM python:3.13\nWORKDIR /app\nCOPY base.txt app.txt ./\nRUN pip install -r base.txt\nRUN {} -r app.txt\n"
+
+
+_LOCAL_PROJECT = """\
+[project]
+name = "local-app"
+version = "0"
+dependencies = ["nowheels==0.9", "purewheel>=3", "six; python_version < '3.13'"]
+
+[project.optional-dependencies]
+dev = ["fastlib"]
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+"""
+_LOCAL_INSTALL = "FROM python:3.13-slim\nWORKDIR /app\nCOPY . .\n"
+
+
+@pytest.mark.parametrize(
+    ("args", "folder", "extras"),
+    [
+        (".", "", []),
+        ("--no-cache-dir .", "", []),
+        (". --no-cache-dir", "", []),
+        # Editable: the same metadata, so the same dependencies.
+        ("-e .", "", []),
+        ("--editable .", "", []),
+        ("-e.", "", []),
+        ("--editable=.", "", []),
+        ("--no-cache-dir -e . --no-cache-dir", "", []),
+        # Extras, as pip reads them: quoted or not (no name in /app matches the unquoted glob), any case or spelling.
+        ("'.[dev]'", "", ["dev"]),
+        ('".[dev]"', "", ["dev"]),
+        (".[dev]", "", ["dev"]),
+        ("-e .[dev]", "", ["dev"]),
+        ("--editable='.[DEV]'", "", ["dev"]),
+        ("'.[dev, dev]' --no-cache-dir", "", ["dev"]),
+        # A subfolder, read from that folder's pyproject.toml in the build context.
+        ("./sub", "sub", []),
+        ("sub/", "sub", []),
+        ("./sub/", "sub", []),
+        ("/app/sub", "sub", []),
+        ("-e sub/", "sub", []),
+        ("--no-cache-dir -e ./sub[dev]", "sub", ["dev"]),
+        ("'sub/.[dev]'", "sub", ["dev"]),
+    ],
+)
+def test_cli_dockerfile_inputs_local_project_matches_direct_check(tmp_path, capsys, fake_pypi, args, folder, extras):
+    dockerfile = _context(tmp_path, _LOCAL_INSTALL + f"RUN pip install {args}\n", [])
+    project = tmp_path / folder / "pyproject.toml"
+    project.parent.mkdir(exist_ok=True)
+    project.write_text(_LOCAL_PROJECT, encoding="utf-8")
+    flags = ["-p", "3.13", "-t", "linux-x86_64", "--json", "--explain"]
+    direct_code = main([str(project), *flags, *(f"--extra={extra}" for extra in extras)])
+    direct = json.loads(capsys.readouterr().out)
+    assert direct_code == 1  # nowheels builds from source; the other requirements must still be checked
+    assert main(["--dockerfile", str(dockerfile), "--dockerfile-inputs", *flags]) == direct_code
+    capture = capsys.readouterr()
+    result = json.loads(capture.out)
+    assert result["packages"] == direct["packages"]
+    assert {package["name"] for package in result["packages"]} == {"nowheels", "purewheel"} | (
+        {"fastlib"} if extras else set()
+    )
+    file = f"{folder}/pyproject.toml" if folder else "pyproject.toml"  # its path in the build context
+    assert result["dockerfile_inputs"] == [
+        {"dockerfile": str(dockerfile), "line": 4, "file": file, "constraints": [], "includes": []}
+    ]
+    [note] = result["dockerfile_notes"]
+    assert note["line"] == 4
+    assert note["kind"] == "local-project"
+    assert "own wheel and its isolated build requirements aren't checked" in note["message"]
+    read = "/app/sub/pyproject.toml" if "/app/" in args else file  # as the line names it
+    assert f"the direct dependencies in {read}" in note["message"]
+    assert ("with its extras dev;" in note["message"]) == bool(extras)
+    shown = " ".join(word for word in shlex.split(args) if word != "--no-cache-dir")  # as the shell passes it
+    assert f"RUN pip install {shown} reads {project}" in capture.err
+
+
+def test_local_project_with_patch_pinned_image(tmp_path, capsys, fake_pypi):
+    dockerfile = _context(tmp_path, _LOCAL_INSTALL.replace("3.13-slim", "3.13.2-slim") + "RUN pip install .\n", [])
+    (tmp_path / "pyproject.toml").write_text(_LOCAL_PROJECT, encoding="utf-8")
+    assert main(["--dockerfile", str(dockerfile), "--dockerfile-inputs", "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert {package["name"] for package in report["packages"]} == {"nowheels", "purewheel"}
+    assert report["targets"][0]["python_patch"] == "3.13.2"
+
+
+_ALIYUN = "https://mirrors.aliyun.com/pypi/simple"
+
+
+@pytest.mark.parametrize(
+    ("head", "run", "how"),
+    [
+        # #690 with the project forms: a listed PyPI mirror's index words are read as PyPI, as on any pip line.
+        ("", f"pip install -i {_ALIYUN} .", ""),
+        ("", f"pip install -e '.[dev]' --index-url={_ALIYUN} --trusted-host mirrors.aliyun.com", ""),
+        ("", f"pip install --no-cache-dir --index-url {_ALIYUN} ./sub", ""),
+        (f"ENV PIP_INDEX_URL={_ALIYUN}\n", "pip install -e ./sub", " (ENV PIP_INDEX_URL on line 2)"),
+    ],
+)
+def test_cli_dockerfile_inputs_local_project_from_a_pypi_mirror(tmp_path, capsys, fake_pypi, head, run, how):
+    dockerfile = _context(tmp_path, f"FROM python:3.13-slim\n{head}WORKDIR /app\nCOPY . .\nRUN {run}\n", [])
+    for folder in ("", "sub/"):
+        (tmp_path / folder).mkdir(exist_ok=True)
+        (tmp_path / folder / "pyproject.toml").write_text(_LOCAL_PROJECT, encoding="utf-8")
+    assert main(["--dockerfile", str(dockerfile), "--dockerfile-inputs", "-t", "linux-x86_64", "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert {package["name"] for package in result["packages"]} >= {"nowheels", "purewheel"}
+    kinds = {note["kind"]: note["message"] for note in result["dockerfile_notes"]}
+    assert kinds["pypi-mirror"].startswith(f"installs from the PyPI mirror mirrors.aliyun.com{how};")
+    assert "local-project" in kinds
+
+
+@pytest.mark.parametrize(
+    ("run", "error"),
+    [
+        # Any index that isn't one listed mirror keeps the line's refusal, project or not.
+        ("pip install -e . -i https://example.test/simple", r":4: pip install -i: this line installs from another"),
+        ("pip install ./sub --index-url=https://user:secret@example.test/simple", r":4: pip install --index-url: "),
+        (f"pip install '.[dev]' -i {_ALIYUN} --extra-index-url {_ALIYUN}", r":4: pip install --extra-index-url: "),
+        (f"pip install . -i {_ALIYUN} --trusted-host example.test", r":4: pip install -i: this line installs"),
+        (f"pip install -e . -i{_ALIYUN}", r":4: pip install -i: this line installs"),
+        (f"uv pip install --system -i {_ALIYUN} .", r":4: uv pip install \.: a project folder or a file"),
+    ],
+)
+def test_dockerfile_inputs_local_project_refuses_other_indexes(tmp_path, run, error):
+    dockerfile = _context(tmp_path, f"FROM python:3.13-slim\nWORKDIR /app\nCOPY . .\nRUN {run}\n", [])
+    for folder in ("", "sub/"):
+        (tmp_path / folder).mkdir(exist_ok=True)
+        (tmp_path / folder / "pyproject.toml").write_text(_LOCAL_PROJECT, encoding="utf-8")
+    with pytest.raises(DockerfileError, match=error) as excinfo:
+        dockerfile_requirements(dockerfile)
+    assert "secret" not in str(excinfo.value)
+
+
+def test_cli_dockerfile_inputs_local_project_installed_twice_gets_both_lines_extras(tmp_path, capsys, fake_pypi):
+    dockerfile = _context(tmp_path, _LOCAL_INSTALL + "RUN pip install .\nRUN pip install -e '.[dev]'\n", [])
+    (tmp_path / "pyproject.toml").write_text(_LOCAL_PROJECT, encoding="utf-8")
+    assert main(["--dockerfile", str(dockerfile), "--dockerfile-inputs", "-t", "linux-x86_64", "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert {package["name"] for package in result["packages"]} == {"nowheels", "purewheel", "fastlib"}
+    assert [note["line"] for note in result["dockerfile_notes"] if note["kind"] == "local-project"] == [4, 5]
+
+
+@pytest.mark.parametrize(
+    ("filename", "contents", "error"),
+    [
+        (None, "", "/app/pyproject.toml isn't copied"),
+        ("setup.py", "from setuptools import setup\n", "setup.py or setup.cfg without pyproject.toml aren't read"),
+        ("pyproject.toml", '[project]\nname = "app"\ndynamic = ["dependencies"]\n', "dependencies is dynamic"),
+        ("pyproject.toml", '[tool.poetry.dependencies]\nsix = "*"\n', r"no \[project\] table.*Poetry"),
+        ("pyproject.toml", '[dependency-groups]\ndev = ["six"]\n', r"no \[project\] table"),
+        ("pyproject.toml", "[project\n", "invalid TOML"),
+    ],
+)
+def test_dockerfile_inputs_local_project_refuses_unreadable_metadata(tmp_path, filename, contents, error):
+    dockerfile = _context(tmp_path, _LOCAL_INSTALL + "RUN pip install .\n", [])
+    if filename is not None:
+        (tmp_path / filename).write_text(contents, encoding="utf-8")
+    with pytest.raises(DockerfileError, match=f":4: .*{error}"):
+        dockerfile_requirements(dockerfile)
+
+
+def test_cli_dockerfile_inputs_local_project_uses_later_copy_and_reports_kept_version(tmp_path, capsys, fake_pypi):
+    dockerfile = _context(
+        tmp_path,
+        _LOCAL_INSTALL + "RUN pip install -r requirements.txt\nCOPY replacement.toml ./pyproject.toml\n"
+        "RUN pip install .\n",
+        [],
+    )
+    (tmp_path / "requirements.txt").write_text("purewheel==3.1\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(_LOCAL_PROJECT, encoding="utf-8")
+    (tmp_path / "replacement.toml").write_text(
+        '[project]\nname = "local-app"\nversion = "0"\ndependencies = ["purewheel>=3"]\n', encoding="utf-8"
+    )
+    assert main(["--dockerfile", str(dockerfile), "--dockerfile-inputs", "-t", "linux-x86_64", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert [item["file"] for item in result["dockerfile_inputs"]] == ["requirements.txt", "replacement.toml"]
+    assert {package["name"] for package in result["packages"]} == {"purewheel"}
+    [kept] = [note for note in result["dockerfile_notes"] if note["kind"] == "kept-version"]
+    assert kept["line"] == 6
+    assert "already installed by line 4 (requirements.txt)" in kept["message"]
+
+
+@pytest.mark.parametrize(
+    "uv, setting",
+    [
+        ('[tool.uv]\nexclude-newer = "2024-06-01T00:00:00Z"\n', "exclude-newer"),
+        ('[tool.uv.sources]\npurewheel = { git = "https://example.com/purewheel.git" }\n', "[tool.uv.sources]"),
+        ("[tool.uv]\nno-binary = true\n", "no-binary"),
+        (
+            '[[tool.uv.index]]\nname = "mirror"\nurl = "https://mirror.example/simple"\ndefault = true\n',
+            "an index setting",
+        ),
+    ],
+)
+def test_dockerfile_inputs_local_project_refuses_uv_settings_pip_ignores(tmp_path, uv, setting):
+    # `wheelgap pyproject.toml` answers as uv would; `pip install .` ignores [tool.uv], so a uv setting that changes
+    # which release, which index or whether a wheel is used must not shape the rows for a pip install.
+    dockerfile = _context(tmp_path, _LOCAL_INSTALL + "RUN pip install .\n", [])
+    (tmp_path / "pyproject.toml").write_text(_LOCAL_PROJECT + "\n" + uv, encoding="utf-8")
+    with pytest.raises(
+        DockerfileError, match=r":4: pip install \.: pyproject\.toml has uv settings that pip ignores"
+    ) as e:
+        dockerfile_requirements(dockerfile)
+    assert setting in str(e.value)
+
+
+def test_dockerfile_inputs_local_project_refuses_an_earlier_change(tmp_path):
+    dockerfile = _context(
+        tmp_path, _LOCAL_INSTALL + "RUN sed -i s/purewheel/six/ pyproject.toml\nRUN pip install .\n", []
+    )
+    (tmp_path / "pyproject.toml").write_text(_LOCAL_PROJECT, encoding="utf-8")
+    with pytest.raises(DockerfileError, match=":5: pyproject.toml may have been changed by line 4"):
+        dockerfile_requirements(dockerfile)
+
+
+def test_dockerfile_inputs_local_project_refuses_deps(tmp_path):
+    dockerfile = _context(tmp_path, _LOCAL_INSTALL + "RUN pip install .\n", [])
+    (tmp_path / "pyproject.toml").write_text(_LOCAL_PROJECT, encoding="utf-8")
+    with pytest.raises(DockerfileError, match=":4: pip install .* checks only direct project dependencies"):
+        dockerfile_requirements(dockerfile, dependencies=True)
+
+
+_NO_EXTRA = r":4: .*pyproject\.toml has no extra {} in \[project\] optional-dependencies, and the build backend may"
+_PDM_PROJECT = """\
+[build-system]
+requires = ["pdm-backend"]
+build-backend = "pdm.backend"
+
+[project]
+name = "pdm-app"
+version = "1"
+dependencies = ["purewheel>=3"]
+
+"""
+_NO_DEPS = (
+    '[build-system]\nrequires = ["setuptools<69"]\nbuild-backend = "setuptools.build_meta"\n\n'
+    '[project]\nname = "a"\nversion = "1"\n'
+)
+_SETUPTOOLS_PROJECT = (
+    '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n\n'
+    '[project]\nname = "a"\nversion = "1"\ndependencies = ["purewheel>=3"]\n'
+)
+_HATCH_PROJECT = _PDM_PROJECT.replace('"pdm-backend"', '"hatchling"').replace("pdm.backend", "hatchling.build")
+_CORE = '[project]\nname = "core"\nversion = "1"\ndependencies = ["purewheel>=3"]\n'
+_API = '[project]\nname = "api"\nversion = "1"\ndependencies = ["core>=1", "six"]\n'
+
+
+@pytest.mark.parametrize(
+    ("body", "files", "error"),
+    [
+        # Extras whose dependencies the build backend sets, or that other settings than [project] may provide.
+        (
+            "COPY . .\nRUN pip install '.[dev]'\n",
+            {
+                "pyproject.toml": _LOCAL_PROJECT.replace(
+                    'version = "0"', 'version = "0"\ndynamic = ["optional-dependencies"]'
+                )
+            },
+            r":4: pip install \.\[dev\]: pyproject\.toml lists optional-dependencies in \[project\] dynamic",
+        ),
+        # An extra [project] doesn't name: pip only warns if the built project lacks it, but a build hook (a
+        # pdm_build.py) can add it, and then pip installs it.
+        ("COPY . .\nRUN pip install '.[nope]'\n", {"pyproject.toml": _LOCAL_PROJECT}, _NO_EXTRA.format("nope")),
+        (
+            "COPY . .\nRUN pip install -e '.[dev,Other_X]'\n",
+            {"pyproject.toml": _LOCAL_PROJECT},
+            _NO_EXTRA.format("other-x"),
+        ),
+        (
+            "COPY . .\nRUN pip install './sub[nope]'\n",
+            {"sub/pyproject.toml": _PDM_PROJECT},
+            r":4: pip install \./sub\[nope\]: sub/pyproject\.toml has no extra nope",
+        ),
+        # Build hooks that may change the dependencies outside [project] dynamic, for any form of the install.
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _PDM_PROJECT, "pdm_build.py": "def pdm_build_initialize(context): ...\n"},
+            r":4: pip install \.: pdm-backend runs a pdm_build\.py .* the COPY on line 3 puts pdm_build\.py in /app",
+        ),
+        (
+            "COPY pyproject.toml ./\nRUN touch pdm_build.py\nRUN pip install .\n",
+            {"pyproject.toml": _PDM_PROJECT},
+            r":5: pip install \.: pdm-backend runs a pdm_build\.py .* line 4 may put pdm_build\.py in /app",
+        ),
+        (
+            "COPY . .\nRUN pip install ./sub\n",
+            {"sub/pyproject.toml": _PDM_PROJECT, "sub/pdm_build.py": ""},
+            r":4: .*puts pdm_build\.py in /app/sub",
+        ),
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _PDM_PROJECT + '[tool.pdm.build]\ncustom-hook = "hooks.py"\n'},
+            r":4: pip install \.: pdm-backend runs the \[tool\.pdm\.build\] custom-hook",
+        ),
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _PDM_PROJECT.replace('"pdm-backend"', '"pdm-backend", "pdm-build-locked"')},
+            r":4: .*requires pdm-build-locked beside pdm-backend, which runs the build hooks other packages",
+        ),
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _HATCH_PROJECT + "[tool.hatch.build.hooks.custom]\n"},
+            r":4: pip install \.: hatchling runs the build hooks in \[tool\.hatch\.build\]",
+        ),
+        (
+            "COPY . .\nRUN pip install -e .\n",
+            {"pyproject.toml": _HATCH_PROJECT + "[tool.hatch.build.targets.wheel.hooks.custom]\n"},
+            r":4: pip install -e \.: hatchling runs the build hooks",
+        ),
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _HATCH_PROJECT, "hatch.toml": "[build.hooks.custom]\n"},
+            r":4: pip install \.: hatchling reads a hatch\.toml .* the COPY on line 3 puts hatch\.toml in /app",
+        ),
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _HATCH_PROJECT + "[tool.hatch.build.hooks.vcs]\n[tool.hatch.build.hooks.custom]\n"},
+            r":4: pip install \.: hatchling runs the build hooks in \[tool\.hatch\.build\]",
+        ),
+        # #988: [project] without a dependencies key, and a setup.py or setup.cfg a setuptools between 61 and
+        # 69.4 (the newest [build-system] requires allows) may read.
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _NO_DEPS, "setup.py": "from setuptools import setup\nsetup(install_requires=['six'])\n"},
+            r":4: pip install \.: \[project\] names no dependencies, and the setuptools pip builds with "
+            r"\(\[build-system\] requires setuptools<69\) may install the install_requires of a setup\.py "
+            r".* the COPY on line 3 puts setup\.py in /app",
+        ),
+        (
+            "COPY . .\nRUN pip install -e ./sub\n",
+            {"sub/pyproject.toml": _NO_DEPS, "sub/setup.cfg": "[options]\n"},
+            r":4: .*setup\.cfg beside pyproject\.toml instead \(setuptools 61 to 68\.2 do.*"
+            r"puts setup\.cfg in /app/sub",
+        ),
+        (
+            "COPY pyproject.toml ./\nRUN touch setup.py\nRUN pip install .\n",
+            {"pyproject.toml": _NO_DEPS},
+            r":5: .*names no dependencies.*line 4 may put setup\.py in /app",
+        ),
+        # The newest setuptools requires allows is older than 61, which doesn't read [project] at all: the
+        # built project gets a setup.py's or setup.cfg's install_requires, or none, whatever [project] names.
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _SETUPTOOLS_PROJECT.replace('"setuptools"', '"setuptools<61"')},
+            r":4: .*pip builds with a setuptools older than 61 \(\[build-system\] requires setuptools<61\), which "
+            r"doesn't read \[project\]",
+        ),
+        (
+            "COPY . .\nRUN pip install .\n",
+            {
+                "pyproject.toml": _NO_DEPS.replace('"setuptools<69"', '"setuptools==59.6.0"'),
+                "setup.py": "from setuptools import setup\n",
+            },
+            r":4: .*older than 61 \(\[build-system\] requires setuptools==59\.6\.0\), which doesn't read",
+        ),
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _SETUPTOOLS_PROJECT.replace('"setuptools"', '"setuptools~=59.6"')},
+            r":4: .*older than 61 \(\[build-system\] requires setuptools~=59\.6\), which doesn't read",
+        ),
+        # ~= drops a post release: ~=60.0.post1 is >=60.0.post1,==60.*, so below 61.
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _SETUPTOOLS_PROJECT.replace('"setuptools"', '"setuptools~=60.0.post1"')},
+            r":4: .*older than 61 \(\[build-system\] requires setuptools~=60\.0\.post1\)",
+        ),
+        # === matches a version only as written, which says nothing of the release pip finds.
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _SETUPTOOLS_PROJECT.replace('"setuptools"', '"setuptools===70.0"')},
+            r":4: .*requires setuptools===70\.0, which matches only a release whose version is written exactly "
+            r"'70\.0', so the setuptools pip builds with isn't known",
+        ),
+        # setuptools by URL or marker: the version pip builds with isn't known.
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _SETUPTOOLS_PROJECT.replace('"setuptools"', '"setuptools @ file:///wheels"')},
+            r":4: .*requires setuptools by URL, which may be any build of it, so the setuptools pip builds with "
+            r"isn't known",
+        ),
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _SETUPTOOLS_PROJECT.replace('"setuptools"', "\"setuptools; python_version >= '3'\"")},
+            r":4: .*requires setuptools with an environment marker, so the setuptools pip builds with isn't known",
+        ),
+        # A [build-system] pip refuses to build: no requires, or none that names setuptools.
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _SETUPTOOLS_PROJECT.replace('requires = ["setuptools"]\n', "")},
+            r":4: .*\[build-system\] has no requires, which pip refuses to build",
+        ),
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _SETUPTOOLS_PROJECT.replace('"setuptools"', '"wheel"')},
+            r":4: .*requires doesn't name setuptools, so pip has none to build with",
+        ),
+        # A package in [build-system] requires that may be a setuptools plugin: its
+        # setuptools.finalize_distribution_options entry points run in every build, with or without a setup file.
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _SETUPTOOLS_PROJECT.replace('"setuptools"', '"setuptools", "my-plugin>=1"')},
+            r":4: .*requires my-plugin>=1, which may register setuptools plugins "
+            r"\(setuptools\.finalize_distribution_options entry points\) that change the dependencies",
+        ),
+        (
+            "COPY . .\nRUN pip install .\n",
+            {
+                "pyproject.toml": _NO_DEPS.replace(
+                    '"setuptools<69"', '"setuptools", "wheel", "setuptools-git-versioning"'
+                ),
+                "setup.cfg": "[options]\n",
+            },
+            r":4: .*requires setuptools-git-versioning, which may register setuptools plugins",
+        ),
+        # A package the list trusts, but by URL: any build of it, plugins and all.
+        (
+            "COPY . .\nRUN pip install .\n",
+            {"pyproject.toml": _SETUPTOOLS_PROJECT.replace('"setuptools"', '"setuptools", "cython @ file:///c.whl"')},
+            r":4: .*requires cython by URL, which may be any build of it, and it may register setuptools plugins",
+        ),
+        # An editable install whose backend adds editables to its dependencies.
+        (
+            "COPY . .\nRUN pip install -e .\n",
+            {"pyproject.toml": _PDM_PROJECT + '[tool.pdm.build]\neditable-backend = "editables"\n'},
+            r":4: pip install -e \.: pdm-backend's editable-backend = \"editables\" adds editables",
+        ),
+        (
+            "COPY . .\nRUN pip install --editable=.\n",
+            {"pyproject.toml": _HATCH_PROJECT + "[tool.hatch.build.targets.wheel]\ndev-mode-exact = true\n"},
+            r":4: pip install --editable=\.: hatchling's dev-mode-exact adds editables",
+        ),
+        (
+            "COPY . .\nRUN pip install '.[dev]'\n",
+            {"pyproject.toml": _LOCAL_PROJECT.replace('dev = ["fastlib"]', 'dev = ["local-app[nope]"]')},
+            r":4: pip install \.\[dev\]: pyproject\.toml: 'local-app\[nope\]' names unknown extras: nope",
+        ),
+        # A subfolder's pyproject.toml must be where pip reads it, as a COPY puts it there.
+        (
+            "COPY sub/pyproject.toml ./\nRUN pip install ./sub\n",
+            {"sub/pyproject.toml": _LOCAL_PROJECT},
+            ":4: /app/sub/pyproject.toml isn't copied",
+        ),
+        (
+            "COPY pyproject.toml ./\nRUN pip install ./sub\n",
+            {"pyproject.toml": _LOCAL_PROJECT},
+            ":4: /app/sub/pyproject.toml isn't copied",
+        ),
+        (
+            "COPY . .\nRUN pip install sub/\n",
+            {"sub/setup.py": ""},
+            r":4: /app/sub/pyproject.toml isn't copied.*setup\.py or setup\.cfg without",
+        ),
+        (
+            "COPY . .\nRUN sed -i s/purewheel/six/ sub/pyproject.toml\nRUN pip install ./sub\n",
+            {"sub/pyproject.toml": _LOCAL_PROJECT},
+            ":5: pyproject.toml may have been changed by line 4, which names sub/pyproject.toml",
+        ),
+        (
+            "COPY . .\nRUN --mount=type=cache,target=/app/sub pip install ./sub\n",
+            {"sub/pyproject.toml": _LOCAL_PROJECT},
+            ":4: a cache or tmpfs mount over /app/sub covers /app/sub/pyproject.toml",
+        ),
+        (
+            "COPY . .\nRUN pip install ./sub\n",
+            {"sub/pyproject.toml": '[project]\nname = "app"\ndynamic = ["dependencies"]\n'},
+            r":4: pip install \./sub: sub/pyproject\.toml: \[project\] dependencies is dynamic",
+        ),
+        # A local project that a later install requires is what pip finds installed, not PyPI's release.
+        (
+            "COPY . .\nRUN pip install ./core && pip install ./api\n",
+            {"core/pyproject.toml": _CORE, "api/pyproject.toml": _API},
+            r":4: api/pyproject\.toml requires core, the local project `pip install \./core` installed on line 4",
+        ),
+        (
+            "COPY . .\nRUN pip install -e ./core\nRUN pip install -r requirements.txt\n",
+            {"core/pyproject.toml": _CORE, "requirements.txt": "core\n"},
+            r":5: requirements\.txt requires core, the local project `pip install -e \./core` installed on line 4",
+        ),
+    ],
+)
+def test_dockerfile_inputs_local_project_refuses(tmp_path, body, files, error):
+    dockerfile = _context(tmp_path, "FROM python:3.13-slim\nWORKDIR /app\n" + body, [])
+    for name, contents in files.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(contents, encoding="utf-8")
+    with pytest.raises(DockerfileError, match=error):
+        dockerfile_requirements(dockerfile)
+
+
+@pytest.mark.parametrize(
+    ("run", "pyproject", "files"),
+    [
+        # No pdm_build.py anywhere the image may hold one, no hooks: the backend builds what [project] says.
+        ("pip install .", _PDM_PROJECT, {}),
+        ("pip install -e .", _HATCH_PROJECT, {}),
+        # The editables settings only change an editable install.
+        ("pip install .", _PDM_PROJECT + '[tool.pdm.build]\neditable-backend = "editables"\n', {}),
+        ("pip install .", _HATCH_PROJECT + "[tool.hatch.build]\ndev-mode-exact = true\n", {}),
+        # hatch-vcs's build hook only writes a version file.
+        ("pip install -e .", _HATCH_PROJECT + '[tool.hatch.build.hooks.vcs]\nversion-file = "_version.py"\n', {}),
+        ("pip install .", _HATCH_PROJECT + "[tool.hatch.build.targets.wheel.hooks.vcs]\n", {}),
+        # A setup.py beside a [project] that names its dependencies, or whose backend isn't setuptools.
+        ("pip install .", _LOCAL_PROJECT, {"setup.py": "from setuptools import setup\nsetup()\n"}),
+        ("pip install .", _HATCH_PROJECT.replace("dependencies", "#"), {"setup.cfg": "[options]\n"}),
+        # #988: [project] names its dependencies, and the setuptools [build-system] requires allows is 61 or
+        # newer, so it reads [project] over any setup.py or setup.cfg beside it.
+        ("pip install .", _SETUPTOOLS_PROJECT, {"setup.py": "from setuptools import setup\nsetup()\n"}),
+        (
+            "pip install .",
+            _SETUPTOOLS_PROJECT.replace('"setuptools"', '"setuptools>=61"'),
+            {"setup.py": "from setuptools import setup\nsetup()\n"},
+        ),
+        (
+            "pip install .",
+            _SETUPTOOLS_PROJECT.replace('"setuptools"', '"setuptools==61.0.0"'),
+            {"setup.cfg": "[metadata]\n"},
+        ),
+        # [project] names no dependencies, and the setuptools requires allows is 69.5 or newer, which ignores a
+        # setup.py's or setup.cfg's install_requires.
+        (
+            "pip install .",
+            _NO_DEPS.replace('"setuptools<69"', '"setuptools>=69.5"'),
+            {"setup.py": "from setuptools import setup\nsetup(install_requires=['six'])\n"},
+        ),
+        (
+            "pip install .",
+            _NO_DEPS.replace('"setuptools<69"', '"setuptools", "wheel"'),
+            {"setup.cfg": "[options]\n"},
+        ),
+        # No [build-system] at all: pip's default requires installs the latest setuptools, which ignores a
+        # setup.py's or setup.cfg's install_requires even when [project] names no dependencies.
+        (
+            "pip install .",
+            _NO_DEPS.replace(
+                '[build-system]\nrequires = ["setuptools<69"]\nbuild-backend = "setuptools.build_meta"\n\n', ""
+            ),
+            {"setup.cfg": "[options]\n"},
+        ),
+        # Build requirements that register no setuptools plugin able to change the dependencies, with a setup.py or
+        # without: setuptools-scm only sets the version, setuptools-rust adds Rust extensions.
+        (
+            "pip install .",
+            _SETUPTOOLS_PROJECT.replace('"setuptools"', '"setuptools", "setuptools-scm[toml]>=8"'),
+            {},
+        ),
+        (
+            "pip install .",
+            _SETUPTOOLS_PROJECT.replace('"setuptools"', '"setuptools>=64", "setuptools-scm[toml]>=8"'),
+            {"setup.py": "from setuptools import setup\nsetup()\n"},
+        ),
+        (
+            "pip install .",
+            _SETUPTOOLS_PROJECT.replace('"setuptools"', '"setuptools", "setuptools_scm"'),
+            {"setup.cfg": "[metadata]\n"},
+        ),
+        (
+            "pip install .",
+            _SETUPTOOLS_PROJECT.replace(
+                '"setuptools"', '"setuptools", "wheel", "Cython>=3", "numpy>=2", "pybind11", "setuptools-rust"'
+            ),
+            {"setup.py": "from setuptools import setup\nsetup()\n"},
+        ),
+        (
+            "pip install -e .",
+            _SETUPTOOLS_PROJECT.replace('"setuptools"', '"setuptools>=70, <1000"'),
+            {},
+        ),
+    ],
+)
+@pytest.mark.parametrize("workdir", ["/app", "/usr/src/app"])  # the python image's README uses /usr/src/app
+def test_dockerfile_inputs_local_project_reads_backends_without_hooks(tmp_path, run, pyproject, files, workdir):
+    dockerfile = _context(tmp_path, f"FROM python:3.13-slim\nWORKDIR {workdir}\nCOPY . .\nRUN {run}\n", [])
+    (tmp_path / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    for name, contents in files.items():
+        (tmp_path / name).write_text(contents, encoding="utf-8")
+    assert dockerfile_requirements(dockerfile) == [(4, tmp_path / "pyproject.toml")]
+
+
+_NO_BUILD_SYSTEM = '[project]\nname = "a"\nversion = "1"\n'
+
+
+@pytest.mark.parametrize(
+    ("base", "pyproject", "files", "error"),
+    [
+        # Python 3.6 installs setuptools 59.6.0 at most, which doesn't read [project]: every setuptools project.
+        ("python:3.6", _SETUPTOOLS_PROJECT, {}, r"older than 61 \(the newest setuptools Python 3\.6 can install\)"),
+        ("python:3.6-slim", _NO_BUILD_SYSTEM + 'dependencies = ["six"]\n', {}, r"older than 61 \(.*Python 3\.6"),
+        # Python 3.7 stops at 68.0.0, which installs a setup.py's install_requires when [project] names none, whatever
+        # [build-system] requires allows, and with no [build-system] at all.
+        (
+            "python:3.7",
+            _NO_DEPS.replace('"setuptools<69"', '"setuptools"'),
+            {"setup.py": "from setuptools import setup\nsetup(install_requires=['six'])\n"},
+            r"names no dependencies, and the setuptools pip builds with \(the newest setuptools Python 3\.7 can "
+            r"install\) may install the install_requires of a setup\.py",
+        ),
+        (
+            "python:3.7-slim",
+            _NO_BUILD_SYSTEM,
+            {"setup.cfg": "[options]\ninstall_requires = six\n"},
+            r"names no dependencies, .*Python 3\.7 can install\) may install the install_requires of a setup\.cfg",
+        ),
+        # An image wheelgap can't read: its Python, so the setuptools pip builds with, isn't known.
+        ("debian:trixie-slim", _SETUPTOOLS_PROJECT, {}, r"the image's Python isn't known, so the setuptools pip"),
+    ],
+)
+def test_dockerfile_inputs_local_project_refuses_old_setuptools_of_the_image_python(
+    tmp_path, base, pyproject, files, error
+):
+    """#988: pip's build isolation installs the newest setuptools the image's Python can install, so an old Python
+    keeps an old setuptools in play whatever [build-system] requires allows."""
+    dockerfile = _context(tmp_path, f"FROM {base}\nWORKDIR /app\nCOPY . .\nRUN pip install .\n", [])
+    (tmp_path / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    for name, contents in files.items():
+        (tmp_path / name).write_text(contents, encoding="utf-8")
+    with pytest.raises(DockerfileError, match=r":4: pip install \.: .*" + error):
+        # An image wheelgap can't read is checked for the Pythons -p names, which aren't the image's.
+        dockerfile_requirements(dockerfile, pythons=None if base.startswith("python:") else ["3.13"])
+
+
+@pytest.mark.parametrize(
+    ("base", "pyproject", "files"),
+    [
+        # Python 3.7's setuptools 68.0.0 reads [project] when it names its dependencies, setup.py or not.
+        ("python:3.7", _SETUPTOOLS_PROJECT, {"setup.py": "from setuptools import setup\nsetup()\n"}),
+        # Python 3.8 installs setuptools 75.3.4, which ignores a setup.py's install_requires.
+        (
+            "python:3.8",
+            _NO_DEPS.replace('"setuptools<69"', '"setuptools"'),
+            {"setup.py": "from setuptools import setup\nsetup(install_requires=['six'])\n"},
+        ),
+        ("python:3.9-slim", _NO_BUILD_SYSTEM, {"setup.cfg": "[options]\ninstall_requires = six\n"}),
+    ],
+)
+def test_dockerfile_inputs_local_project_reads_setuptools_of_the_image_python(tmp_path, base, pyproject, files):
+    dockerfile = _context(tmp_path, f"FROM {base}\nWORKDIR /app\nCOPY . .\nRUN pip install .\n", [])
+    (tmp_path / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    for name, contents in files.items():
+        (tmp_path / name).write_text(contents, encoding="utf-8")
+    assert dockerfile_requirements(dockerfile) == [(4, tmp_path / "pyproject.toml")]
+
+
+@pytest.mark.parametrize(
+    ("base", "error"),
+    [
+        # Outside the official python image, /usr/src/app may hold the image's own files, pdm_build.py among them.
+        ("debian:trixie-slim", r":5: .*pdm_build\.py .*, and the image may have files in /usr/src/app"),
+        # On it, only what the Dockerfile puts there.
+        (
+            "python:3.13-slim\nRUN touch /usr/src/app/pdm_build.py",
+            r":6: .*line 2 may put pdm_build\.py in /usr/src/app",
+        ),
+    ],
+)
+def test_dockerfile_inputs_local_project_usr_src_app_elsewhere(tmp_path, base, error):
+    dockerfile = _context(
+        tmp_path,
+        f"FROM {base}\nRUN apt-get install -y python3-pip\nWORKDIR /usr/src/app\nCOPY . .\nRUN pip install .\n",
+        [],
+    )
+    (tmp_path / "pyproject.toml").write_text(_PDM_PROJECT, encoding="utf-8")
+    with pytest.raises(DockerfileError, match=error):
+        dockerfile_requirements(dockerfile, pythons=["3.13"])
+
+
+def test_dockerfile_inputs_local_project_reads_subfolders_from_their_copies(tmp_path):
+    # COPY puts each project where pip reads it; an earlier project its dependent doesn't name is no obstacle.
+    dockerfile = _context(
+        tmp_path,
+        "FROM python:3.13-slim\nWORKDIR /app\nCOPY api ./api\nCOPY other.toml core/pyproject.toml\n"
+        "WORKDIR /app/api\nRUN pip install ../api && pip install ../core\n",
+        [],
+    )
+    for name, contents in {"api/pyproject.toml": _API, "other.toml": _CORE}.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(contents, encoding="utf-8")
+    report = InputsReport()
+    assert dockerfile_requirements(dockerfile, report=report) == [
+        (6, tmp_path / "api" / "pyproject.toml"),
+        (6, tmp_path / "other.toml"),
+    ]
+    assert report.project_installs == {
+        tmp_path / "api" / "pyproject.toml": "pip install ../api",
+        tmp_path / "other.toml": "pip install ../core",
+    }
 
 
 def test_dockerfile_inputs_notes_a_version_pip_keeps(tmp_path):
@@ -3680,7 +4522,7 @@ _UV_RUN = "FROM python:3.13\nWORKDIR /app\nCOPY {} ./\nRUN uv pip install --syst
     "requires_python, expected_code",
     [
         (None, 0),
-        (">=3.8,<3.12", 1),
+        (">=3.8,<3.12", 0),
     ],
 )
 def test_cli_dockerfile_inputs_uv_range_end_to_end(
@@ -3729,15 +4571,273 @@ def test_cli_dockerfile_inputs_uv_range_end_to_end(
     package = json.loads(captured.out)["packages"][0]
     assert package["name"] == "uvclirange"
 
+    assert package["version"] == "2.0"
+    assert package["error"] is None
+    assert package["results"] == {"linux-x86_64": "wheel"}
     if requires_python is None:
-        assert package["version"] == "2.0"
-        assert package["error"] is None
-        assert package["results"] == {"linux-x86_64": "wheel"}
+        assert "pip_refuses" not in package
+        assert "pip would refuse" not in captured.err
     else:
-        assert package["results"] == {"linux-x86_64": "unknown"}
-        assert "uv may install uvclirange 2.0" in package["error"]
-        assert "pip would install 1.0" in package["error"]
-        assert "Requires-Python" in package["error"]
+        # #643: uv takes 2.0, ignoring its Requires-Python upper bound, where pip would take 1.0. The answer is uv's,
+        # and says pip refuses that release, as for a pin.
+        assert package["pip_refuses"] == {"uvclirange-2.0-py3-none-any.whl": "requires Python >=3.8,<3.12"}
+        assert "note: 1 package is checked as uv installs it, though pip would refuse it" in captured.err
+        assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--no-cache", "--explain"]) == 0
+        assert (
+            "uvclirange 2.0 on linux-x86_64: checked as uv installs it (uv checks the Requires-Python lower bound); "
+            "pip refuses it: requires Python >=3.8,<3.12"
+        ) in capsys.readouterr().out
+
+
+def test_cli_dockerfile_inputs_uv_range_takes_a_final_release_first(tmp_path, capsys, fake_pypi, monkeypatch):
+    # #643: Django>=4.2,<=5.0rc1 installs 4.2.30 under uv 0.13.10 and 5.0rc1 under pip, on one image.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "djangolike",
+        {
+            "4.2.30": [{"filename": "djangolike-4.2.30-py3-none-any.whl", "requires_python": ">=3.8"}],
+            "5.0rc1": [{"filename": "djangolike-5.0rc1-py3-none-any.whl", "requires_python": ">=3.10"}],
+        },
+    )
+    path = _context(
+        tmp_path,
+        "FROM python:3.11\nWORKDIR /app\nCOPY uv.txt pip.txt ./\nRUN uv pip install --system -r uv.txt\n"
+        "RUN pip install -r pip.txt\n",
+        ["uv.txt", "pip.txt"],
+    )
+    for name in ("uv.txt", "pip.txt"):
+        (tmp_path / name).write_text("djangolike>=4.2,<=5.0rc1\n", encoding="utf-8")
+
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"]) == 0
+    packages = json.loads(capsys.readouterr().out)["packages"]
+    assert sorted((p["version"], p["error"]) for p in packages) == [("4.2.30", None), ("5.0rc1", None)]
+
+
+# requests' own upload times (2.32.2 on 21 May 2024, 2.32.3 on 29 May): uv 0.13.1 installs 2.32.2 for
+# requests>=2.31,<=2.32.3 with --exclude-newer 2024-05-28, and 2.32.3 without it.
+_REQUESTS_LIKE = {
+    "2.31.0": [
+        {
+            "filename": "requestslike-2.31.0-py3-none-any.whl",
+            "upload_time_iso_8601": "2023-05-22T15:12:42.313790Z",
+            "requires_python": ">=3.8",
+        }
+    ],
+    "2.32.2": [
+        {
+            "filename": "requestslike-2.32.2-py3-none-any.whl",
+            "upload_time_iso_8601": "2024-05-21T18:51:29.562156Z",
+            "requires_python": ">=3.8",
+        }
+    ],
+    "2.32.3": [
+        {
+            "filename": "requestslike-2.32.3-py3-none-any.whl",
+            "upload_time_iso_8601": "2024-05-29T15:37:47.027275Z",
+            "requires_python": ">=3.8",
+        },
+        {
+            "filename": "requestslike-2.32.3.tar.gz",
+            "upload_time_iso_8601": "2024-05-29T15:37:49.536140Z",
+            "requires_python": ">=3.8",
+        },
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    ("flag", "version", "error"),
+    [
+        ("", "2.32.3", None),
+        ("--exclude-newer 2024-05-28", "2.32.2", None),
+        ("--exclude-newer=2024-05-29T13:00:00Z", "2.32.2", None),
+        ("--exclude-newer '2024-05-29T15:37:48+00:00'", "2.32.3", None),  # its wheel, not yet its sdist
+        ("--exclude-newer 2024-05-30T00:00:00Z", "2.32.3", None),
+        # A date ends at midnight in the build's time zone: 2.32.3's wheel is before it from UTC-8 westwards (with
+        # TZ=Etc/GMT-14 uv 0.13.1 installs 2.32.2, with TZ=UTC 2.32.3), so the answer is unknown.
+        ("--exclude-newer 2024-05-29", None, "depending on the time zone it runs in"),
+    ],
+)
+def test_cli_dockerfile_inputs_uv_exclude_newer(tmp_path, capsys, fake_pypi, monkeypatch, flag, version, error):
+    # #643: a uv line's --exclude-newer, applied to each file's upload time, for a range in a -r file and on the line.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "requestslike", _REQUESTS_LIKE)
+    path = _context(
+        tmp_path,
+        f"FROM python:3.12\nWORKDIR /app\nCOPY uv.txt ./\nRUN uv pip install --system {flag} -r uv.txt\n"
+        f"RUN uv pip install --system {flag} 'requestslike>=2.31,<=2.32.3'\n",
+        ["uv.txt"],
+    )
+    (tmp_path / "uv.txt").write_text("requestslike>=2.31,<=2.32.3\n", encoding="utf-8")
+
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    packages = json.loads(capsys.readouterr().out)["packages"]
+    assert len(packages) == 2
+    for package in packages:
+        assert package["version"] == version
+        assert (package["error"] is None) if error is None else (error in package["error"])
+
+
+@pytest.mark.parametrize(
+    ("instructions", "versions"),
+    [
+        ("ENV UV_EXCLUDE_NEWER=2024-05-28\nRUN uv pip install --system -r uv.txt", ["2.32.2"]),
+        ("RUN UV_EXCLUDE_NEWER=2024-05-28 uv pip install --system -r uv.txt", ["2.32.2"]),
+        (
+            "ENV UV_EXCLUDE_NEWER 2024-05-28\nRUN UV_EXCLUDE_NEWER=2024-06-01 uv pip install --system -r uv.txt",
+            ["2.32.3"],
+        ),
+        (
+            "ENV UV_EXCLUDE_NEWER=not-a-date\nRUN uv pip install --system --exclude-newer 2024-06-01 -r uv.txt",
+            ["2.32.3"],
+        ),
+        (
+            "ENV UV_EXCLUDE_NEWER=2024-05-28\n"
+            "RUN UV_EXCLUDE_NEWER='' uv pip install --system --exclude-newer 2024-06-01 -r uv.txt",
+            ["2.32.3"],
+        ),
+        (
+            "RUN UV_EXCLUDE_NEWER=2024-05-28 uv pip install --system 'requestslike<=2.32.3' && "
+            "uv pip install --system 'requestslike<=2.32.3'",
+            ["2.32.2", "2.32.3"],
+        ),
+    ],
+)
+def test_cli_dockerfile_uv_cutoff_environment(tmp_path, capsys, fake_pypi, monkeypatch, instructions, versions):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "requestslike", _REQUESTS_LIKE)
+    path = _context(tmp_path, f"FROM python:3.12\nWORKDIR /app\nCOPY uv.txt ./\n{instructions}\n", ["uv.txt"])
+    (tmp_path / "uv.txt").write_text("requestslike<=2.32.3\n", encoding="utf-8")
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    packages = json.loads(capsys.readouterr().out)["packages"]
+    assert all(package["error"] is None for package in packages)
+    assert [package["version"] for package in packages] == versions
+
+
+@pytest.mark.parametrize(
+    ("before", "run", "message"),
+    [
+        ("ENV UV_EXCLUDE_NEWER=\n", "RUN", "UV_EXCLUDE_NEWER must be a date"),
+        ("", 'RUN UV_EXCLUDE_NEWER=""', "UV_EXCLUDE_NEWER must be a date"),
+        ("ENV UV_EXCLUDE_NEWER=$UNKNOWN\n", "RUN", "UV_EXCLUDE_NEWER is set to a value wheelgap can't read"),
+        ("ARG UV_EXCLUDE_NEWER\n", "RUN", "UV_EXCLUDE_NEWER is set to a value wheelgap can't read"),
+        ("ARG UV_EXCLUDE_NEWER=2024-05-28\n", "RUN", "ARG UV_EXCLUDE_NEWER may change"),
+        ("COPY uv.toml ./\nENV UV_EXCLUDE_NEWER=2024-05-28\n", "RUN", "uv.toml, which uv reads"),
+    ],
+)
+def test_dockerfile_uv_cutoff_environment_refuses_unreadable_values(tmp_path, before, run, message):
+    path = _context(tmp_path, f"FROM python:3.12\nWORKDIR /app\n{before}{run} uv pip install --system six\n")
+    (tmp_path / "uv.toml").write_text('exclude-newer = "2024-06-01"\n', encoding="utf-8")
+    with pytest.raises(DockerfileError, match=re.escape(message)):
+        dockerfile_requirements(path)
+
+
+def test_cli_dockerfile_inputs_uv_exclude_newer_pin_uploaded_after(tmp_path, capsys, fake_pypi, monkeypatch):
+    # A pin uploaded after the cutoff is unknown, since uv won't install it; each install keeps its own cutoff, on
+    # one RUN too.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "requestslike", _REQUESTS_LIKE)
+    monkeypatch.setitem(
+        FAKE_INDEX, "otherlike", {"1.0": [{"filename": "otherlike-1.0-py3-none-any.whl", "requires_python": None}]}
+    )
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nRUN uv pip install --system otherlike && "
+        "uv pip install --system --exclude-newer 2024-05-28T00:00:00Z requestslike==2.32.3\n",
+    )
+
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    packages = {p["name"]: p for p in json.loads(capsys.readouterr().out)["packages"]}
+    assert packages["otherlike"]["error"] is None  # no cutoff, so no upload time needed
+    assert "2.32.3 was uploaded after exclude-newer" in packages["requestslike"]["error"]
+
+
+def test_cli_dockerfile_inputs_uv_exclude_newer_date_message_gives_its_span(tmp_path, capsys, fake_pypi, monkeypatch):
+    # A date is read in the build's time zone, so the message gives the span it can fall in, not one end of it.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "requestslike", _REQUESTS_LIKE)
+    path = _context(
+        tmp_path, "FROM python:3.12\nRUN uv pip install --system --exclude-newer 2024-05-28 requestslike==2.32.3\n"
+    )
+
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    (package,) = json.loads(capsys.readouterr().out)["packages"]
+    assert package["error"] == (
+        "2.32.3 was uploaded after exclude-newer (between 2024-05-28T10:00:00Z and 2024-05-29T12:00:00Z, by the "
+        "build's time zone), so uv won't install it"
+    )
+
+
+def test_cli_dockerfile_inputs_uv_exclude_newer_duration_note(tmp_path, capsys, fake_pypi, monkeypatch):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "requestslike", _REQUESTS_LIKE)
+    path = _context(tmp_path, "FROM python:3.12\nRUN uv pip install --system --exclude-newer '3 days' requestslike\n")
+
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    out = capsys.readouterr()
+    assert json.loads(out.out)["packages"][0]["version"] == "2.32.3"
+    assert "a duration counts back from the time of this run" in out.err
+    assert 'exclude-newer = "3 days" is ' in out.err
+
+
+def test_cli_dockerfile_inputs_uv_exclude_newer_without_upload_time(tmp_path, capsys, fake_pypi, monkeypatch):
+    # A file of unknown age makes the package unknown, not assumed old enough.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(
+        FAKE_INDEX, "agelesslike", {"1.0": [{"filename": "agelesslike-1.0-py3-none-any.whl", "requires_python": None}]}
+    )
+    path = _context(tmp_path, "FROM python:3.12\nRUN uv pip install --system --exclude-newer 2024-05-28 agelesslike\n")
+
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    package = json.loads(capsys.readouterr().out)["packages"][0]
+    assert "has no valid upload_time_iso_8601" in package["error"]
+
+
+@pytest.mark.parametrize(
+    ("run", "message"),
+    [
+        (
+            "RUN uv pip install --system --exclude-newer 1month -r requirements.txt",
+            "--exclude-newer must be a date, a timestamp or a duration uv reads",
+        ),
+        (
+            "RUN uv pip install --system --exclude-newer 2024-05-28 -r requirements.txt\n"
+            "RUN uv pip install --system --exclude-newer 2024-05-29 -r requirements.txt",
+            "installed again with another --exclude-newer than on line 4",
+        ),
+        (
+            "RUN uv pip install --system -r requirements.txt\n"
+            "RUN uv pip install --system --exclude-newer 2024-05-29 -r requirements.txt",
+            "installed again with another --exclude-newer than on line 4",
+        ),
+        ("RUN uv pip install --system --exclude-newer-package requests=2024-05-28 -r requirements.txt", "only reads"),
+    ],
+)
+def test_dockerfile_requirements_refuses_exclude_newer_it_cant_read(tmp_path, run, message):
+    path = _context(tmp_path, f"FROM python:3.12\nWORKDIR /app\nCOPY requirements.txt ./\n{run}\n")
+    with pytest.raises(DockerfileError, match=re.escape(message)):
+        dockerfile_requirements(path, uv_installs=set())
+
+
+def test_dockerfile_requirements_reads_exclude_newer(tmp_path):
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nWORKDIR /app\nCOPY requirements.txt ./\n"
+        "RUN uv pip install --system --exclude-newer=2024-05-28 -r requirements.txt six\n",
+    )
+    report = InputsReport()
+    assert dockerfile_requirements(path, uv_installs=set(), report=report) == [(4, tmp_path / "requirements.txt")]
+    assert report.exclude_newer == {tmp_path / "requirements.txt": "2024-05-28"}
+    assert report.named == [(4, ["six"], True)]
+    assert report.named_exclude_newer == ["2024-05-28"]
 
 
 def test_cli_dockerfile_inputs_uv_bare_name_end_to_end(tmp_path, capsys, fake_pypi, monkeypatch):
@@ -3878,7 +4978,7 @@ def test_dockerfile_requirements_refuses_pip_only_flags_on_a_uv_line(tmp_path, f
         r"--no-editable, --no-editable-package NAME, --refresh-package NAME, --reinstall-package NAME, --link-mode, "
         r"--output-format, --color, "
         r"--keyring-provider, --break-system-packages, --no-break-system-packages, --strict, "
-        r"--no-python-downloads, --system-certs and --no-deps for uv"
+        r"--no-python-downloads, --system-certs, --no-deps and --exclude-newer DATE for uv"
     )
     with pytest.raises(DockerfileError, match=message):
         dockerfile_requirements(path, uv_installs=set())
@@ -4502,6 +5602,13 @@ def test_dockerfile_requirements_uv_refuses_option_lines_in_every_file_it_reads(
         ("--pre -r base.txt", "--pre"),
         ("-rbase.txt", "-r"),  # uv: "Expected '=' or whitespace"
         ("-e .", "-e"),
+        # #690: only a listed PyPI mirror's exact HTTPS simple index, and its --trusted-host.
+        ("-i http://mirrors.aliyun.com/pypi/simple", "-i"),
+        ("-i=https://mirrors.aliyun.com/pypi/simple", "-i"),
+        ("--index-url https://example.test/simple", "--index-url"),
+        ("--index-url https://mirrors.aliyun.com/pypi/simple extra", "--index-url"),
+        ("--extra-index-url https://mirrors.aliyun.com/pypi/simple", "--extra-index-url"),
+        ("--trusted-host example.test", "--trusted-host"),
     ],
 )
 def test_dockerfile_requirements_uv_refuses_other_option_lines(tmp_path, line, option):
@@ -5870,7 +6977,7 @@ def test_cli_dockerfile_inputs_warns_about_a_project_script_after_the_install(tm
         ),
         (_INSTALL + "RUN /venv/bin/python -m pip install -r requirements.txt\n", ":5: .*which Python /venv/bin/python"),
         (_INSTALL + "RUN apt-get update && pip install --pre numpy\n", ":5: pip install --pre: --dockerfile-inputs"),
-        (_INSTALL + "RUN pip install .\n", ":5: pip install \\."),
+        (_INSTALL + "RUN pip install .\n", ":5: /app/pyproject.toml isn't copied"),
         # An install that may not run, or may fail without failing the build.
         (
             "RUN pip install -r requirements.txt || true\n",
@@ -6341,6 +7448,10 @@ def test_dockerfile_requirements_reads_uv_setting_values_across_stages(tmp_path,
         ("UV_BREAK_SYSTEM_PACKAGES=maybe", None),
         ("UV_LINK_MODE=bogus", ":3: ENV UV_LINK_MODE=bogus is not a value uv takes"),
         ("UV_NO_EDITABLE=x", ":3: ENV UV_NO_EDITABLE=x is not a value uv takes"),
+        # #690: pip's index isn't uv's, and uv checks a lock against the index it is given.
+        ("PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple", None),
+        ("UV_INDEX_URL=https://mirrors.aliyun.com/pypi/simple", ":5: uv sync with ENV UV_INDEX_URL on line 3 isn't"),
+        ("UV_DEFAULT_INDEX=https://mirrors.aliyun.com/pypi/simple", ":5: uv sync with ENV UV_DEFAULT_INDEX on line 3"),
     ],
 )
 def test_dockerfile_inputs_uv_sync_refuses_only_uv_settings_it_reads(tmp_path, setting, error):
@@ -6359,7 +7470,7 @@ _RISKY = (
     "PIP_REQUIRE_HASHES PIP_FIND_LINKS PIP_NO_INDEX PIP_TRUSTED_HOST PIP_CONFIG_FILE PIP_USER PIP_TARGET PIP_PYTHON "
     "PIP_NO_DEPS PIP_UPGRADE_STRATEGY PIP_USE_FEATURE PIP_VERSION PIP_SOMETHING_NEW PIP_index_url UV_INDEX "
     "UV_INDEX_URL UV_DEFAULT_INDEX UV_EXTRA_INDEX_URL UV_FIND_LINKS UV_INDEX_STRATEGY UV_NO_BINARY "
-    "UV_NO_BINARY_PACKAGE UV_NO_BUILD UV_PRERELEASE UV_RESOLUTION UV_EXCLUDE_NEWER UV_CONSTRAINT UV_OVERRIDE "
+    "UV_NO_BINARY_PACKAGE UV_NO_BUILD UV_PRERELEASE UV_RESOLUTION UV_CONSTRAINT UV_OVERRIDE "
     "UV_PYTHON UV_PYTHON_PREFERENCE UV_CONFIG_FILE UV_NO_CONFIG UV_TORCH_BACKEND UV_SOMETHING_NEW"
 ).split()
 
@@ -6541,6 +7652,15 @@ def _named(tmp_path, body, build_args=None, head="FROM python:3.13\nWORKDIR /app
         ("pip install --upgrade pip poetry==1.8.3", ["pip", "poetry==1.8.3"]),
         # A bare name is a requirement to pip even when a folder of that name exists.
         ("pip install app", ["app"]),
+        # #690: a listed PyPI mirror is read as PyPI (with a note), its --trusted-host too.
+        ("pip install -i https://mirrors.aliyun.com/pypi/simple six", ["six"]),
+        ("pip install six --index-url=https://pypi.tuna.tsinghua.edu.cn/simple/", ["six"]),
+        (
+            "pip install --index-url https://mirrors.cloud.tencent.com/pypi/simple "
+            "--trusted-host mirrors.cloud.tencent.com six",
+            ["six"],
+        ),
+        ("pip install --trusted-host=mirrors.ustc.edu.cn six -i 'https://mirrors.ustc.edu.cn/pypi/simple'", ["six"]),
     ],
 )
 def test_dockerfile_requirements_reads_requirements_named_on_the_install_line(tmp_path, run, names):
@@ -6596,14 +7716,24 @@ _ANOTHER_INDEX = (
     ("run", "error"),
     [
         # The project itself, a path, a file: named precisely, for a later version to read.
-        ("pip install .", ":4: pip install \\.: a project folder or a file is installed here"),
-        ("pip install ./pkg", ":4: pip install \\./pkg: a project folder or a file"),
-        ("pip install '.[mcp]'", ":4: pip install \\.\\[mcp\\]: a project folder or a file"),
-        ("pip install /src[qdrant,local]", ":4: pip install /src\\[qdrant,local\\]: a project folder or a file"),
+        ("pip install --no-deps .", ":4: pip install \\.: a project folder or a file"),
+        ("pip install . six", ":4: pip install \\.: a project folder or a file"),
+        ("uv pip install --system .", ":4: uv pip install \\.: a project folder or a file"),
+        ("pip install ./pkg six", ":4: pip install \\./pkg: a project folder or a file"),
+        ("pip install --upgrade '.[mcp]'", ":4: pip install \\.\\[mcp\\]: a project folder or a file"),
+        ("pip install -q /src[qdrant,local]", ":4: pip install /src\\[qdrant,local\\]: a project folder or a file"),
+        ("pip install . ./sub", ":4: pip install \\.: a project folder or a file .* alone on the line"),
+        ("pip install '.[a[b]]'", ":4: pip install \\.\\[a\\[b\\]\\]: a project folder or a file"),
+        ("pip install '.[]'", ":4: pip install \\.\\[\\]: a project folder or a file"),
+        ("pip install './sub;python_version>\"3\"'", ":4: pip install \\./sub;.*: a project folder or a file"),
+        ("pip install ./sub@1", ":4: pip install \\./sub@1: a project folder or a file"),
         ("pip install dist/app-1.0-py3-none-any.whl", ":4: pip install dist/app-1.0-py3-none-any.whl: a project"),
         ("pip install app-1.0-py3-none-any.whl", ":4: pip install app-1.0-py3-none-any.whl: a project folder or"),
         ("pip install app-1.0.tar.gz six", ":4: pip install app-1.0.tar.gz: a project folder or a file"),
-        ("pip install -e .", ":4: pip install -e: an editable install of a project folder"),
+        ("pip install --no-deps -e .", ":4: pip install -e: an editable install of a project folder"),
+        ("pip install -e --no-cache-dir .", ":4: pip install -e: an editable install of a project folder"),
+        ("pip install -e . -e ./sub", ":4: pip install -e: an editable install of a project folder"),
+        ("pip install -e=.", ":4: pip install -e: an editable install of a project folder"),
         ("pip install --editable=. six", ":4: pip install --editable: an editable install"),
         ("uv pip install --system -e .", ":4: uv pip install -e: an editable install"),
         # A URL: never echoed.
@@ -6630,6 +7760,44 @@ _ANOTHER_INDEX = (
         ("pip install -r requirements.txt --extra-index-url https://example.test/simple", ":4: .*--extra-index-url"),
         ("uv pip install --system --index https://example.test/simple six==1.16.0", ":4: uv pip install --index: "),
         ("uv pip install --system --default-index=https://example.test/simple six==1.16.0", ":4: .*--default-index"),
+        # #690: only the exact HTTPS simple index of a listed PyPI mirror, alone, is read as PyPI.
+        ("pip install -i http://mirrors.aliyun.com/pypi/simple six", ":4: pip install -i: " + _ANOTHER_INDEX),
+        ("pip install -i https://user:secret@mirrors.aliyun.com/pypi/simple six", ":4: pip install -i: "),
+        ("pip install -i https://mirrors.aliyun.com:443/pypi/simple six", ":4: pip install -i: "),
+        ("pip install -i 'https://mirrors.aliyun.com/pypi/simple?secret' six", ":4: pip install -i: "),
+        ("pip install -i 'https://mirrors.aliyun.com/pypi/simple#secret' six", ":4: pip install -i: "),
+        ("pip install -i https://mirrors.aliyun.com/simple six", ":4: pip install -i: "),
+        ("pip install -i https://mirrors.aliyun.com/pypi/simple/secret six", ":4: pip install -i: "),
+        ("pip install -i https://mirror.baidu.com/pypi/simple six", ":4: pip install -i: "),
+        # Huawei's pages drop PyPI's yanked marks: pip there takes a release PyPI would skip.
+        ("pip install -i https://repo.huaweicloud.com/repository/pypi/simple six", ":4: pip install -i: "),
+        ("pip install -i https://pypi.doubanio.com/simple six", ":4: pip install -i: "),
+        ("pip install -i https://mirrors.aliyun.com.example.test/pypi/simple six", ":4: pip install -i: "),
+        ("pip install -ihttps://mirrors.aliyun.com/pypi/simple six", ":4: pip install -i: "),
+        ("pip install -i $MIRROR six", ":4: pip install -i: "),
+        (
+            "pip install -i https://mirrors.aliyun.com/pypi/simple --extra-index-url https://example.test/simple six",
+            ":4: pip install --extra-index-url: " + _ANOTHER_INDEX,
+        ),
+        (
+            "pip install -i https://mirrors.aliyun.com/pypi/simple -i https://pypi.tuna.tsinghua.edu.cn/simple six",
+            ":4: pip install -i: ",
+        ),
+        (
+            "pip install -i https://mirrors.aliyun.com/pypi/simple --trusted-host example.test six",
+            ":4: pip install -i: ",
+        ),
+        ("pip install -i https://mirrors.aliyun.com/pypi/simple --no-index six", ":4: pip install --no-index: "),
+        ("pip install -i https://mirrors.aliyun.com/pypi/simple -f /wheels six", ":4: pip install -f: "),
+        (
+            "uv pip install --system --default-index https://mirrors.aliyun.com/pypi/simple "
+            "--index https://example.test/simple six==1.16.0",
+            ":4: uv pip install --index: ",
+        ),
+        (
+            "pip install --default-index https://mirrors.aliyun.com/pypi/simple six",
+            ":4: pip install --default-index: --dockerfile-inputs only reads",
+        ),
         # Values that aren't known, and flags that change what is picked.
         ("pip install six==$VERSION", ":4: .*six==\\$VERSION isn't a value --dockerfile-inputs can read"),
         ("pip install $PACKAGES", ":4: .*\\$PACKAGES isn't a value"),
@@ -6784,6 +7952,217 @@ def test_cli_dockerfile_inputs_pytorch_index_has_unknown_rows_without_lookups(
     assert index not in out + err
 
 
+@pytest.mark.parametrize("requirements", ["torch==2.9.1", "-r requirements.txt"])
+def test_cli_dockerfile_inputs_pytorch_index_reads_pip_flags(tmp_path, capsys, fake_pypi, requirements):
+    index = "https://download.pytorch.org/whl/cpu"
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nWORKDIR /app\nCOPY requirements.txt .\n"
+        f"RUN pip install --no-cache-dir --progress-bar off {requirements} --extra-index-url {index} "
+        "--root-user-action=ignore --upgrade -q --quiet --disable-pip-version-check "
+        "-U --retries 3 --timeout=30 --no-compile --break-system-packages\n",
+    )
+    (tmp_path / "requirements.txt").write_text("torch==2.9.1\n", encoding="utf-8")
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json"]) == 1
+    out, err = capsys.readouterr()
+    report = json.loads(out)
+    assert report["summary"]["complete"] is False
+    assert [(row["name"], set(row["results"].values())) for row in report["packages"]] == [("torch", {"unknown"})]
+    assert index not in out + err
+    assert fake_pypi == []
+
+
+def _pytorch_listing(monkeypatch, listing):
+    """#958: answer pypi.fetch_pytorch_listing with `listing` (or raise it, if it's an exception); the list it
+    returns records each index asked for."""
+    from wheelgap import pytorch
+
+    calls = []
+
+    def fetch_pytorch_listing(index, timeout=10.0, deadline=None):
+        calls.append(index)
+        assert deadline is not None  # the whole request is cut off
+        if isinstance(listing, Exception):
+            raise listing
+        return listing
+
+    monkeypatch.setattr(pytorch.pypi, "fetch_pytorch_listing", fetch_pytorch_listing)
+    return calls
+
+
+def _rows(capsys) -> tuple[dict, str]:
+    out, err = capsys.readouterr()
+    return {row["name"]: set(row["results"].values()) for row in json.loads(out)["packages"]}, err
+
+
+def test_cli_dockerfile_inputs_pytorch_index_narrows_unknowns_to_the_names_it_serves(
+    tmp_path, capsys, fake_pypi, monkeypatch
+):
+    """#958: with the index's name listing read, a name it doesn't serve is checked on PyPI as usual; only the
+    names it serves stay `unknown`. One request per index."""
+    index = "https://download.pytorch.org/whl/cpu"
+    calls = _pytorch_listing(
+        monkeypatch, '<html><a href="torch/">torch</a><br/><a href="torchvision/">torchvision</a></html>'
+    )
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nWORKDIR /app\n"
+        "RUN pip install torch torchvision nowheels==0.9 purewheel==3.1 --extra-index-url "
+        f"{index}\n",
+    )
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json"]) == 1
+    rows, err = _rows(capsys)
+    assert rows["torch"] == {"unknown"} and rows["torchvision"] == {"unknown"}
+    assert rows["nowheels"] == {"source"} and rows["purewheel"] == {"wheel"}  # checked on PyPI, not unknown
+    assert f"{path}:3" in err  # the line is still named for the unknowns
+    assert "wasn't read" not in err
+    assert calls == [index]  # one request for the whole line
+    # Looked up in parallel, so in any order.
+    assert sorted(fake_pypi) == ["https://pypi.org/pypi/nowheels/0.9/json", "https://pypi.org/pypi/purewheel/3.1/json"]
+
+
+@pytest.mark.parametrize("installer", ["pip install", "uv pip install --system"])
+def test_cli_dockerfile_inputs_pytorch_index_url_narrows_nothing(tmp_path, capsys, fake_pypi, monkeypatch, installer):
+    """#958: with --index-url, pip and uv look at PyTorch's index alone, so a name it doesn't serve fails to
+    install rather than coming from PyPI: every name stays `unknown`, and no listing is asked for."""
+    calls = _pytorch_listing(monkeypatch, '<a href="torch/">torch</a>')
+    path = _context(
+        tmp_path,
+        f"FROM python:3.12\nRUN {installer} torch flask==3.1.0 --index-url https://download.pytorch.org/whl/cpu\n",
+    )
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json"]) == 1
+    rows, err = _rows(capsys)
+    assert rows == {"torch": {"unknown"}, "flask": {"unknown"}}
+    assert calls == []
+    assert fake_pypi == []
+
+
+def test_cli_dockerfile_inputs_pytorch_index_names_compare_canonically(tmp_path, capsys, fake_pypi, monkeypatch):
+    """#958: names match as pip matches them (PEP 503): `Zope.Interface` and `typing_extensions` are the
+    listing's `zope-interface` and `typing-extensions`, so they stay `unknown`."""
+    _pytorch_listing(
+        monkeypatch,
+        '<a href="zope-interface/">zope-interface</a><a href="Typing_Extensions/">Typing_Extensions</a>',
+    )
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nRUN pip install Zope.Interface==7.2 typing__extensions==4.12.2 purewheel==3.1 "
+        "--extra-index-url https://download.pytorch.org/whl/cpu\n",
+    )
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json"]) == 1
+    rows, _ = _rows(capsys)
+    assert rows == {"Zope.Interface": {"unknown"}, "typing__extensions": {"unknown"}, "purewheel": {"wheel"}}
+    assert fake_pypi == ["https://pypi.org/pypi/purewheel/3.1/json"]
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [
+        OSError("no route to the index"),
+        "<html><body>Access denied</body></html>",  # no anchor at all
+        '<a href="torch/">torch</a><a href="../">up</a>',  # an anchor that isn't a project
+        '<a href="torch/">torch</a><a href="purewheel/">something else</a>',  # text that isn't its href
+        '<a href="torch/" class="x">torch</a>',  # not the plain anchor form
+    ],
+)
+def test_cli_dockerfile_inputs_pytorch_index_listing_unreadable_leaves_everything_unknown(
+    tmp_path, capsys, fake_pypi, monkeypatch, listing
+):
+    """#958: a listing that can't be read (unreachable, not a page of project anchors) must not turn unknowns into
+    "fine": every name on the line stays `unknown`, as before, with a note."""
+    index = "https://download.pytorch.org/whl/cu126"
+    calls = _pytorch_listing(monkeypatch, listing)
+    path = _context(tmp_path, f"FROM python:3.12\nRUN pip install torch purewheel==3.1 --extra-index-url {index}\n")
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json"]) == 1
+    rows, err = _rows(capsys)
+    assert rows == {"torch": {"unknown"}, "purewheel": {"unknown"}}  # nothing marked fine by a failed listing
+    assert calls == [index]
+    assert fake_pypi == []
+    assert f"{path}:2: the list of names PyTorch's index serves wasn't read (it couldn't be read)" in err
+    assert index not in err  # index URLs are never printed
+
+
+def test_cli_dockerfile_inputs_pytorch_index_offline_sends_no_request(tmp_path, capsys, fake_pypi, monkeypatch):
+    """#958: --offline sends no request at all and leaves every name `unknown`, with a note."""
+    calls = _pytorch_listing(monkeypatch, '<a href="torch/">torch</a>')
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nRUN pip install torch purewheel==3.1 --extra-index-url https://download.pytorch.org/whl/cpu\n",
+    )
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--offline"]) == 1
+    rows, err = _rows(capsys)
+    assert rows == {"torch": {"unknown"}, "purewheel": {"unknown"}}
+    assert calls == []
+    assert "wasn't read (--offline reads no index)" in err
+
+
+def test_cli_dockerfile_inputs_pytorch_index_narrows_a_requirements_file_too(tmp_path, capsys, fake_pypi, monkeypatch):
+    """#958: the names a -r file on the PyTorch line names get the same narrowing, and the listing is cached, so
+    a second run sends no request; a stale one, --online and --no-cache ask again, and --no-cache saves nothing."""
+    import time as _time
+
+    from wheelgap import cache
+
+    index = "https://download.pytorch.org/whl/cpu"
+    calls = _pytorch_listing(monkeypatch, '<a href="torch/">torch</a>')
+    folder = tmp_path / "runs"
+    folder.mkdir()
+
+    def run(count: int, *flags: str) -> dict:
+        path = _context(
+            folder / f"run{count}",
+            "FROM python:3.12\nWORKDIR /app\nCOPY requirements.txt .\n"
+            f"RUN pip install -r requirements.txt --extra-index-url {index}\n",
+        )
+        (folder / f"run{count}" / "requirements.txt").write_text("torch==2.9.1\nnowheels==0.9\n", encoding="utf-8")
+        assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", *flags]) == 1
+        rows, _ = _rows(capsys)
+        assert rows == {"torch": {"unknown"}, "nowheels": {"source"}}
+        return rows
+
+    run(1)
+    assert calls == [index]
+    run(2)
+    assert calls == [index]  # the disk cache answered: no second request
+    run(3, "--online")
+    assert calls == [index] * 2  # --online asks again
+    run(4, "--no-cache")
+    assert calls == [index] * 3
+    monkeypatch.setattr(cache, "_now", lambda: _time.time() + 2 * cache.MAX_AGE)  # the listing went stale
+    run(5, "--no-cache")
+    assert calls == [index] * 4
+    run(6)
+    assert calls == [index] * 5  # asked again once stale: --no-cache saved no fresh listing
+    run(7)
+    assert calls == [index] * 5  # and this run's is cached again
+
+
+def test_fetch_pytorch_listing_only_asks_pytorchs_host(monkeypatch):
+    """#958: the listing request goes only to https://download.pytorch.org, once, capped, and names no package."""
+    seen = []
+
+    def fetch_text(url, max_bytes, timeout=20.0, attempts=4, deadline=None):
+        seen.append((url, max_bytes, attempts))
+        return ""
+
+    monkeypatch.setattr(pypi, "fetch_text", fetch_text)
+    pypi.fetch_pytorch_listing("https://download.pytorch.org/whl/cpu")
+    pypi.fetch_pytorch_listing("https://DOWNLOAD.pytorch.org/whl/cu126/")
+    assert seen == [
+        ("https://download.pytorch.org/whl/cpu/", pypi.PYTORCH_LISTING_MAX_BYTES, 1),
+        ("https://DOWNLOAD.pytorch.org/whl/cu126/", pypi.PYTORCH_LISTING_MAX_BYTES, 1),
+    ]
+    for url in (
+        "http://download.pytorch.org/whl/cpu",
+        "https://download.pytorch.org.example/whl/cpu",
+        "https://user@download.pytorch.org/whl/cpu",
+        "https://download.pytorch.org:8443/whl/cpu",
+    ):
+        with pytest.raises(ValueError):
+            pypi.fetch_pytorch_listing(url)
+    assert len(seen) == 2
+
+
 @pytest.mark.parametrize(
     "tail",
     [
@@ -6796,9 +8175,16 @@ def test_cli_dockerfile_inputs_pytorch_index_has_unknown_rows_without_lookups(
         "--index-url https://download.pytorch.org.example.test/private",
         "--index-url https://download.pytorch.org/private --extra-index-url https://example.test/secret",
         "--index-url https://download.pytorch.org/private --find-links /wheels",
-        "--index-url https://download.pytorch.org/private -r requirements.txt",
         "-i https://download.pytorch.org/private",
         "--index-url https://download.pytorch.org/private && pip install purewheel",
+        "--index-url https://download.pytorch.org/private --no-deps",
+        "--index-url https://download.pytorch.org/private -c constraints.txt",
+        "--index-url https://download.pytorch.org/private --no-binary=:all:",
+        "--index-url https://download.pytorch.org/private --only-binary=:all:",
+        "--index-url https://download.pytorch.org/private --pre",
+        "--index-url https://download.pytorch.org/private --platform win_amd64",
+        "--index-url https://download.pytorch.org/private --progress-bar invalid",
+        "--progress-bar --index-url https://download.pytorch.org/private off",
     ],
 )
 def test_cli_dockerfile_inputs_pytorch_index_refuses_other_forms_without_echo_or_lookups(
@@ -6914,7 +8300,7 @@ def test_cli_dockerfile_inputs_uv_pytorch_index_has_unknown_rows_without_lookups
     "install_line",
     [
         "RUN uv pip install torch --index-url https://download.pytorch.org/whl/cpu\n",
-        "RUN uv pip install --system -r requirements.txt --index-url https://download.pytorch.org/whl/cpu\n",
+        "RUN uv pip install --system torch -c requirements.txt --index-url https://download.pytorch.org/whl/cpu\n",
         "RUN uv pip install --system --system torch --index-url https://download.pytorch.org/whl/cpu\n",
         "ENV UV_LINK_MODE=bogus\nRUN uv pip install --system torch --index-url https://download.pytorch.org/whl/cpu\n",
         "RUN uv pip install --system torch --index-url https://user:indexsecret@download.pytorch.org/private\n",
@@ -6971,6 +8357,522 @@ def test_cli_dockerfile_inputs_uv_pytorch_index_flag_overrides_env_and_refuses_d
     assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--deps", "--json"]) == 2
     assert "--deps" in json.loads(capsys.readouterr().out)["error"]["message"]
     assert fake_pypi == []
+
+
+@pytest.mark.parametrize("index_option", ["--index-url ", "--extra-index-url="])
+@pytest.mark.parametrize("req_option", ["-r", "--requirement", "--requirements"])
+def test_cli_dockerfile_inputs_uv_r_pytorch_index_has_unknown_rows_without_lookups(
+    tmp_path, capsys, fake_pypi, index_option, req_option
+):
+    index = "https://download.pytorch.org/whl/cpu"
+    path = _context(
+        tmp_path,
+        "FROM python:3.12-slim\nWORKDIR /app\nCOPY requirements-torch.txt requirements.txt .\n"
+        f"RUN uv pip install --system {req_option} requirements-torch.txt {index_option}{index}\n"
+        "RUN uv pip install --system -r requirements.txt\n",
+    )
+    (tmp_path / "requirements-torch.txt").write_text("torch==2.9.1+cpu\ntorchvision==0.24.1+cpu\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("Torch==2.9.1\npurewheel==3.1\n", encoding="utf-8")
+    argv = ["--dockerfile", str(path), "--dockerfile-inputs", "--no-cache"]
+    assert main([*argv, "--json", "--online", "--explain"]) == 1
+    out, err = capsys.readouterr()
+    report = json.loads(out)
+    rows = report["packages"]
+    assert sorted(row["name"] for row in rows) == ["Torch", "purewheel", "torch", "torchvision"]
+    for row in rows:
+        if row["name"] == "purewheel":
+            assert set(row["results"].values()) == {"wheel"}
+            assert row["error"] is None
+        else:
+            # The later file's Torch is unknown too: uv may keep the version the PyTorch line installed.
+            assert set(row["results"].values()) == {"unknown"}
+            assert f"{path}:4" in row["error"]
+    assert report["summary"]["complete"] is False
+    assert index not in out + err
+    assert fake_pypi == ["https://pypi.org/pypi/purewheel/3.1/json"]
+
+
+def test_cli_dockerfile_inputs_uv_r_pytorch_index_reads_names_beside_the_file(tmp_path, capsys, fake_pypi):
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nWORKDIR /app\nCOPY requirements.in .\nENV UV_SYSTEM_PYTHON=1\n"
+        "RUN uv pip install torch==2.9.1 -r requirements.in --index-url https://download.pytorch.org/private\n",
+        files=("requirements.in",),
+    )
+    (tmp_path / "requirements.in").write_text("torchvision==0.24.1\n", encoding="utf-8")
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"]) == 1
+    out, err = capsys.readouterr()
+    rows = json.loads(out)["packages"]
+    assert sorted(row["name"] for row in rows) == ["torch", "torchvision"]
+    for row in rows:
+        assert set(row["results"].values()) == {"unknown"}
+        assert f"{path}:5:" in row["error"]
+    assert "download.pytorch.org/private" not in out + err
+    assert fake_pypi == []
+
+
+@pytest.mark.parametrize(
+    "install_line",
+    [
+        # uv reads these by their names (a project, a lock, a script), not as requirements files.
+        "RUN uv pip install --system -r pyproject.toml --index-url https://download.pytorch.org/whl/cpu\n",
+        "RUN uv pip install --system -r pylock.toml --index-url https://download.pytorch.org/whl/cpu\n",
+        "RUN uv pip install --system -r deps.py --index-url https://download.pytorch.org/whl/cpu\n",
+        # Not a plain FILE.
+        'RUN uv pip install --system -r "requirements-torch.txt" --index-url https://download.pytorch.org/whl/cpu\n',
+        "RUN uv pip install --system -r $REQS --index-url https://download.pytorch.org/whl/cpu\n",
+        # uv reads the word after -r as FILE, so this line has no index option.
+        "RUN uv pip install --system -r --index-url https://download.pytorch.org/whl/cpu requirements-torch.txt\n",
+        "RUN uv pip install -r requirements-torch.txt --index-url https://download.pytorch.org/whl/cpu\n",
+        "RUN uv pip install --system -r requirements-torch.txt -c requirements-torch.txt "
+        "--index-url https://download.pytorch.org/whl/cpu\n",
+        "RUN uv pip install --system -r requirements-torch.txt --index-url https://user:secret@download.pytorch.org/x\n",
+    ],
+)
+def test_cli_dockerfile_inputs_uv_r_pytorch_index_refuses_bad_forms(tmp_path, capsys, fake_pypi, install_line):
+    names = ("requirements-torch.txt", "pyproject.toml", "pylock.toml", "deps.py")
+    path = _context(tmp_path, f"FROM python:3.12\nWORKDIR /app\nCOPY {' '.join(names)} .\n{install_line}", files=names)
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json"]) == 2
+    out, err = capsys.readouterr()
+    assert json.loads(out)["error"]["type"] == "DockerfileError"
+    assert f"{path}:4" in err
+    assert "://" not in out + err
+    assert "secret" not in out + err
+    assert fake_pypi == []
+
+
+def test_cli_dockerfile_inputs_uv_r_pytorch_index_marks_an_included_file(tmp_path, capsys, fake_pypi):
+    # As with pip: a file the PyTorch line's file includes holds packages from that index too.
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nWORKDIR /app\nCOPY requirements-torch.txt inc.txt .\n"
+        "RUN uv pip install --system -r requirements-torch.txt --index-url https://download.pytorch.org/whl/cpu\n"
+        "RUN uv pip install --system -r inc.txt\n",
+        files=("requirements-torch.txt", "inc.txt"),
+    )
+    (tmp_path / "requirements-torch.txt").write_text("-r inc.txt\ntorch==2.9.1\n", encoding="utf-8")
+    (tmp_path / "inc.txt").write_text("torchvision==0.24.1\n", encoding="utf-8")
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"]) == 1
+    rows = json.loads(capsys.readouterr().out)["packages"]
+    assert sorted(row["name"] for row in rows) == ["torch", "torchvision", "torchvision"]
+    for row in rows:
+        assert set(row["results"].values()) == {"unknown"}
+        assert f"{path}:4:" in row["error"]
+    assert fake_pypi == []
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        # An index of its own in the file: uv would use it too, so the line isn't read.
+        "--extra-index-url https://user:filesecret@mirror.example.test/simple\ntorch==2.9.1\n",
+        # An include uv reads as a project, not a requirements file.
+        "-r pyproject.toml\ntorch==2.9.1\n",
+    ],
+)
+def test_cli_dockerfile_inputs_uv_r_pytorch_index_refuses_what_the_file_says(tmp_path, capsys, fake_pypi, contents):
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nWORKDIR /app\nCOPY requirements-torch.txt pyproject.toml .\n"
+        "RUN uv pip install --system -r requirements-torch.txt --index-url https://download.pytorch.org/whl/cpu\n",
+        files=("requirements-torch.txt", "pyproject.toml"),
+    )
+    (tmp_path / "requirements-torch.txt").write_text(contents, encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "app"\nversion = "0"\n', encoding="utf-8")
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json"]) == 2
+    out, err = capsys.readouterr()
+    assert json.loads(out)["error"]["type"] == "DockerfileError"
+    assert f"{path}:4" in err
+    assert "filesecret" not in out + err
+    assert fake_pypi == []
+
+
+def test_cli_dockerfile_inputs_uv_r_pytorch_index_refuses_a_missing_file(tmp_path, capsys, fake_pypi):
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nWORKDIR /app\nCOPY requirements-torch.txt .\n"
+        "RUN uv pip install --system -r missing.txt --index-url https://download.pytorch.org/whl/cpu\n",
+        files=("requirements-torch.txt",),
+    )
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json"]) == 2
+    out, err = capsys.readouterr()
+    assert json.loads(out)["error"]["type"] == "DockerfileError"
+    assert f"{path}:4: " in err
+    assert "/app/missing.txt isn't" in err
+    assert "://" not in out + err
+    assert fake_pypi == []
+
+
+@pytest.mark.parametrize("index_option", ["--index-url ", "--extra-index-url="])
+@pytest.mark.parametrize("req_option", ["-r ", "-r", "--requirement ", "--requirement="])
+def test_cli_dockerfile_inputs_pip_r_pytorch_index_has_unknown_rows_without_lookups(
+    tmp_path, capsys, fake_pypi, index_option, req_option
+):
+    index = "https://download.pytorch.org/whl/cpu"
+    path = _context(
+        tmp_path,
+        "FROM python:3.12-slim\nWORKDIR /app\nCOPY requirements-torch.txt requirements.txt .\n"
+        f"RUN pip install {req_option}requirements-torch.txt {index_option}{index}\n"
+        "RUN pip install -r requirements.txt\n",
+    )
+    (tmp_path / "requirements-torch.txt").write_text("torch==2.9.1+cpu\ntorchvision==0.24.1+cpu\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("Torch==2.9.1\npurewheel==3.1\n", encoding="utf-8")
+    argv = ["--dockerfile", str(path), "--dockerfile-inputs", "--no-cache"]
+    assert main([*argv, "--json", "--online", "--explain"]) == 1
+    out, err = capsys.readouterr()
+    report = json.loads(out)
+    rows = report["packages"]
+    assert len(rows) == 4
+    for row in rows:
+        if row["name"] == "purewheel":
+            assert set(row["results"].values()) == {"wheel"}
+            assert row["error"] is None
+        else:
+            assert set(row["results"].values()) == {"unknown"}
+            assert f"{path}:4" in row["error"]
+            assert "doesn't read" in row["error"]
+    assert report["summary"]["complete"] is False
+    assert [(w["line"], w["kind"]) for w in report["dockerfile_warnings"]] == [(4, "may-install")]
+    assert index not in out + err
+    assert fake_pypi == ["https://pypi.org/pypi/purewheel/3.1/json"]
+
+
+def test_cli_dockerfile_inputs_pip_r_pytorch_index_reads_names_beside_the_file(tmp_path, capsys, fake_pypi):
+    # Names and a -r FILE on the one PyTorch line: both are unknown.
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nWORKDIR /app\nCOPY requirements.txt .\n"
+        "RUN pip install torch==2.9.1 -r requirements.txt --index-url https://download.pytorch.org/private\n",
+    )
+    (tmp_path / "requirements.txt").write_text("torchvision==0.24.1\n", encoding="utf-8")
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"]) == 1
+    out, err = capsys.readouterr()
+    rows = json.loads(out)["packages"]
+    assert sorted(row["name"] for row in rows) == ["torch", "torchvision"]
+    for row in rows:
+        assert set(row["results"].values()) == {"unknown"}
+        assert f"{path}:4:" in row["error"]
+    assert "download.pytorch.org/private" not in out + err
+    assert fake_pypi == []
+
+
+def test_cli_dockerfile_inputs_pip_r_pytorch_index_file_with_its_own_index_option(tmp_path, capsys, fake_pypi):
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nWORKDIR /app\nCOPY requirements.txt .\n"
+        "RUN pip install -r requirements.txt --index-url https://download.pytorch.org/whl/cpu\n",
+    )
+    (tmp_path / "requirements.txt").write_text(
+        "--extra-index-url https://user:filesecret@mirror.example.test/simple\ntorch==2.9.1\n", encoding="utf-8"
+    )
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"]) == 1
+    out, err = capsys.readouterr()
+    rows = json.loads(out)["packages"]
+    assert [row["name"] for row in rows] == ["torch"]
+    assert set(rows[0]["results"].values()) == {"unknown"}
+    assert f"{path}:4:" in rows[0]["error"]
+    assert "filesecret" not in out + err
+    assert "mirror.example.test" not in out + err
+    assert fake_pypi == []
+
+
+def test_cli_dockerfile_inputs_pip_r_pytorch_index_marks_an_included_file(tmp_path, capsys, fake_pypi):
+    # A file the PyTorch line's file includes holds packages from that index too, when a later line installs it.
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nWORKDIR /app\nCOPY requirements.txt inc.txt .\n"
+        "RUN pip install -r requirements.txt --index-url https://download.pytorch.org/whl/cpu\n"
+        "RUN pip install -r inc.txt\n",
+        files=("requirements.txt", "inc.txt"),
+    )
+    (tmp_path / "requirements.txt").write_text("-r inc.txt\ntorch==2.9.1\n", encoding="utf-8")
+    (tmp_path / "inc.txt").write_text("torchvision==0.24.1\n", encoding="utf-8")
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"]) == 1
+    rows = json.loads(capsys.readouterr().out)["packages"]
+    assert sorted(row["name"] for row in rows) == ["torch", "torchvision", "torchvision"]
+    for row in rows:
+        assert set(row["results"].values()) == {"unknown"}
+        assert f"{path}:4:" in row["error"]
+    assert fake_pypi == []
+
+
+def test_cli_dockerfile_inputs_pip_r_pytorch_index_refuses_a_lock(tmp_path, capsys, fake_pypi):
+    path = _context(
+        tmp_path,
+        "FROM python:3.12\nWORKDIR /app\nCOPY pylock.toml .\n"
+        "RUN pip install -r pylock.toml --index-url https://download.pytorch.org/whl/cpu\n",
+        files=(),
+    )
+    (tmp_path / "pylock.toml").write_text(
+        'lock-version = "1.0"\ncreated-by = "pip"\n\n[[packages]]\nname = "torch"\nversion = "2.9.1"\n',
+        encoding="utf-8",
+    )
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json"]) == 2
+    out, err = capsys.readouterr()
+    assert json.loads(out)["error"]["type"] == "DockerfileError"
+    assert f"{path}:4: pip install -r pylock.toml with a PyTorch index option isn't read" in err
+    assert "://" not in out + err
+    assert fake_pypi == []
+
+
+@pytest.mark.parametrize(
+    ("install_line", "expected"),
+    [
+        (
+            "RUN pip install -r requirements-torch.txt --index-url https://user:secret@download.pytorch.org/whl/cpu\n",
+            "pip install --index-url: ",
+        ),
+        ("RUN pip install -r requirements-torch.txt --index-url https://evil.example.com/simple\n", "--index-url"),
+        ("RUN pip install -r missing.txt --index-url https://download.pytorch.org/whl/cpu\n", "/app/missing.txt isn't"),
+        # Not a plain FILE: refused as any index option on the line is.
+        ('RUN pip install -r "requirements-torch.txt" --index-url https://download.pytorch.org/whl/cpu\n', "--index"),
+        ("RUN pip install -r $REQS --index-url https://download.pytorch.org/whl/cpu\n", "--index-url"),
+        (
+            "RUN pip install -r --quiet requirements-torch.txt --index-url https://download.pytorch.org/whl/cpu\n",
+            "--index-url",
+        ),
+        (
+            # pip reads the word after -r as FILE, so this line has no index option and no such file.
+            "RUN pip install -r --extra-index-url https://download.pytorch.org/whl/cpu requirements-torch.txt\n",
+            "pip install",
+        ),
+        (
+            "RUN pip install -r requirements-torch.txt -c requirements-torch.txt "
+            "--index-url https://download.pytorch.org/whl/cpu\n",
+            "--index-url",
+        ),
+    ],
+)
+def test_cli_dockerfile_inputs_pip_r_pytorch_index_refuses_bad_forms(
+    tmp_path, capsys, fake_pypi, install_line, expected
+):
+    path = _context(tmp_path, f"FROM python:3.12\nWORKDIR /app\nCOPY requirements-torch.txt .\n{install_line}")
+    (tmp_path / "requirements-torch.txt").write_text("torch==2.9.1+cpu\n", encoding="utf-8")
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json"]) == 2
+    out, err = capsys.readouterr()
+    assert json.loads(out)["error"]["type"] == "DockerfileError"
+    assert f"{path}:4: " in err
+    assert expected in err
+    assert "secret" not in out + err
+    assert fake_pypi == []
+
+
+_MIRROR_FILE = "-i https://mirrors.aliyun.com/pypi/simple\n--trusted-host mirrors.aliyun.com\npurewheel==3.1\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "requirements", "host", "how"),
+    [
+        (
+            "RUN pip install purewheel==3.1 -i https://mirrors.aliyun.com/pypi/simple/ "
+            "--trusted-host mirrors.aliyun.com\n",
+            None,
+            "mirrors.aliyun.com",
+            "",
+        ),
+        (
+            "RUN pip install --no-cache-dir -r requirements.txt --index-url=https://pypi.tuna.tsinghua.edu.cn/simple\n",
+            "purewheel==3.1\n",
+            "pypi.tuna.tsinghua.edu.cn",
+            "",
+        ),
+        (
+            "RUN uv pip install --system purewheel==3.1 --index-url=https://mirrors.cloud.tencent.com/pypi/simple\n",
+            None,
+            "mirrors.cloud.tencent.com",
+            "",
+        ),
+        (
+            "RUN uv pip install --system -r requirements.txt -i https://mirrors.bfsu.edu.cn/pypi/web/simple/\n",
+            "purewheel==3.1\n",
+            "mirrors.bfsu.edu.cn",
+            "",
+        ),
+        (
+            "RUN uv pip install --system purewheel==3.1 --default-index https://mirrors.ustc.edu.cn/pypi/simple\n",
+            None,
+            "mirrors.ustc.edu.cn",
+            "",
+        ),
+        (
+            "ENV PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple PIP_TRUSTED_HOST=pypi.tuna.tsinghua.edu.cn\n"
+            "RUN pip install purewheel==3.1 --trusted-host pypi.tuna.tsinghua.edu.cn\n",
+            None,
+            "pypi.tuna.tsinghua.edu.cn",
+            " (ENV PIP_INDEX_URL on line 4)",
+        ),
+        (
+            "ENV UV_INDEX_URL=https://mirrors.ustc.edu.cn/pypi/simple\n"
+            "RUN uv pip install --system -r requirements.txt\n",
+            "purewheel==3.1\n",
+            "mirrors.ustc.edu.cn",
+            " (ENV UV_INDEX_URL on line 4)",
+        ),
+        (
+            "ENV UV_DEFAULT_INDEX https://mirrors.cloud.tencent.com/pypi/simple/\n"
+            "RUN uv pip install --system purewheel==3.1\n",
+            None,
+            "mirrors.cloud.tencent.com",
+            " (ENV UV_DEFAULT_INDEX on line 4)",
+        ),
+        (
+            "RUN uv pip install --system -r requirements.txt\n",
+            _MIRROR_FILE,
+            "mirrors.aliyun.com",
+            " (an index line in requirements.txt)",
+        ),
+    ],
+)
+def test_cli_dockerfile_inputs_reads_a_pypi_mirror_as_pypi(tmp_path, capsys, fake_pypi, body, requirements, host, how):
+    # #690: a listed mirror serves PyPI's own files, so the line is checked on PyPI, with a note on the mirror's lag.
+    path = _context(tmp_path, "FROM python:3.13\nWORKDIR /app\nCOPY requirements.txt .\n" + body)
+    if requirements is not None:
+        (tmp_path / "requirements.txt").write_text(requirements, encoding="utf-8")
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"]) == 0
+    out, err = capsys.readouterr()
+    report = json.loads(out)
+    assert [(p["name"], p["version"], set(p["results"].values())) for p in report["packages"]] == [
+        ("purewheel", "3.1", {"wheel"})
+    ]
+    assert fake_pypi == ["https://pypi.org/pypi/purewheel/3.1/json"]
+    line = path.read_text(encoding="utf-8").count("\n")
+    message = (
+        f"installs from the PyPI mirror {host}{how}; a mirror can lag PyPI, so a release uploaded since its last "
+        "sync may be missing there, and one yanked since may still be installable"
+    )
+    assert [n for n in report["dockerfile_notes"] if n["kind"] == "pypi-mirror"] == [
+        {"dockerfile": str(path), "line": line, "kind": "pypi-mirror", "message": message}
+    ]
+    assert f"https://{host}" not in out + err
+    # The mirror's index line was read, so no note says the file's index option isn't.
+    assert "which wheelgap doesn't read" not in err
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "error"),
+    [
+        # The same line in both files: one index, read as PyPI.
+        ("-i https://mirrors.aliyun.com/pypi/simple\n", "-i https://mirrors.aliyun.com/pypi/simple\n", None),
+        ("-i https://mirrors.aliyun.com/pypi/simple\n", "", None),
+        # uv: "Multiple index URLs specified", or for an included file "conflicting --index-url", even for one
+        # mirror with and without a final / (only exactly the same string is read).
+        ("-i https://mirrors.aliyun.com/pypi/simple\n", "-i https://pypi.tuna.tsinghua.edu.cn/simple\n", ":4: "),
+        (
+            "-i https://mirrors.aliyun.com/pypi/simple\n",
+            "--index-url=https://mirrors.aliyun.com/pypi/simple/\n",
+            ":4: ",
+        ),
+        ("-i https://mirrors.aliyun.com/pypi/simple\n-r c.txt\n", "", "nested"),
+    ],
+)
+def test_cli_dockerfile_inputs_uv_reads_one_mirror_across_its_files(tmp_path, capsys, fake_pypi, a, b, error):
+    path = _context(tmp_path, _UV_RUN.format("a.txt b.txt c.txt", "-r a.txt -r b.txt"), ["a.txt", "b.txt", "c.txt"])
+    (tmp_path / "a.txt").write_text(a + "purewheel==3.1\n", encoding="utf-8")
+    (tmp_path / "b.txt").write_text(b + "purewheel==3.1\n", encoding="utf-8")
+    if error == "nested":
+        (tmp_path / "c.txt").write_text("-i https://mirrors.aliyun.com/pypi/simple/\n", encoding="utf-8")
+    code = main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    out, err = capsys.readouterr()
+    if error is None:
+        assert code == 0
+        assert "which wheelgap doesn't read" not in err  # not for a.txt, nor for b.txt through a.txt
+        notes = json.loads(out)["dockerfile_notes"]
+        assert [n["message"].split(";")[0] for n in notes if n["kind"] == "pypi-mirror"] == [
+            f"installs from the PyPI mirror mirrors.aliyun.com (an index line in {name})"
+            for name in ("a.txt", "b.txt")
+            if (a if name == "a.txt" else b)
+        ]
+    else:
+        assert code == 2
+        assert f"{path}:4: the requirements files this uv pip install reads name more than one index URL" in err
+        assert "://" not in out + err
+
+
+@pytest.mark.parametrize(
+    ("install", "error"),
+    [
+        # uv takes UV_DEFAULT_INDEX over -i and --index-url, from the line or the environment.
+        ("uv pip install --system purewheel==3.1 -i https://pypi.tuna.tsinghua.edu.cn/simple", "-i"),
+        ("uv pip install --system purewheel==3.1 --index-url=https://pypi.tuna.tsinghua.edu.cn/simple", "--index-url"),
+        ("uv pip install --system torch --index-url https://download.pytorch.org/whl/cpu", "--index-url"),
+        # A --default-index on the line wins over the ENV's, and an extra index is used beside it.
+        ("uv pip install --system purewheel==3.1 --default-index https://pypi.tuna.tsinghua.edu.cn/simple", None),
+        ("uv pip install --system torch --extra-index-url https://download.pytorch.org/whl/cpu", None),
+        ("pip install purewheel==3.1 -i https://pypi.tuna.tsinghua.edu.cn/simple", None),  # pip doesn't read it
+    ],
+)
+def test_dockerfile_requirements_uv_default_index_env_beats_the_line_index(tmp_path, install, error):
+    body = f"ENV UV_DEFAULT_INDEX=https://mirrors.aliyun.com/pypi/simple\nRUN {install}\n"
+    if error is None:
+        _, report = _inputs(tmp_path, body)
+        assert report.named and report.named[0][0] == 5 or report.pytorch_lines == [5]
+    else:
+        with pytest.raises(
+            DockerfileError, match=f":5: uv pip install {error} with ENV UV_DEFAULT_INDEX on line 4: uv takes"
+        ):
+            _inputs(tmp_path, body)
+    # UV_INDEX_URL is the one a line's -i or --index-url replaces.
+    _, report = _inputs(tmp_path, body.replace("UV_DEFAULT_INDEX", "UV_INDEX_URL"))
+    assert report.named or report.pytorch_lines
+
+
+@pytest.mark.parametrize(
+    ("setting", "error"),
+    [
+        ("ENV PIP_INDEX_URL=http://mirrors.aliyun.com/pypi/simple", ":4: ENV PIP_INDEX_URL may change"),
+        ("ENV PIP_INDEX_URL=https://user:secret@mirrors.aliyun.com/pypi/simple", ":4: ENV PIP_INDEX_URL may change"),
+        ("ENV PIP_INDEX_URL=https://mirror.baidu.com/pypi/simple", ":4: ENV PIP_INDEX_URL may change"),
+        ("ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple", ":4: ARG PIP_INDEX_URL may change"),
+        ("ENV PIP_EXTRA_INDEX_URL=https://mirrors.aliyun.com/pypi/simple", ":4: ENV PIP_EXTRA_INDEX_URL may change"),
+        ("ENV UV_INDEX=https://mirrors.aliyun.com/pypi/simple", ":4: ENV UV_INDEX may change"),
+        ("ENV PIP_TRUSTED_HOST=example.test", ":4: ENV PIP_TRUSTED_HOST may change"),
+        (
+            "ENV PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple PIP_EXTRA_INDEX_URL=https://example.test/simple",
+            ":4: ENV PIP_EXTRA_INDEX_URL may change",
+        ),
+        (
+            "ENV PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple\nENV PIP_INDEX_URL=https://example.test/simple",
+            ":5: ENV PIP_INDEX_URL may change",
+        ),
+    ],
+)
+def test_dockerfile_requirements_reads_only_a_listed_mirror_from_an_env(tmp_path, setting, error):
+    with pytest.raises(DockerfileError, match=error) as excinfo:
+        _inputs(tmp_path, setting + "\n" + _INSTALL)
+    assert "secret" not in str(excinfo.value)
+
+
+def test_dockerfile_requirements_reads_a_mirror_env_only_for_the_installer_that_reads_it(tmp_path):
+    # PIP_INDEX_URL is pip's, and a uv line's own index option replaces UV_INDEX_URL.
+    body = (
+        "ENV PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple UV_INDEX_URL=https://mirrors.ustc.edu.cn/pypi/simple\n"
+        "RUN uv pip install --system -r requirements.txt -i https://mirrors.cloud.tencent.com/pypi/simple\n"
+        "RUN uv pip install --system purewheel==3.1 && pip install purewheel==3.1\n"
+    )
+    _, report = _inputs(tmp_path, body)
+    assert [(line, message.split(";")[0]) for line, kind, message in report.notes if kind == "pypi-mirror"] == [
+        (5, "installs from the PyPI mirror mirrors.cloud.tencent.com"),
+        (6, "installs from the PyPI mirror mirrors.ustc.edu.cn (ENV UV_INDEX_URL on line 4)"),
+        (6, "installs from the PyPI mirror mirrors.aliyun.com (ENV PIP_INDEX_URL on line 4)"),
+    ]
+
+
+def test_dockerfile_requirements_uv_refuses_a_mirror_line_in_a_constraints_file(tmp_path):
+    files = ["requirements.txt", "constraints.txt"]
+    path = _context(tmp_path, _UV_RUN.format(" ".join(files), "-r requirements.txt -c constraints.txt"), files)
+    (tmp_path / "constraints.txt").write_text(_MIRROR_FILE, encoding="utf-8")
+    with pytest.raises(DockerfileError, match=":4: constraints.txt has a -i line"):
+        dockerfile_requirements(path, uv_installs=set(), constraints={})
+    (tmp_path / "constraints.txt").write_text("purewheel==3.1\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text(_MIRROR_FILE, encoding="utf-8")
+    assert dockerfile_requirements(path, uv_installs=set(), constraints={}) == [(4, tmp_path / "requirements.txt")]
+    # An index on the command line wins over the file's: only that one is noted.
+    path.write_text(path.read_text("utf-8").replace("--system", "--system -i https://mirrors.ustc.edu.cn/pypi/simple"))
+    report = InputsReport()
+    dockerfile_requirements(path, uv_installs=set(), constraints={}, report=report)
+    assert [message.split(";")[0] for _, _, message in report.notes] == [
+        "installs from the PyPI mirror mirrors.ustc.edu.cn"
+    ]
 
 
 def test_cli_dockerfile_inputs_reads_a_dockerfile_that_only_names_packages(tmp_path, capsys, fake_pypi):
@@ -7158,6 +9060,90 @@ def test_cli_dockerfile_inputs_reads_a_multi_stage_dockerfile(tmp_path, capsys, 
         f"! {path} lines 9, 10, 11 run commands wheelgap can't see into, or copy files from another stage or image: "
         "any Python packages they bring are not in this answer."
     )
+
+
+_TARGET_DOCKERFILE = (
+    "FROM python:3.13-slim AS runtime\nCOPY requirements.txt .\nRUN pip install -r requirements.txt\n\n"
+    "FROM runtime AS test\nCOPY requirements-dev.txt .\nRUN pip install -r requirements-dev.txt\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("dockerfile", "files", "named"),
+    [
+        # #888: the example in the issue. The stage after the target isn't read.
+        (_TARGET_DOCKERFILE, [3], []),
+        (_TARGET_DOCKERFILE + "RUN poetry install\n", [3], []),
+        # The stages the target is built on are read, as for the final stage.
+        (_BASE + "RUN pip install six\nFROM base AS runtime\n" + _INSTALL + "FROM python:3.12\n", [6], [4]),
+        # A stage before the target that it isn't built on isn't read. An ONBUILD in the target runs only in a
+        # stage built FROM it, which isn't.
+        ("FROM python:3.12 AS other\nRUN poetry install\n" + _BASE + "FROM base AS runtime\n" + _INSTALL, [7], []),
+        (_BASE + "FROM base AS runtime\n" + _INSTALL + "ONBUILD RUN pip install six\nFROM runtime\n", [5], []),
+    ],
+)
+def test_dockerfile_requirements_reads_the_target_stage(tmp_path, dockerfile, files, named):
+    path = _context(tmp_path, dockerfile, files=("requirements.txt", "requirements-dev.txt"))
+    report = InputsReport()
+    found = dockerfile_requirements(path, report=report, target="Runtime")
+    assert [line for line, _ in found] == files
+    assert [line for line, _, _ in report.named] == named
+    assert report.warnings == []
+
+
+def test_dockerfile_requirements_target_stage_without_an_install_names_it(tmp_path):
+    path = _context(tmp_path, _BASE + "FROM base AS runtime\nRUN echo hi\nFROM runtime\n" + _INSTALL)
+    with pytest.raises(DockerfileError, match=r"stage runtime \(line 4\), like the 1 it builds on, has no `RUN pip"):
+        dockerfile_requirements(path, target="runtime")
+
+
+def test_cli_dockerfile_target(tmp_path, capsys, fake_pypi):
+    path = _context(tmp_path, _TARGET_DOCKERFILE, files=("requirements.txt", "requirements-dev.txt"))
+    (tmp_path / "requirements-dev.txt").write_text("nowheels==0.9\n", encoding="utf-8")
+    argv = ["--dockerfile", str(path), "--dockerfile-inputs", "--json"]
+    assert main([*argv, "--dockerfile-target", "RUNTIME"]) == 0
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert data["dockerfile_stage"] == "runtime"
+    assert [p["name"] for p in data["packages"]] == ["purewheel"]
+    assert [entry["file"] for entry in data["dockerfile_inputs"]] == ["requirements.txt"]
+    assert f"wheelgap: note: {path}: checked stage runtime (line 1)\n" in captured.err
+    # Without it, the last stage, as docker build builds it: both files, and a null stage.
+    assert main(argv) == 1
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert data["dockerfile_stage"] is None
+    assert [entry["file"] for entry in data["dockerfile_inputs"]] == ["requirements.txt", "requirements-dev.txt"]
+    assert "checked stage" not in captured.err
+    # The image is read from the target stage, with or without --dockerfile-inputs.
+    lockfile = tmp_path / "requirements-lock.txt"
+    lockfile.write_text("purewheel==3.1\n", encoding="utf-8")
+    other = _dockerfile(tmp_path, "FROM python:3.12-alpine AS runtime\nFROM python:3.13-slim\n")
+    assert main([str(lockfile), "--dockerfile", str(other), "--dockerfile-target", "runtime", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert [(t["python"], t["platform"]) for t in data["targets"]] == [("3.12", "musl-x86_64")]
+    assert data["dockerfile_stage"] == "runtime"
+    assert main([str(lockfile), "--json"]) == 0
+    assert "dockerfile_stage" not in json.loads(capsys.readouterr().out)
+
+
+def test_cli_dockerfile_target_errors(tmp_path, capsys, fake_pypi):
+    path = _context(tmp_path, _TARGET_DOCKERFILE, files=("requirements.txt", "requirements-dev.txt"))
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--dockerfile-target", "prod"]) == 2
+    err = capsys.readouterr().err
+    assert (
+        f"wheelgap: error: {path}: --dockerfile-target prod: no stage is named prod (the stages are runtime, test)"
+        in (err)
+    )
+    for argv, error in [
+        (["requirements.txt", "--dockerfile-target", "runtime"], "--dockerfile-target picks a stage of --dockerfile"),
+        (["--dockerfile", str(path), "--dockerfile-target", " "], "--dockerfile-target: STAGE is empty"),
+    ]:
+        with pytest.raises(SystemExit) as e:
+            main(argv)
+        assert e.value.code == 2
+        assert error in capsys.readouterr().err
+    assert fake_pypi == []
 
 
 def test_cli_dockerfile_inputs_reads_a_final_stage_that_uninstalls_pip(tmp_path, capsys, fake_pypi):
@@ -7492,6 +9478,26 @@ def test_dockerfile_messages_never_echo_a_credential(tmp_path, run, secret):
         text = str(error)
     assert secret not in text
     assert "s3cret" not in text
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        "RUN pip install -r https://u:sekret@example.com/r.txt",
+        "RUN pip install -r requirements.txt -c https://u:sekret@example.com/c.txt",
+    ],
+)
+def test_dockerfile_inputs_refuses_a_url_in_r_or_c_redacted(tmp_path, capsys, run):
+    # A URL is not a path under WORKDIR, and no output format may show its userinfo (#952).
+    path = tmp_path / "Dockerfile"
+    path.write_text(f"FROM python:3.13-slim\nWORKDIR /app\nCOPY requirements.txt .\n{run}\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("purewheel==3.1\n", encoding="utf-8")
+    for flags in ((), ("--json",), ("--markdown",)):
+        assert main(["--dockerfile", str(path), "--dockerfile-inputs", *flags]) == 2
+        captured = capsys.readouterr()
+        assert "sekret" not in captured.out + captured.err
+        assert "/app/https" not in captured.err
+    assert "https://example.com" in captured.err
 
 
 @pytest.mark.parametrize(
@@ -7859,12 +9865,27 @@ def test_cli_dockerfile_inputs_warnings_cant_be_missed(tmp_path, capsys, fake_py
         ("", [], "pip install us[r]", ":2: us\\[r\\] is a glob .* and the image puts usr in /"),  # g30
         ("COPY sixa /\n", ["sixa"], "pip install six[a]", "the COPY on line 2 puts sixa in /"),
         ("", [], "mkdir sixa && pip install six[a]", "line 2 may put sixa in /"),  # g28
-        ("WORKDIR /usr/src/app\n", [], "pip install six[a]", "/usr/src/app is a folder of the image"),
+        ("WORKDIR /usr/local/app\n", [], "pip install six[a]", "/usr/local/app is a folder of the image"),
+        ("WORKDIR /usr/src\n", [], "pip install six[a]", "/usr/src is a folder of the image"),
         ("WORKDIR /\n", [], "pip install li[b]", "the image puts lib in /"),
         # Paths with brackets are a project folder or an editable install, not a glob to wheelgap.
-        ("WORKDIR /app\n", [], "pip install ./x[dev]", "pip install ./x\\[dev\\]: a project folder or a file"),
-        ("WORKDIR /app\n", [], "pip install -e ./x[dev]", "pip install -e ./x\\[dev\\]: an editable install"),
-        ("WORKDIR /app\n", [], "pip install --editable=./x[dev]", "an editable install of a project folder"),
+        # A project path with extras is a glob too, for names beside the folder it names: ./x[dev] matches ./xd.
+        ("WORKDIR /app\nCOPY . .\n", ["xd"], "pip install ./x[dev]", ":4: \\./x\\[dev\\] is a glob .* puts xd in /app"),
+        ("WORKDIR /app\nCOPY . .\n", ["sub/xe"], "pip install -e sub/x[dev]", "puts xe in /app/sub"),
+        ("WORKDIR /app\nCOPY . .\n", [".v"], "pip install .[dev]", ":4: \\.\\[dev\\] is a glob .* puts \\.v in /app"),
+        ("WORKDIR /app\n", [], "mkdir .d && pip install -e .[dev]", "line 3 may put \\.d in /app"),
+        ("WORKDIR /usr/local/app\n", [], "pip install .[dev]", "/usr/local/app is a folder of the image"),
+        # Shells differ on whether .[a.b] matches `..`.
+        (
+            "WORKDIR /app\nCOPY . .\n",
+            [],
+            "pip install .[a.b]",
+            ":4: \\.\\[a\\.b\\] is a glob .* some shells match it against \\.\\.",
+        ),
+        ("FROM ubuntu:24.04\n", [], "pip install ./x[dev]", "the folder it runs in isn.t known"),
+        # With no name it matches, the word is the project path it spells, read from the build context.
+        ("WORKDIR /app\n", [], "pip install ./x[dev]", ":3: /app/x/pyproject.toml isn't copied"),
+        ("WORKDIR /app\n", [], "pip install --editable=./x[dev]", ":3: /app/x/pyproject.toml isn't copied"),
         # ENV then ARG: BuildKit's RUN sees the ARG's value, the classic builder's the ENV's.
         ("ENV VER=1.15.0\nARG VER=1.16.0\n", [], "pip install six==$VER", "VER is set by an ENV and then by the ARG"),
     ],
@@ -7883,6 +9904,8 @@ def test_dockerfile_requirements_name_globs_and_paths(tmp_path, head, files, run
         # No file in the folder matches: the word is the requirement it spells.
         ("WORKDIR /app\nCOPY requirements.txt .\n", "pip install six[a]", ["six[a]"]),
         ("WORKDIR /app\nCOPY . .\n", "pip install uvicorn[standard]", ["uvicorn[standard]"]),
+        # The python image's README folder, which the image doesn't ship: only what the Dockerfile puts there.
+        ("WORKDIR /usr/src/app\nCOPY . .\n", "pip install six[a]", ["six[a]"]),
         ("WORKDIR /app\n", "pip install 'six[a]'", ["six[a]"]),  # quoted: never a glob
         ("WORKDIR /app\nRUN mkdir -p /data/sixa\n", "pip install six[a]", ["six[a]"]),
         ("WORKDIR /app\nRUN mkdir data\n", "pip install six[a]", ["six[a]"]),

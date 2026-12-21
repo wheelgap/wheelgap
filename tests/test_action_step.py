@@ -8,6 +8,7 @@ environment variables. Both, and `python3`, record it if the token ever reaches 
 
 import base64
 import html
+import importlib.util
 import json
 import os
 import shutil
@@ -16,6 +17,8 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from wheelgap.cli import main
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32" or not shutil.which("bash") or not shutil.which("git"),
@@ -241,7 +244,9 @@ def test_comment_suggests_a_newer_release_when_posting_or_updating(run, previous
 
 def test_the_fix_goes_to_the_summary_and_the_comment(run):
     listing = json.dumps([mine(9, MARK + "\nOld body")])
-    r = run(WHEELGAP_FIX="TRUE", STUB_RELEASES="1", WHEELGAP_COMMENT="true", GH_COMMENTS=listing)
+    r = run(
+        WHEELGAP_FIX="TRUE", STUB_RELEASES="1", WHEELGAP_COMMENT="true", GH_COMMENTS=listing, GITHUB_BASE_REF="main"
+    )
     assert r["code"] == 1, r["log"]
     # armlib's releases (once: the Fix column replaces the comment's suggestions), nativeext's, and the gap wheel list.
     assert "has wheels for musl-aarch64" not in r["body"]
@@ -257,6 +262,11 @@ def test_the_fix_goes_to_the_summary_and_the_comment(run):
         assert "<p>How to fix:</p>" in html.unescape(text)
         # Each command in its own <code>, so it can be copied on its own.
         assert "run <code>uv lock --upgrade-package armlib</code>, then <code>uv sync</code>" in html.unescape(text)
+    # Only the comment has the prompt, and its check compares with the base branch by name.
+    assert "Prompt for a coding agent" not in r["summary"]
+    prompt = html.unescape(r["body"].split("<pre>")[1].split("</pre>")[0])
+    assert "armlib on musl-aarch64: " in prompt and "run uv lock --upgrade-package armlib, then uv sync" in prompt
+    assert "uvx wheelgap@latest diff origin/main:./uv.lock uv.lock -p 3.13 -t linux-x86_64,musl-aarch64" in prompt
     assert writes(r) == ["api -X PATCH repos/o/r/issues/comments/9"]
     # The comment output is the body that was sent.
     comment = dict(line.split("=", 1) for line in r["output"].splitlines())["comment"]
@@ -581,6 +591,181 @@ def test_summary_false_skips_the_summary_but_not_the_output(run):
     assert r["code"] == 1 and r["summary"] == "" and r["output"].startswith("report=")
 
 
+# lockdown: true (#922), run by the same step, with and without compare-to.
+LOCKDOWN = {"WHEELGAP_COMPARE_TO": "", "WHEELGAP_LOCKDOWN": "true"}
+LOCKDOWN_MARK = "<!-- wheelgap-lockdown lockfile=uv.lock -->"
+PYPROJECT = '[project]\nname = "app"\nversion = "0.1.0"\nrequires-python = ">=3.13"\n'
+
+
+def build_settings(work, uv=None):
+    """The project's pyproject.toml beside the fixture lock, with these [tool.uv] lines, or none."""
+    (work / "pyproject.toml").write_text(PYPROJECT + (f"\n[tool.uv]\n{uv}" if uv else ""), encoding="utf-8")
+
+
+def commit_settings(work, uv=None):
+    build_settings(work, uv)
+    git(work, "add", "pyproject.toml")
+    git(work, "commit", "-qm", "settings")
+    return git(work, "rev-parse", "HEAD")
+
+
+def errors(log):
+    return [line for line in log.splitlines() if line.startswith("::error")]
+
+
+def test_lockdown_without_build_settings_shows_the_plan_and_passes(run):
+    build_settings(run.work)
+    r = run(**LOCKDOWN)
+    assert r["code"] == 0, r["log"]
+    assert r["summary"].startswith("### wheelgap lockdown\n")
+    assert "It has no build settings yet, so nothing fails" in r["summary"]
+    text = html.unescape(r["summary"])
+    assert "add these keys to the <code>[tool.uv]</code> table in <code>pyproject.toml</code>" in text
+    assert '<pre>no-build = true\nno-binary-package = ["nativeext"]</pre>' in text
+    # armlib builds only on musl-aarch64: listing it would build it on linux-x86_64 too.
+    assert "<b>Not complete:</b> <code>armlib</code> has a wheel on some targets" in r["summary"]
+    assert r["output"].startswith("report=") and r["gh"] == [] and errors(r["log"]) == []
+
+
+def test_lockdown_posts_the_plan_though_it_passes(run):
+    build_settings(run.work)
+    r = run(**LOCKDOWN, WHEELGAP_COMMENT="true")
+    assert r["code"] == 0 and writes(r) == ["api -X POST repos/o/r/issues/7/comments"]
+    assert r["body"] == f"{LOCKDOWN_MARK}\n{r['summary']}"
+    # Its own comment, never the compare-to one for the same lockfile.
+    r = run(**LOCKDOWN, WHEELGAP_COMMENT="true", GH_COMMENTS=json.dumps([mine(3, MARK), mine(4, LOCKDOWN_MARK)]))
+    assert writes(r) == ["api -X PATCH repos/o/r/issues/comments/4"]
+
+
+def test_lockdown_fails_a_build_the_settings_refuse_and_names_the_line(run):
+    build_settings(run.work, 'no-build = true\nno-binary-package = ["other"]\n')
+    r = run(**LOCKDOWN, WHEELGAP_COMMENT="true")
+    assert r["code"] == 1, r["log"]
+    text = html.unescape(r["summary"])
+    assert "Builds are off (<code>no-build = true</code> in <code>pyproject.toml</code>). 2 packages need" in text
+    assert "<td><code>nativeext</code></td><td><code>0.3</code></td>" in text
+    # The names already listed stay.
+    assert '<pre>no-binary-package = ["other", "nativeext"]</pre>' in text
+    assert "it has a wheel on <code>linux-x86_64</code>, so allowing it would make it build there too" in text
+    assert errors(r["log"]) == [
+        "::error file=uv.lock,title=armlib%3A blocked by lockdown::armlib needs a build the settings refuse on "
+        "musl-aarch64. The job summary says what to do.",
+        "::error file=uv.lock,title=nativeext%3A blocked by lockdown::nativeext needs a build the settings refuse "
+        "on linux-x86_64, musl-aarch64. The job summary says what to do.",
+    ]
+    assert writes(r) == ["api -X POST repos/o/r/issues/7/comments"]
+    assert r["body"] == f"{LOCKDOWN_MARK}\n{r['summary']}"
+
+
+def test_lockdown_gives_the_way_out_for_a_package_it_cant_allow(run):
+    build_settings(run.work, 'no-build = true\nno-binary-package = ["nativeext"]\n')
+    r = run(**LOCKDOWN, WHEELGAP_FIX="true", STUB_RELEASES="1")
+    assert r["code"] == 1, r["log"]
+    assert "so allowing it would make it build there too: upgrade to <code>1&#46;6&#46;0</code>" in r["summary"]
+    assert "<pre>" not in r["summary"]  # nothing it could list
+
+
+def test_lockdown_passes_when_the_settings_allow_every_build(run):
+    build_settings(run.work, 'no-build = true\nno-binary-package = ["nativeext"]\n')
+    r = run(**LOCKDOWN, WHEELGAP_ARGS="uv.lock -p 3.13 -t linux-x86_64", WHEELGAP_COMMENT="true")
+    assert r["code"] == 0, r["log"]
+    assert "and every package installs as they allow." in r["summary"]
+    assert writes(r) == []  # nothing to say on a new pull request
+    r = run(
+        **LOCKDOWN,
+        WHEELGAP_ARGS="uv.lock -p 3.13 -t linux-x86_64",
+        WHEELGAP_COMMENT="true",
+        GH_COMMENTS=json.dumps([mine(4, LOCKDOWN_MARK)]),
+    )
+    assert writes(r) == ["api -X PATCH repos/o/r/issues/comments/4"]
+
+
+@pytest.mark.parametrize(
+    "overrides, says",
+    [
+        ({"WHEELGAP_LOCKDOWN": "yes"}, "lockdown must be true or false"),
+        ({"WHEELGAP_DIST": "dist"}, "dist can't be combined with lockdown"),
+        ({"WHEELGAP_ARGS": f"{ARGS} --fail-on source"}, "args can't set --fail-on"),
+        ({"WHEELGAP_ARGS": f"{ARGS} --exit"}, "args can't set --fail-on"),
+        ({"WHEELGAP_ARGS": f"{ARGS} --lockdown-format=env"}, "args can't set --fail-on"),
+        ({"WHEELGAP_ARGS": f"{ARGS} --fa=source"}, "args can't set --fail-on"),  # argparse reads it as --fail-on
+        ({"WHEELGAP_ARGS": f"{ARGS} --exi"}, "args can't set --fail-on"),
+        ({"WHEELGAP_ARGS": f"{ARGS} --mar"}, "args can't set --fail-on"),
+        ({"WHEELGAP_ARGS": "-p 3.13 uv.lock"}, "args must start with the lockfile's path"),
+        ({"WHEELGAP_ARGS": "nope.lock -p 3.13"}, "and that file must exist"),
+    ],
+)
+def test_lockdown_refusals(run, overrides, says):
+    r = run(**(LOCKDOWN | overrides))
+    assert r["code"] == 2
+    assert r["log"].startswith("::error::wheelgap: ") and says in r["log"].splitlines()[0]
+    assert r["summary"] == "" and r["gh"] == []
+
+
+def test_lockdown_refuses_an_input_it_cant_plan_for(run):
+    shutil.copy(ROOT / "tests" / "fixtures" / "poetryproj" / "poetry.lock", run.work / "poetry.lock")
+    r = run(**LOCKDOWN, WHEELGAP_ARGS="poetry.lock -p 3.13 -t linux-x86_64")
+    assert r["code"] == 2
+    assert "The check couldn&#39;t run" in r["summary"] and "plan for this input" in r["summary"]
+
+
+def test_lockdown_with_compare_to_excuses_an_existing_build_while_the_settings_stay(run):
+    # nativeext needs a build no-build refuses, on the base too: not this change's doing.
+    sha = commit_settings(run.work, "no-build = true\n")
+    r = run(WHEELGAP_LOCKDOWN="true", WHEELGAP_COMPARE_TO=sha)
+    assert r["code"] == 0, r["log"]
+    assert "Nothing got worse." in r["summary"] and "#### Lockdown" in r["summary"]
+    assert "The build settings are the same as on the base" in r["summary"]
+    assert errors(r["log"]) == []
+
+
+def test_lockdown_with_compare_to_checks_every_build_when_the_settings_change(run):
+    sha = commit_settings(run.work, "no-build = true\n")
+    build_settings(run.work, 'no-build = true\nno-binary-package = ["other"]\n')
+    r = run(
+        WHEELGAP_LOCKDOWN="true",
+        WHEELGAP_COMPARE_TO=sha,
+        WHEELGAP_COMMENT="true",
+        GH_COMMENTS=json.dumps([mine(9, MARK)]),
+    )
+    assert r["code"] == 1, r["log"]
+    assert "Nothing got worse." in r["summary"] and "<b>This change edits the build settings</b>" in r["summary"]
+    assert '<pre>no-binary-package = ["other", "nativeext"]</pre>' in html.unescape(r["summary"])
+    assert len(errors(r["log"])) == 2
+    assert writes(r) == ["api -X PATCH repos/o/r/issues/comments/9"]
+    assert "Resolved" not in r["body"]
+
+
+def test_lockdown_with_compare_to_turning_builds_on_fails_the_builds_it_leaves_out(run):
+    sha = commit_settings(run.work)
+    build_settings(run.work, 'no-build = true\nno-binary-package = ["nativeext"]\n')
+    r = run(WHEELGAP_LOCKDOWN="true", WHEELGAP_COMPARE_TO=sha)
+    # armlib's musl-aarch64 build was a build on the base, and is refused now.
+    assert r["code"] == 1, r["log"]
+    assert "1 package got worse." in r["summary"] and "<b>This change edits the build settings</b>" in r["summary"]
+
+
+def test_lockdown_with_compare_to_adds_the_plan(run):
+    sha = commit_settings(run.work)
+    r = run(WHEELGAP_LOCKDOWN="true", WHEELGAP_COMPARE_TO=sha, WHEELGAP_COMMENT="true")
+    assert r["code"] == 0, r["log"]
+    assert "Nothing got worse." in r["summary"] and "has no build settings yet" in r["summary"]
+    assert writes(r) == ["api -X POST repos/o/r/issues/7/comments"] and r["body"].startswith(MARK)
+
+
+def test_the_action_routes_lockdown_to_the_compare_step():
+    text = (ROOT / "action.yml").read_text(encoding="utf-8")
+    assert (
+        "      if: inputs.compare-to == '' && (inputs.lockdown == 'false' || inputs.lockdown == '')"
+        " && (inputs.watch == 'false' || inputs.watch == '')\n"
+    ) in text
+    assert (
+        "      if: (inputs.compare-to != '' || (inputs.lockdown != 'false' && inputs.lockdown != ''))"
+        " && (inputs.watch == 'false' || inputs.watch == '')\n"
+    ) in text
+    assert "        WHEELGAP_LOCKDOWN: ${{ inputs.lockdown }}\n" in text
+
+
 def run_step_script() -> str:
     """The first step's script: the lockfile or --dist check."""
     return (ROOT / "scripts" / "action_check_step.sh").read_text(encoding="utf-8")
@@ -661,6 +846,9 @@ with open(os.environ["PIPX_LOG"], "a", encoding="utf-8") as log:
 if "--markdown" in sys.argv[5:]:
     print(os.environ.get("STEP_REPORT", "### wheelgap\\n\\nA report."))
     sys.exit(int(os.environ.get("STEP_SUMMARY_CODE", "0")))
+if "--json" in sys.argv[5:]:
+    print(os.environ.get("STEP_JSON", ""))
+    sys.exit(0)
 sys.exit(int(os.environ.get("STEP_CHECK_CODE", "0")))
 ' "$@"
 """,
@@ -788,3 +976,192 @@ def test_dist_and_compare_to_are_refused(run):
     assert r["code"] == 2
     assert r["log"].startswith("::error::wheelgap: ") and "can't be combined with compare-to" in r["log"]
     assert r["summary"] == "" and r["gh"] == []
+
+
+CHECKER = "https://wheelgap.github.io/tracker/check/"
+SHARE_HELPER = ROOT / "scripts" / "action_share_link.py"
+PUBLIC = {
+    "WHEELGAP_SHARE": "true",
+    "WHEELGAP_REPO": "owner/name",
+    "WHEELGAP_REPO_PRIVATE": "false",
+    "WHEELGAP_SERVER_URL": "https://github.com",
+}
+
+
+def share_report(pythons=("3.13",), platforms=("linux-aarch64", "musl-x86_64"), **extra) -> dict:
+    """What wheelgap --json says about the run, as far as the share link reads it."""
+    targets = [{"label": f"{p} {t}", "python": p, "platform": t} for p in pythons for t in platforms]
+    return {"sources": ["uv.lock"], "targets": targets, "ignored": [], "ignored_targets": [], "advisory": [], **extra}
+
+
+def checkout(folder, remote="https://github.com/owner/name"):
+    """A checkout as actions/checkout leaves one: its origin is the repository's https URL."""
+    git(folder, "init", "-q")
+    git(folder, "remote", "add", "origin", remote)
+    (folder / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+
+
+@pytest.fixture
+def share_step(record_step):
+    """The check step in a checkout of a public github.com repository, with wheelgap's --json report stubbed."""
+    checkout(record_step.work)
+
+    def go(report=None, **env):
+        report = share_report() if report is None else report
+        r = record_step(**{**PUBLIC, "STEP_JSON": json.dumps(report), **env})
+        r["calls"] = [json.loads(line) for line in r["pipx"]]
+        r["json_runs"] = [c for c in r["calls"] if "--json" in c]
+        return r
+
+    go.work = record_step.work  # type: ignore[attr-defined]
+    return go
+
+
+def test_a_public_repository_summary_ends_with_the_checker_link(share_step):
+    r = share_step(WHEELGAP_ARGS="uv.lock -p 3.13 -t linux-aarch64,musl-x86_64")
+    assert r["code"] == 0, r["log"]
+    link = f"{CHECKER}?repo=owner/name&lock=uv.lock&py=3.13&t=linux-aarch64,musl-x86_64"
+    assert r["summary"] == f"### wheelgap\n\nA report.\n\nShare this result: {link}\n"
+    # The link's targets come from wheelgap's own --json run of the same args, after the report.
+    prefix = ["run", "--spec", str(ROOT), "wheelgap"]
+    assert r["calls"][2:] == [
+        prefix + ["--json", "--exit-zero", "uv.lock", "-p", "3.13", "-t", "linux-aarch64,musl-x86_64"]
+    ]
+
+
+def test_the_link_takes_the_targets_wheelgap_resolved(share_step):
+    # -p next, -t all and aliases are resolved by wheelgap, never copied from args: the page drops names it
+    # doesn't know, and would then check something else.
+    report = share_report(
+        ("3.15", "3.14t"),
+        ("linux-x86_64", "macos-arm64", "win-amd64"),
+        directory_inputs=[{"directory": ".", "file": "uv.lock"}],
+    )
+    r = share_step(report, WHEELGAP_ARGS="-p next -p 3.14t -t linux,mac,windows")
+    query = "repo=owner/name&lock=uv.lock&py=3.15,3.14t&t=linux-x86_64,macos-arm64,win-amd64"
+    assert r["summary"].endswith(f"Share this result: {CHECKER}?{query}\n")
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        share_report(platforms=("linux-x86_64", "linux-riscv64")),  # -t everything: the page has no riscv64
+        share_report(pythons=("3.9",)),
+        share_report(sources=["uv.lock", "requirements.txt"]),
+        share_report(ignored=["numpy"]),
+        # Not every Python on every platform.
+        {**share_report(), "targets": share_report(("3.13", "3.14"))["targets"][:3]},
+        {},
+    ],
+)
+def test_no_link_when_the_page_cant_check_the_same_targets_or_file(share_step, report):
+    r = share_step(report, WHEELGAP_ARGS="uv.lock -p 3.13 -t all")
+    assert r["code"] == 0 and r["summary"] == "### wheelgap\n\nA report.\n"
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"WHEELGAP_REPO_PRIVATE": "true"},
+        {"WHEELGAP_REPO_PRIVATE": ""},  # schedule: the event doesn't say whether the repository is public
+        {"WHEELGAP_SERVER_URL": "https://ghe.example.com"},
+        {"WHEELGAP_SHARE": "false"},
+        {"WHEELGAP_SHARE": "yes"},  # like summary, only "true" turns it on
+        {"WHEELGAP_REPO": ""},
+    ],
+)
+def test_no_link_and_no_json_run_unless_a_public_github_com_repository_shares(share_step, env):
+    r = share_step(WHEELGAP_ARGS="uv.lock -p 3.13 -t linux-aarch64", **env)
+    assert r["code"] == 0 and r["summary"] == "### wheelgap\n\nA report.\n"
+    assert r["json_runs"] == []
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        "diff base.lock uv.lock",
+        "uv.lock --dockerfile Dockerfile",
+        "uv.lock -p 3.13 --glibc 2.28",
+        "uv.lock --ignore numpy",
+        "uv.lock --no-dev",
+        "uv.lock requirements.txt",
+        "-- uv.lock",
+    ],
+)
+def test_no_link_for_runs_the_page_cant_repeat(share_step, args):
+    r = share_step(WHEELGAP_ARGS=args, STEP_CHECK_CODE="1")
+    assert "Share this result" not in r["summary"] and r["json_runs"] == []
+
+
+def test_no_link_for_a_dist_run(share_step):
+    build_dist(share_step.work, "pkg-1.0-py3-none-any.whl")
+    r = share_step(WHEELGAP_ARGS="-p 3.13", WHEELGAP_DIST="dist")
+    assert "Share this result" not in r["summary"] and r["json_runs"] == []
+
+
+def test_no_link_without_a_report_in_the_summary(share_step):
+    # --list-targets, help or a failed summary run write no report, so no lone share line either.
+    r = share_step(WHEELGAP_ARGS="uv.lock -p 3.13", STEP_REPORT="usage: wheelgap ...")
+    assert r["summary"] == "" and r["json_runs"] == []
+    r = share_step(WHEELGAP_ARGS="uv.lock -p 3.13", WHEELGAP_SUMMARY="false")
+    assert r["summary"] == "" and r["json_runs"] == []
+
+
+def test_a_refused_run_does_not_offer_to_share(share_step):
+    r = share_step(STEP_CHECK_CODE="2")
+    assert r["code"] == 2 and r["summary"] == "" and r["json_runs"] == []
+
+
+def test_no_link_for_wheelgap_settings_the_page_has_no_setting_for(share_step):
+    (share_step.work / "pyproject.toml").write_text('[tool.wheelgap]\nignore = ["numpy"]\n', encoding="utf-8")
+    r = share_step(WHEELGAP_ARGS="uv.lock -p 3.13")
+    assert "Share this result" not in r["summary"] and r["json_runs"] == []
+    (share_step.work / "pyproject.toml").write_text('[tool.wheelgap]\npython = ["3.13"]\n', encoding="utf-8")
+    assert "Share this result" in share_step(WHEELGAP_ARGS="uv.lock")["summary"]
+
+
+def test_no_link_for_a_checkout_of_another_repository(share_step):
+    other = share_step.work / "vendor"
+    other.mkdir()
+    checkout(other, "https://github.com/someone/else.git")
+    r = share_step(WHEELGAP_ARGS="vendor/uv.lock -p 3.13")
+    assert "Share this result" not in r["summary"]
+
+
+def test_the_link_names_the_file_wheelgap_picked_in_a_folder(share_step):
+    backend = share_step.work / "backend api"
+    backend.mkdir()
+    (backend / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    report = share_report(directory_inputs=[{"directory": "backend api", "file": "uv.lock"}])
+    r = share_step(report, WHEELGAP_ARGS="'backend api' -p 3.13")
+    # Word splitting gives the args "'backend", "api'", which the page can't repeat.
+    assert "Share this result" not in r["summary"]
+    r = share_step(report, WHEELGAP_ARGS="-p 3.13 -t linux-aarch64,musl-x86_64")
+    assert "Share this result" not in r["summary"]  # "." isn't the folder wheelgap reported
+    root = share_report(directory_inputs=[{"directory": ".", "file": "backend api/uv.lock"}])
+    r = share_step(root, WHEELGAP_ARGS="-p 3.13 -t linux-aarch64,musl-x86_64")
+    # As URLSearchParams writes a space, and the page reads it back.
+    assert r["summary"].endswith(
+        f"{CHECKER}?repo=owner/name&lock=backend+api/uv.lock&py=3.13&t=linux-aarch64,musl-x86_64\n"
+    )
+
+
+def test_the_share_helper_reads_wheelgaps_own_json(tmp_path, monkeypatch, capsys, fake_pypi):
+    # End to end on the real --json report: -p next and -t all become the page's names.
+    work = tmp_path / "work"
+    shutil.copytree(ROOT / "tests" / "fixtures" / "uvproj", work)
+    checkout_remote = "https://github.com/Owner/Name.git"
+    git(work, "init", "-q")
+    git(work, "remote", "add", "origin", checkout_remote)
+    monkeypatch.chdir(work)
+    assert main(["--json", "--exit-zero", "-p", "next", "-t", "all"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    spec = importlib.util.spec_from_file_location("action_share_link", SHARE_HELPER)
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    env = {**PUBLIC, "WHEELGAP_REPO": "owner/name"}
+    platforms = "linux-x86_64,linux-aarch64,musl-x86_64,musl-aarch64,macos-arm64,macos-x86_64,win-amd64,win-arm64"
+    assert helper.share_url(["-p", "next", "-t", "all"], report, env) == (
+        f"{CHECKER}?repo=owner/name&lock=uv.lock&py=3.15&t={platforms}"
+    )
+    assert helper.share_url(["-p", "next", "--offline"], report, env) is None

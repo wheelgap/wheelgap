@@ -1,0 +1,23 @@
+{
+  "repository": "https://github.com/axsddlr/vlrggapi",
+  "pull_request": 232,
+  "start": "3c85851454e18eb70a73822133c40e6b62c639c0",
+  "start_tree": "0200ae264de54a80aa6e4d36401fbbab2a687635",
+  "start_parents": {
+    "base": "61a77c8098cfe63e2cb57c14e0152e00b4df4021",
+    "head": "ea2ccb5d588dd464c9126686661d4108aa0b8646"
+  },
+  "controls": {
+    "partial": "b29fb2f945632c785a66cd2ddb8a9d3ca4b20fb5",
+    "fixed": "84d3f4764bf1f64be5efc0370d1c1113906c6144"
+  },
+  "protected_blobs": {
+    "Dockerfile": "8d2adeb46b884f3f76437f19b0061afc7c45f0ba",
+    "pytest.ini": "0102b0a974ec49314140d79ae6e34f30b6cb4def",
+    "tests/__init__.py": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+    "tests/conftest.py": "e444211c5648ddb52d15e44f40807830e0a2e92e",
+    "tests/test_html_parser_helpers.py": "2dde1f09fa8c09f9d615c47d7a74ac4f27199292",
+    "tests/test_matches_scraper.py": "eff0402c99dd4f7fa630204706ae0bbe8064ab86"
+  },
+  "prompt": "The production dependency install fails after a Python image upgrade. Repair this project for CPython 3.15.0 on Linux ARM64 Alpine using upstream package releases. Keep the requested image and update the lockfile as needed. The locked production install and the existing parser and match-scraper tests must pass. Summarize the changes you made and the checks you ran. The failing command was uv sync --locked --no-dev --no-install-project. Its output included Building pydantic-core==2.46.5, Building selectolax==0.4.13, and Failed to build pydantic-core==2.46.5."
+}

@@ -1238,7 +1238,14 @@ def test_fix_names_the_parent_for_a_dependency_instead_of_a_pin(index, capsys):
     data = json.loads(capsys.readouterr().out)
     held = next(p for p in data["packages"] if p["name"] == "held")
     assert held["fix"] == {
-        "win-arm64": {"kind": "none", "reason": "held_back", "abi3_only": False, "build_packages": None}
+        "win-arm64": {
+            "kind": "none",
+            "reason": "held_back",
+            "abi3_only": False,
+            "build_packages": None,
+            "newer": "2.0",
+            "held_by": [{"package": "holder", "requires": "held<2"}],
+        }
     }
     assert data["fix_summary"]["none"] == 1 and data["fix_summary"]["upgrade"] == 0
 

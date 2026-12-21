@@ -20,22 +20,27 @@ from typing import NoReturn
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from . import dockerignore
+from .cutoff import parse_cutoff
 from .logsafe import redact
 from .sources import (
     _COMMENT_RE,
     Package,
+    Source,
     SourceError,
     _abbreviated_include,
     _join_continued_lines,
     _line_include,
+    load_file,
     parse_requirements,
     requirement_to_package,
+    select_pyproject_extras,
     uv_lock_settings_above,
 )
-from .targets import ALPINE_MUSL, DEBIAN_GLIBC
+from .targets import ALPINE_MUSL, DEBIAN_GLIBC, DISTROS
 
 # Debian release an official python X.Y tag that names none (python:3.13, python:3.13-slim) is built on, per Python.
 # Checked on Docker Hub 2026-11-10: 3.9 to 3.15 point at trixie; 3.7 and 3.8 stopped on bookworm, 3.6 on bullseye.
@@ -124,6 +129,109 @@ def _shown(text: str, limit: int) -> str:
     return text if len(text) <= limit else f"{text[: limit - 1]}…"
 
 
+def _bumped(version: Version, drop: bool) -> Version:
+    """The version just above `version`'s release segment: its last component bumped, or the one before that when
+    `drop` (`~=61.0` is >=61.0,<62, so just below 62; `==61.0.*` is >=61.0,<61.1, so just below 61.1). A pre-, post-
+    or dev part doesn't count, as PEP 440 says: `~=2.2.post3` is >=2.2.post3,==2.*."""
+    release = version.release[:-1] if drop else version.release
+    bumped = ".".join(map(str, (*release[:-1], release[-1] + 1)))
+    return Version(f"{version.epoch}!{bumped}" if version.epoch else bumped)
+
+
+# What a refusal says when the setuptools pip builds with isn't known.
+_SETUPTOOLS_UNKNOWN = "so the setuptools pip builds with isn't known, and one older than 61 doesn't read [project]"
+
+# The newest setuptools each older Python can install: every later release's Requires-Python leaves it out (read
+# from PyPI's JSON API on 2026-12-07), and pip's build isolation installs nothing newer there. Python 3.10 and later
+# get 84.2.1 or newer, past every version _setuptools_ceiling's callers compare with (61 and 69.5).
+_SETUPTOOLS_NEWEST = {(3, 6): "59.6.0", (3, 7): "68.0.0", (3, 8): "75.3.4", (3, 9): "82.0.1"}
+
+# [build-system] requires names that register no setuptools plugin that could change the built project's
+# dependencies: setuptools-scm's finalize_distribution_options hook sets the version only, setuptools-rust's adds
+# Rust extensions, scripts and commands; wheel, Cython, NumPy and pybind11 register no setuptools hook at all.
+_SETUPTOOLS_REQUIRES = frozenset(
+    ("setuptools", "wheel", "setuptools-scm", "setuptools-rust", "cython", "numpy", "pybind11")
+)
+
+
+def _setuptools_ceiling(requires: object, python: str | None) -> tuple[Version, bool, str] | None:
+    """The newest setuptools pip's build isolation can install for a project whose [build-system] requires is
+    `requires` (None: no [build-system] table, so pip's default, `setuptools>=40.8.0`), on the image's `python` (X.Y
+    or X.Y.Z, optionally free-threaded): (version, exclusive, why),
+    where exclusive means just below the version (`<61` installs 60.x at most)
+    and `why` says what sets it. pip installs the newest release the bounds in requires and the Python allow. None
+    when nothing stops it below 84.2.1. Raises ValueError, with the reason, when that setuptools isn't known: the
+    image's Python isn't, requires isn't a list of requirements pip reads, names setuptools by URL or with a marker,
+    bounds it in a way read here as no version, or names a package that may be a setuptools plugin (whose
+    setuptools.finalize_distribution_options entry points run in every build, setup.py or not, and may change the
+    dependencies or require another setuptools)."""
+    match = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?t?", python or "")
+    if match is None:
+        raise ValueError(f"the image's Python isn't known, {_SETUPTOOLS_UNKNOWN}")
+    xy = (int(match[1]), int(match[2]))
+    bounds: list[tuple[Version, bool, str]] = []
+    if xy in _SETUPTOOLS_NEWEST:
+        bounds.append((Version(_SETUPTOOLS_NEWEST[xy]), False, f"the newest setuptools Python {python} can install"))
+    elif xy < (3, 10):
+        raise ValueError(f"the newest setuptools Python {python} can install isn't known, {_SETUPTOOLS_UNKNOWN}")
+    if requires is None:
+        return min(bounds, key=lambda bound: (bound[0], not bound[1])) if bounds else None
+    if not isinstance(requires, list):
+        raise ValueError("[build-system] requires isn't a list, which pip refuses to build")
+    names = []
+    for text in requires:
+        try:
+            requirement = Requirement(text) if isinstance(text, str) else None
+        except InvalidRequirement:
+            requirement = None
+        if requirement is None:
+            raise ValueError(f"[build-system] requires {_shown(str(text), 40)!r}, which pip refuses to build")
+        name = canonicalize_name(requirement.name)
+        names.append(name)
+        if name not in _SETUPTOOLS_REQUIRES:
+            raise ValueError(
+                f"[build-system] requires {_shown(text, 40)}, which may register setuptools plugins "
+                "(setuptools.finalize_distribution_options entry points) that change the dependencies"
+            )
+        if requirement.url is not None:
+            why = _SETUPTOOLS_UNKNOWN if name == "setuptools" else "and it may register setuptools plugins"
+            raise ValueError(f"[build-system] requires {name} by URL, which may be any build of it, {why}")
+        if name != "setuptools":
+            continue
+        if requirement.marker is not None:
+            raise ValueError(f"[build-system] requires setuptools with an environment marker, {_SETUPTOOLS_UNKNOWN}")
+        for spec in requirement.specifier:
+            why = f"[build-system] requires setuptools{spec}"
+            if spec.operator == "===":
+                raise ValueError(
+                    f"{why}, which matches only a release whose version is written exactly {spec.version!r}, "
+                    f"{_SETUPTOOLS_UNKNOWN}"
+                )
+            if spec.operator in (">", ">=", "!="):
+                continue
+            try:
+                if spec.operator == "==" and spec.version.endswith(".*"):
+                    bounds.append((_bumped(Version(spec.version[:-2]), drop=False), True, why))
+                elif spec.operator == "~=":
+                    bounds.append((_bumped(Version(spec.version), drop=True), True, why))
+                else:  # <, <=, ==
+                    bounds.append((Version(spec.version), spec.operator == "<", why))
+            except (InvalidVersion, IndexError):
+                raise ValueError(f"{why}, which isn't read here as a version, {_SETUPTOOLS_UNKNOWN}") from None
+    if "setuptools" not in names:
+        raise ValueError("[build-system] requires doesn't name setuptools, so pip has none to build with")
+    return min(bounds, key=lambda bound: (bound[0], not bound[1])) if bounds else None
+
+
+def _ceiling_below(ceiling: tuple[Version, bool, str] | None, target: str) -> bool:
+    """Whether the setuptools ceiling _setuptools_ceiling returned stays below `target`: an exclusive bound just
+    below its version is below the target as soon as the version reaches it (`<61` installs 60.x, below 61)."""
+    if ceiling is None:
+        return False
+    version, exclusive, _ = ceiling
+    return version <= Version(target) if exclusive else version < Version(target)
+
+
 class UnknownImageError(DockerfileError):
     """The Dockerfile is one Docker reads, but its final image isn't one wheelgap knows the Python and platform of:
     not an official python or Astral uv image, a tag that names no Python, or a FROM using a build argument wheelgap
@@ -133,6 +241,7 @@ class UnknownImageError(DockerfileError):
 
     line: int | None = None
     image: str | None = None
+    stage_line: int | None = None  # as ImageTarget.stage_line
 
 
 class HeredocSyntaxError(UnknownImageError):
@@ -162,10 +271,19 @@ class ImageTarget:
     # --build-arg names no global ARG declares: Docker doesn't use them in FROM.
     undeclared_args: tuple[str, ...] = field(default=(), compare=False)
     # The patch release the image tag pins, as written (3.9.1 for python:3.9.1-slim, 3.15.0a1), or None for a tag
-    # that follows X.Y (python:3.9, 3.13-slim, 3.15-rc). The check itself is for `python` at its newest patch release.
+    # that follows X.Y (python:3.9, 3.13-slim, 3.15-rc). Final patch pins are used for the check.
     python_patch: str | None = field(default=None, compare=False)
     # The image as the FROM names it, without a digest (python:3.9.1-slim), for notes that quote it.
     image: str | None = field(default=None, compare=False)
+    # With a --dockerfile-target stage: the line of that stage's FROM.
+    stage_line: int | None = field(default=None, compare=False)
+
+    @property
+    def python_spec(self) -> str:
+        """Final patch pin, if any; pre-release image tags keep the existing minor-version check."""
+        if self.python_patch and re.fullmatch(r"\d+\.\d+\.\d+", self.python_patch):
+            return self.python_patch
+        return self.python
 
 
 _DIRECTIVE_RE = re.compile(r"^#\s*([A-Za-z]+)\s*=\s*(.+?)\s*$")
@@ -902,6 +1020,44 @@ def _split_from_as_written(args: str) -> str | None:
         return None
 
 
+def _target_froms(froms: list[tuple[int, str]], target: str) -> list[tuple[int, str]]:
+    """The FROM instructions up to and including the stage `docker build --target TARGET` builds, which then stands
+    in for the final stage: nothing after it is read. As BuildKit's findStateByName does (dockerfile2llb/convert.go
+    at commit cedaeca8850a2bb536bbd1db72419f3cf491bdb5), TARGET matches a stage's `AS name` case-insensitively, and
+    an unnamed stage can't be chosen. Names are read as written: BuildKit doesn't expand build arguments in them.
+    A name used by two stages is an error, since wheelgap can't be sure which one the build picks.
+    https://github.com/moby/buildkit/blob/cedaeca8850a2bb536bbd1db72419f3cf491bdb5/frontend/dockerfile/dockerfile2llb/convert.go
+    """
+    wanted = target.lower()
+    names: list[str] = []
+    matches: list[int] = []
+    unread: DockerfileError | None = None  # the first FROM whose name can't be read
+    for index, (_, args) in enumerate(froms):
+        try:
+            stage = _split_from(args)[2]
+        except DockerfileError as e:
+            unread = unread or e
+            continue
+        if stage is None:
+            continue
+        if stage == wanted:
+            matches.append(index)
+        if stage not in names:
+            names.append(stage)
+    if len(matches) > 1:
+        lines = " and ".join(str(froms[index][0]) for index in matches)
+        raise DockerfileError(
+            f"--dockerfile-target {target}: two stages are named {wanted} (lines {lines}), so which one the build "
+            "picks isn't certain; rename one"
+        )
+    if not matches:
+        if unread is not None:  # that FROM may be the stage asked for
+            raise unread
+        known = f"the stages are {', '.join(names)}" if names else "the Dockerfile has no named stages"
+        raise DockerfileError(f"--dockerfile-target {target}: no stage is named {wanted} ({known})")
+    return froms[: matches[0] + 1]
+
+
 def _stage_chain(froms: list[tuple[int, str]], global_args: _GlobalArgs) -> list[int]:
     """The FROM lines of the stages the final image is made of, the base stage first: the final stage, the stage it
     is built FROM, and so on back to the stage built FROM an image. A stage is found by its name as _final_from
@@ -957,15 +1113,20 @@ def final_from(text: str) -> tuple[str, str | None, int]:
 
 
 def _final_from(
-    text: str, build_args: Mapping[str, str] | None = None, *, as_116: bool = False
+    text: str, build_args: Mapping[str, str] | None = None, *, as_116: bool = False, target: str | None = None
 ) -> tuple[str, str | None, int, dict[str, str], _GlobalArgs]:
     """final_from, plus the global ARG defaults that FROM used. Build arguments are expanded in every FROM, as
     Docker does, but one wheelgap can't expand is an error only in the FROM that names the final image: an
-    earlier stage built `--platform=$BUILDPLATFORM` doesn't change the image the last stage runs on."""
+    earlier stage built `--platform=$BUILDPLATFORM` doesn't change the image the last stage runs on. With `target`,
+    the stage of that name is the final one (_target_froms), and the FROM lines after it aren't read."""
     stages: dict[str, tuple[str, str | None, int, dict[str, str]]] = {}
     lines, global_args = _parse_froms(text, build_args, as_116=as_116)
     if not lines:
         raise DockerfileError("no FROM line found")
+    after: list[tuple[int, str]] = []  # the FROM lines after a `target` stage
+    if target is not None:
+        kept = _target_froms(lines, target)
+        lines, after = kept, lines[len(kept) :]
     errors: dict[int, UnknownImageError] = {}
 
     def split(number: int, args: str) -> tuple[str, str | None, str | None, dict[str, str]]:
@@ -984,6 +1145,11 @@ def _final_from(
             used = base_used | used  # an ARG naming the stage changes the image too
         if stage:
             stages[stage] = (image, platform, number, used)
+    # BuildKit parses every stage and expands every FROM before it picks the target (toDispatchState in
+    # dockerfile2llb/convert.go), so a FROM after the target that it rejects (an invalid stage name, an unknown flag)
+    # still fails the build: the same errors as without `target`, though the image isn't read.
+    for number, args in after:
+        split(number, args)
     number, args = lines[-1]
     image, platform, _, used = split(number, args)
     if (base := stages.get(image)) is not None:
@@ -1000,6 +1166,62 @@ def _final_from(
         errors[number].line = number
         raise errors[number]
     return image, platform, number, used, global_args
+
+
+# The base images that are the distro itself, as opposed to a python:* image built on one of these releases.
+_DISTRO_IMAGES = frozenset({"debian", "ubuntu"})
+_UBUNTU_CODENAMES = {"focal": "20.04", "jammy": "22.04", "noble": "24.04"}
+
+
+def base_distro_release(image: str | None) -> str | None:
+    """The Debian/Ubuntu release a FROM names as its base image itself, or None: a python:* or uv image (built on a
+    Debian release but installing Python in /usr/local, so apt's python3 package would reach another interpreter),
+    another image, or a tag wheelgap can't tie to a release in DISTROS. The image as written after ARG expansion,
+    without a digest, is enough: a stage built FROM an earlier stage is followed by read_dockerfile/parse_image."""
+    if not image:
+        return None
+    image = image.split("@", 1)[0]
+    name, _, tag = image.rpartition(":") if ":" in image.rsplit("/", 1)[-1] else (image, "", "")
+    first, slash, path = name.partition("/")
+    if not (slash and (any(c in first for c in ".:") or first == "localhost" or first != first.lower())):
+        path = name
+    if path.startswith("library/"):
+        path = path[len("library/") :]  # Docker Hub's official images live under library/
+    if path not in _DISTRO_IMAGES or not tag:
+        return None
+    if path == "debian":
+        tag = tag.removesuffix("-slim")  # debian:12-slim and debian:bookworm-slim are the same release
+        if tag in DEBIAN_GLIBC:
+            floor = DEBIAN_GLIBC[tag]
+            release = next(
+                (r for r, (_, libc_floor) in DISTROS.items() if r.startswith("debian-") and libc_floor == floor),
+                None,
+            )
+        elif tag.isascii() and tag.isdigit():
+            release = f"debian-{tag}"
+        else:
+            return None
+    elif re.fullmatch(r"\d+\.\d+", tag, re.ASCII):
+        release = f"ubuntu-{tag}"
+    else:
+        mapped = _UBUNTU_CODENAMES.get(tag)
+        release = f"ubuntu-{mapped}" if mapped else None
+    return release if release in DISTROS else None
+
+
+def python_image(image: str | None) -> bool:
+    """Whether a FROM names an official python or uv image, with any tag, even one parse_image can't read
+    (python:slim-bookworm, python:latest): its Python is in /usr/local, not the distro's /usr/bin/python3."""
+    if not image:
+        return False
+    image = image.split("@", 1)[0]
+    name = image.rpartition(":")[0] if ":" in image.rsplit("/", 1)[-1] else image
+    if name in (UV_IMAGE, "astral/uv", "docker.io/astral/uv"):
+        return True
+    first, slash, path = name.partition("/")
+    if slash and first in ("docker.io", "index.docker.io", "registry-1.docker.io"):
+        name = path
+    return name.removeprefix("library/") == "python"
 
 
 def parse_image(image: str, platform: str | None = None) -> ImageTarget:
@@ -1097,19 +1319,25 @@ def parse_image(image: str, platform: str | None = None) -> ImageTarget:
     return ImageTarget(python, f"{family}-{arch}", glibc, musl, python_patch=patch, image=image)
 
 
-def read_dockerfile(path: Path, build_args: Mapping[str, str] | None = None) -> ImageTarget:
+def read_dockerfile(path: Path, build_args: Mapping[str, str] | None = None, target: str | None = None) -> ImageTarget:
     """The image of the Dockerfile's final stage. build_args are `--build-arg NAME=VALUE` values, read as Docker
     reads them: one replaces the default of the global ARG it names (or gives it a value), and one no global ARG
-    declares is left out of FROM (ImageTarget.undeclared_args)."""
+    declares is left out of FROM (ImageTarget.undeclared_args). `target` is a `docker build --target` stage name:
+    that stage is read as the final one, and ImageTarget.stage_line is its FROM line."""
     try:
         text = path.read_bytes().decode("utf-8-sig")
     except UnicodeDecodeError as e:
         byte = f"0x{e.object[e.start]:02x}"
         raise DockerfileError(f"{path}: not UTF-8 (byte {byte} at offset {e.start}), pass -p/-t instead") from None
     number = None
+
+    def stage_line() -> int | None:
+        """The FROM line of the `target` stage, once _final_from has found it."""
+        return None if target is None else _target_froms(_parse_froms(text, build_args)[0], target)[-1][0]
+
     try:
-        image, platform, number, used, global_args = _final_from(text, build_args)
-        target = parse_image(image, platform)
+        image, platform, number, used, global_args = _final_from(text, build_args, target=target)
+        found = parse_image(image, platform)
     except HeredocSyntaxError as e:  # raised before any FROM is chosen, so it names its own line
         located = HeredocSyntaxError(f"{path}:{e.line}: {e}")
         located.line = e.line
@@ -1117,7 +1345,7 @@ def read_dockerfile(path: Path, build_args: Mapping[str, str] | None = None) -> 
         # -p and -t stand in only for how the heredoc is read. Read the file again as docker/dockerfile 1.16 does,
         # for the final image's tag (the Alpine (musl) note) and an error in the image that reading names.
         try:
-            image, platform, number, _, _ = _final_from(text, build_args, as_116=True)
+            image, platform, number, _, _ = _final_from(text, build_args, as_116=True, target=target)
         except DockerfileError:
             # An unknown stage, or an error in reading the instructions (an unterminated heredoc): the old frontend
             # may read those lines another way (`RUN echo hi << EOF` under 1.4 has no heredoc), so the refusal stands.
@@ -1136,13 +1364,23 @@ def read_dockerfile(path: Path, build_args: Mapping[str, str] | None = None) -> 
         error = UnknownImageError(f"{path}: {e}")
         error.line = e.line if e.line is not None else number
         error.image = image if number is not None else None
+        try:
+            error.stage_line = stage_line()
+        except DockerfileError:
+            pass
         raise error from None
     except DockerfileError as e:
         where = f"{path}:{number}" if number is not None and str(e).startswith("FROM scratch") else path
         raise DockerfileError(f"{where}: {e}") from None
     given = frozenset(name for name in used if name in (build_args or {}))
     undeclared = tuple(name for name in build_args or {} if name not in global_args.declared)
-    return replace(target, build_args=tuple(used.items()), given_args=given, undeclared_args=undeclared)
+    return replace(
+        found,
+        build_args=tuple(used.items()),
+        given_args=given,
+        undeclared_args=undeclared,
+        stage_line=stage_line(),
+    )
 
 
 # --dockerfile-inputs: the requirements files the final stage installs, read from a strict subset of instructions
@@ -1612,6 +1850,10 @@ _IMAGE_FOLDERS = frozenset(
 )
 
 
+# The folder the official python image's README puts an app in (`WORKDIR /usr/src/app`). The image doesn't ship it:
+# its Dockerfiles (docker-library/python, 3.13 trixie, slim-trixie and alpine3.24, checked 2026-12-07) only use
+# /usr/src/python to build Python and remove it, and the Debian and Alpine bases put nothing in /usr/src.
+_OFFICIAL_APP_FOLDER = "/usr/src/app"
 # What `/` of an official python image holds (Debian's and Alpine's root folders, with every arch's lib folders):
 # the names an unquoted glob run there can match. A superset only makes more globs stop.
 _OFFICIAL_ROOT = (
@@ -1998,6 +2240,8 @@ _UV_FLAGS = (
     _UvFlag(("--no-python-downloads",), _UV_ALL),
     _UvFlag(("--system-certs",), _UV_ALL),
     _UvFlag(("--no-deps",), _UV_INSTALL),
+    # Read for its cutoff (_Install.exclude_newer): any word that isn't a flag, checked with cutoff.parse_cutoff.
+    _UvFlag(("--exclude-newer",), _UV_INSTALL, r"(?!-)[\s\S]+", listed="--exclude-newer DATE"),
 )
 _UV_FLAG_NAMES = {name: flag for flag in _UV_FLAGS for name in flag.names}
 # uv's output flags are counted: their short form may be repeated in one word, -qq quieter, -vv more verbose.
@@ -2099,14 +2343,18 @@ _PIP_PYLOCK_NAME_RE = re.compile(r"pylock(?:\.[^.]+)?\.toml")
 _UV_REQUIREMENTS_SUFFIXES = (".txt", ".in")
 
 
-def _refuse_uv_option_lines(file: Path, number: int) -> None:
-    """A file `uv pip install` reads may only hold requirements and plain `-r FILE` / `-c FILE` lines. The reader
+def _refuse_uv_option_lines(file: Path, number: int, mirrors_read: bool = True) -> list[str]:
+    """A file `uv pip install` reads may only hold requirements, plain `-r FILE` / `-c FILE` lines, and index lines
+    on a listed PyPI mirror (`-i URL`, `--index-url URL` or `=URL`, `--trusted-host HOST`), whose URLs it returns: uv
+    then installs from the mirror, unless the command line or the environment names an index, which wins (only in a
+    -r file: `mirrors_read`). The reader
     follows pip for every other option line, and uv differs: with --extra-index-url uv takes the first index that
     has the package where pip takes the best file of them all, and it keeps --no-binary and --only-binary as two
     sets with no `:none:` (uv 0.13.9: `--no-binary :all:` then `--no-binary :none:` builds from source; pip takes
     the wheel). The include itself must be spelled as both read it: uv has no `-rFILE`, pip's optparse reads
     `-r=FILE` as a file named `=FILE`, and uv doesn't take quotes or escapes out of a line as pip's shlex does.
     A requirement with its own options (`six==1.16.0 --hash=...`) isn't an option line."""
+    mirrors: list[str] = []
     for raw in _join_continued_lines(file.read_text(encoding="utf-8-sig")):
         line = _COMMENT_RE.split(raw, 1)[0].strip()
         if not line.startswith("-"):
@@ -2121,12 +2369,22 @@ def _refuse_uv_option_lines(file: Path, number: int) -> None:
             or (len(tokens) == 1 and "=" in tokens[0] and option in ("--requirement", "--constraint"))
         ):
             continue
+        if mirrors_read and tokens == line.split() and len(tokens) in (1, 2):
+            name, equals, value = tokens[0].partition("=")
+            if (len(tokens) == 2) == (not equals) and name in ("-i", "--index-url", "--trusted-host"):
+                value = tokens[1] if len(tokens) == 2 else value
+                if name == "--trusted-host" and value.lower() in PYPI_MIRRORS:
+                    continue
+                if name != "--trusted-host" and (name != "-i" or not equals) and _pypi_mirror(value):
+                    mirrors.append(value)
+                    continue
         if not option.startswith("--"):
             option = option[:2]  # `-ihttps://user:secret@host/simple`: never echo the URL
         raise DockerfileError(
             f"line {number}: {file.name} has a {option} line, and uv reads a requirements file's options by its own "
             "rules: --dockerfile-inputs only reads requirements and -r FILE / -c FILE lines in a file uv installs"
         )
+    return mirrors
 
 
 # --dockerfile-inputs, RUN lines. A shell-form RUN is one string handed to `/bin/sh -c` as written (dispatchRun and
@@ -3078,6 +3336,10 @@ class InputsReport:
     # The -r files of the install each entry of `named` comes from, in order: pip applies their option lines (and the
     # -c lines inside them) to the requirements named on the line too (sources.parse_named_requirements).
     named_files: list[tuple[Path, ...]] = field(default_factory=list)
+    # The --exclude-newer value (as written) of the `uv pip install` each entry of `named` comes from, or None, in
+    # order; and of the uv install that reads each -r file, by the file.
+    named_exclude_newer: list[str | None] = field(default_factory=list)
+    exclude_newer: dict[Path, str | None] = field(default_factory=dict)
     # (line, the instruction) for each COPY --from that may bring Python packages built in another stage or image:
     # warnings like `warnings`, since the answer doesn't cover them.
     copied: list[tuple[int, str]] = field(default_factory=list)
@@ -3090,6 +3352,15 @@ class InputsReport:
     # For names this run can't check: the original foreign-index line, by canonical name in each input.
     pytorch_named: dict[int, dict[str, int]] = field(default_factory=dict)
     pytorch_files: dict[Path, dict[str, int]] = field(default_factory=dict)
+    # Each --extra-index-url PyTorch line's index URL (line -> url, e.g. .../whl/cpu), for #958's name listing.
+    pytorch_urls: dict[int, str] = field(default_factory=dict)
+    # pyproject.toml files read as a local project's metadata, not as -r files: the extras the project provides that
+    # its installs ask for (canonical names, all its install lines together), and how the first install names it.
+    projects: dict[Path, list[str]] = field(default_factory=dict)
+    project_installs: dict[Path, str] = field(default_factory=dict)
+    # Files a uv install reads whose index lines (theirs or another -r file's of the install) name a listed PyPI
+    # mirror, read as PyPI: their --index-url isn't an option wheelgap doesn't read.
+    mirror_files: set[Path] = field(default_factory=set)
 
     def passed(self, kind: str, number: int) -> None:
         lines = self.passed_over.setdefault(kind, [])
@@ -3124,6 +3395,7 @@ class _Install:
     upgrade: bool = False  # --upgrade/-U, which replaces a version already in the image
     env: str | None = None  # the venv it installs into (a `python -m venv` folder), or None for the image's Python
     scripts: int = 0  # how many commands that run the project's own scripts come before it (InputsReport.scripts)
+    project: _ProjectInstall | None = None  # pip installs a local project folder (`pip install .`)
     sync: bool = False  # `uv sync`, which installs the lock beside pyproject.toml in its working folder
     sync_no_dev: bool = False  # `uv sync --no-dev`
     no_python_downloads: bool = False  # `uv sync --no-python-downloads`, which stops uv fetching a Python a pin names
@@ -3137,6 +3409,15 @@ class _Install:
     python_env: dict[str, list[str] | None] = field(default_factory=dict)
     writes: int = 0  # how many of the reader's folder_writes come before it
     pytorch: bool = False  # the explicit requirements on the exact approved index form, with no lookup
+    mirror: str | None = None  # the PyPI mirror (PYPI_MIRRORS) its own -i/--index-url names, read as PyPI
+    index_option: str | None = None  # the option that names the line's own index (`-i`, `--index-url`...), if any
+    file_indexes: list[str] = field(default_factory=list)  # the index URLs of its -r files' option lines, as written
+    # A PyTorch line's --extra-index-url (https://download.pytorch.org/whl/cpu, ...), for #958's name listing. None
+    # for --index-url, where pip and uv look nowhere else, so a name that index doesn't serve fails to install.
+    pytorch_url: str | None = None
+    exclude_newer: str | None = None  # a uv line's upload cutoff, as written
+    # None means no override; the tuple can hold an unreadable RUN prefix.
+    cutoff_prefix: tuple[str | None] | None = None
 
 
 def _up_the_tree(folder: str) -> Iterable[str]:
@@ -3344,6 +3625,7 @@ class _RunReader:
         arg_values: Mapping[str, bool] | None = None,
         bash: bool = False,
         body: str = "",
+        has_cutoff_env: bool = False,
     ) -> list[_Install]:
         """The installs of one RUN, in order. `arg_values` names the variables in `env` that are ARGs, with whether
         --build-arg gave the value: an install that uses one gets a note, since another build may set another.
@@ -3576,6 +3858,7 @@ class _RunReader:
                     words = [_Word(f"{wrapper} {rest}", exact=False)]
             prefixed = len(assigns)  # `NAME=value command`: for that command alone
             prefix: dict[str, str | None] = {}
+            cutoff_prefix: tuple[str | None] | None = None
             builtin = bool(words) and words[0].exact and words[0].text in _SETTING_BUILTINS
             # Before a POSIX special builtin (`:`, `eval`, `set`...) a NAME=value stays set in the shell: not in bash
             # (outside --posix), and not after `command` or `builtin`, which drop that.
@@ -3636,7 +3919,16 @@ class _RunReader:
             for position, (name, value) in enumerate(assigns):
                 if name.startswith("UV_"):
                     uv_settings.add(name)
-                if _installer_setting(name):
+                if (
+                    name == "UV_EXCLUDE_NEWER"
+                    and position < prefixed
+                    and not wrappers
+                    and words
+                    and words[0].exact
+                    and posixpath.basename(words[0].text) == "uv"
+                ):
+                    cutoff_prefix = (value.text if value.exact else None,)
+                elif _installer_setting(name):
                     risky_setting = name
                 if name in _UV_VALUES:
                     given = value.text if value.exact else None
@@ -3667,6 +3959,8 @@ class _RunReader:
                     python_env[name] = [*(python_env.get(name) or []), *value.text.split(":")] if known else None
             if words and words[0].exact and words[0].text == "unset" and not settles:
                 operands = [word.text for word in words[1:]]
+                if has_cutoff_env and ("UV_EXCLUDE_NEWER" in operands or any(not word.exact for word in words[1:])):
+                    risky_setting = "unset may change UV_EXCLUDE_NEWER:"
                 if all(word.exact for word in words[1:]) and not any(
                     text.startswith("-") and "f" in text for text in operands
                 ):
@@ -3696,7 +3990,10 @@ class _RunReader:
             # `3< FILE` opens another file descriptor (its operator is "3<"), not the input.
             stdin = command.before == "|" or any(op in ("<", "<<<", "<>", "<&") for op, _ in command.redirects)
             if pytorch is not None:
-                is_uv, pytorch_names, uv_flags, no_deps = pytorch
+                is_uv, pytorch_files, pytorch_names, uv_flags, no_deps, pytorch_option, pytorch_url = pytorch
+                # #958: only an extra index leaves PyPI in play, for the names the PyTorch index doesn't serve; with
+                # --index-url pip and uv look nowhere else, so no name on the line is narrowed.
+                extra_url = pytorch_url if pytorch_option == "--extra-index-url" else None
                 if is_uv:
                     if self.path is not None:
                         self._python("python", "python", cwd, "uv pip install", stop)
@@ -3705,7 +4002,7 @@ class _RunReader:
                             "install",
                             _Install(
                                 True,
-                                [],
+                                pytorch_files,
                                 [],
                                 False,
                                 pytorch_names,
@@ -3714,6 +4011,8 @@ class _RunReader:
                                 no_deps=no_deps,
                                 pytorch=True,
                                 uv_flags=uv_flags,
+                                index_option=pytorch_option,
+                                pytorch_url=extra_url,
                             ),
                         ),
                         None,
@@ -3721,15 +4020,31 @@ class _RunReader:
                 else:
                     self._python("pip", "pip", cwd, "pip install", stop)
                     kind, detail = self._into(
-                        ("install", _Install(False, [], [], False, pytorch_names, None, None, pytorch=True)),
+                        (
+                            "install",
+                            _Install(
+                                False,
+                                pytorch_files,
+                                [],
+                                False,
+                                pytorch_names,
+                                None,
+                                None,
+                                pytorch=True,
+                                pytorch_url=extra_url,
+                            ),
+                        ),
                         self._environment("pip", cwd),
                     )
             else:
                 kind, detail = self._classify(number, words, cwd, uv_system, stop, stdin) if words else ("shell", "")
             if kind in ("install", "installer-tools", "pip"):
                 names_installer = True
+            if cutoff_prefix is not None and (not isinstance(detail, _Install) or not detail.uv):
+                risky_setting = "UV_EXCLUDE_NEWER"
             if isinstance(detail, _Install):
                 if detail.uv:
+                    detail.cutoff_prefix = cutoff_prefix
                     uv_installs.append(detail)
                     sees = dict(run_values)
                     for name, given in prefix.items():
@@ -4038,7 +4353,13 @@ class _RunReader:
             version = self.venvs[self.path[1]]
         if m := _VERSIONED_RE.fullmatch(base):
             version = m.group(1)
-        if version is not None and (self.pythons is None or any(python != version for python in self.pythons)):
+        if version is not None and (
+            self.pythons is None
+            or any(
+                ".".join(python.removesuffix("t").split(".")[:2]) + ("t" if python.endswith("t") else "") != version
+                for python in self.pythons
+            )
+        ):
             checked = ", ".join(self.pythons) if self.pythons else "a Python that isn't known"
             stop(
                 f"`{shown}` installs for Python {version}, and this run checks {checked}: run pip with the image's "
@@ -4364,6 +4685,31 @@ class _RunReader:
             for level in (pre_install, _read_uv_flags([word.text for word in args[1:]], "install")[0]):
                 if problem := _uv_flags_problem(level):
                     stop(f"`{shown}`: {problem}")
+        if not uv:
+            # A project folder, alone on the line but for --no-cache-dir and a listed PyPI mirror's index words,
+            # which are read as PyPI as on any other pip line (#690).
+            words, mirror, index_option = args[1:], None, None
+            if (
+                _install_index_option([word.text for word in words], uv)
+                and (found := _mirror_index_words(words, uv)) is not None
+            ):
+                mirror, drop, index_option = found
+                words = [word for position, word in enumerate(words) if position not in drop]
+            if (local := _pip_project(words)) is not None:
+                project, glob = local
+                return "install", _Install(
+                    False,
+                    [],
+                    [],
+                    False,
+                    [],
+                    None,
+                    None,
+                    globs=(glob,) if glob else (),
+                    project=project,
+                    mirror=mirror,
+                    index_option=index_option,
+                )
         # An unquoted name[extra] is a glob to the shell, which leaves it as written unless a file of that very
         # shape (the name plus one letter of the extras) is in the folder: read as the requirement it spells, once
         # read_install has checked that the folder holds no such file (_Install.globs).
@@ -4372,11 +4718,16 @@ class _RunReader:
                 if word.text.startswith(("-e", "--editable")) or (i and args[i - 1].text in ("-e", "--editable")):
                     stop(
                         f"{tool} install -e {word.text.removeprefix('--editable=').removeprefix('-e')}: an editable "
-                        "install of a project folder isn't read by --dockerfile-inputs yet: only requirements files "
-                        "and requirements by name are"
+                        f"install of a project folder isn't read by --dockerfile-inputs on this line: {_PROJECT_FORMS}"
                     )
                 _command_line_requirement(number, tool, word.text)  # a project folder or a file: says so
         rest = [word.text for word in args]
+        mirror = index_option = None
+        if _install_index_option(rest[1:], uv) and (found := _mirror_index_words(args[1:], uv)) is not None:
+            # A listed PyPI mirror is read as PyPI: its words are dropped, and the install says which mirror (#690).
+            mirror, drop, index_option = found
+            args = [args[0], *(word for position, word in enumerate(args[1:]) if position not in drop)]
+            rest = [word.text for word in args]
         if index := _install_index_option(rest[1:], uv):
             # The static PyTorch exception never reaches this path. A rejected URL may include credentials
             # or shell syntax (for example ? is a glob), so refuse by option name before echoing unknown words.
@@ -4404,10 +4755,17 @@ class _RunReader:
         named: list[str] = []
         has_files = False  # a -r or -c FILE: not only installer tools
         uv_flags: tuple[str, ...] = ()
+        exclude_newer: str | None = None
         if uv:
             read, named = _read_uv_flags(rest[1:], "install")
             uv_flags = tuple(flag.names[0] for flag, _, _ in read)
             has_files = any(name in ("-r", "-c") for name in uv_flags)
+            exclude_newer = next((value for flag, _, value in read if flag.names[0] == "--exclude-newer"), None)
+            if exclude_newer is not None:
+                try:
+                    parse_cutoff(exclude_newer)
+                except ValueError as e:  # uv exits on a value it can't read
+                    stop(f"`{shown}`: --exclude-newer must be a date, a timestamp or a duration uv reads: {e}")
         i = 1
         while not uv and i < len(rest):
             if width := _read_flag_words(rest, i):
@@ -4435,6 +4793,9 @@ class _RunReader:
             no_deps=no_deps,
             upgrade=upgrade,
             uv_flags=uv_flags,
+            mirror=mirror,
+            index_option=index_option,
+            exclude_newer=exclude_newer,
         )
 
 
@@ -4592,7 +4953,79 @@ _PIP_INDEX_FLAGS = ("-i", "-f", "--index-url", "--extra-index-url", "--find-link
 _UV_INDEX_FLAGS = (*_PIP_INDEX_FLAGS, "--index", "--default-index", "--index-strategy")
 PYTORCH_INDEX = "download.pytorch.org"
 _PYTORCH_URL = re.compile(rf"https://{re.escape(PYTORCH_INDEX)}(?:/[A-Za-z0-9_./-]*)?", re.IGNORECASE | re.ASCII)
+# Public mirrors of all of PyPI, by host, with the path of their simple index: a line whose only index is one of these
+# is read as if it used PyPI (#690). Each was checked on 2026-12-07 to serve wheelgap's own files (a small project no
+# subset would hold) with PyPI's sha256 hashes, and the same data-yanked and data-requires-python attributes as PyPI's
+# pages (pip skips a yanked release for a range, and a mirror that drops the mark makes it pick that release);
+# `python scripts/check_pypi_mirrors.py` checks them again. Left out: repo.huaweicloud.com (no data-yanked marks, so
+# pip there takes urllib3 2.0.1, yanked, for `urllib3<2.0.2`), mirror.baidu.com (403 Forbidden), and
+# pypi.doubanio.com and pypi.mirrors.ustc.edu.cn, which only redirect to another host.
+PYPI_MIRRORS = {
+    "mirrors.aliyun.com": "/pypi/simple",
+    "pypi.tuna.tsinghua.edu.cn": "/simple",
+    "mirrors.ustc.edu.cn": "/pypi/simple",
+    "mirrors.cloud.tencent.com": "/pypi/simple",
+    "mirrors.bfsu.edu.cn": "/pypi/web/simple",
+}
+_INDEX_URL_PARTS = re.compile(r"https://([A-Za-z0-9.-]+)(/[A-Za-z0-9_./-]*)", re.ASCII)
+# The settings that name a pip or uv index in place of PyPI, which an ENV may set to a listed mirror.
+_MIRROR_SETTINGS = ("PIP_INDEX_URL", "UV_INDEX_URL", "UV_DEFAULT_INDEX")
+
+
+def _pypi_mirror(url: str) -> str | None:
+    """The host of a listed PyPI mirror when `url` is exactly its HTTPS simple index (a trailing / or not), else None:
+    never for http://, credentials, a port, a query, a fragment, or another host or path."""
+    match = _INDEX_URL_PARTS.fullmatch(url)
+    if match is None:
+        return None
+    host = match.group(1).lower()
+    return host if match.group(2) in (PYPI_MIRRORS.get(host), f"{PYPI_MIRRORS.get(host)}/") else None
+
+
+def _mirror_note(host: str, how: str = "") -> str:
+    return (
+        f"installs from the PyPI mirror {host}{how}; a mirror can lag PyPI, so a release uploaded since its last "
+        "sync may be missing there, and one yanked since may still be installable"
+    )
+
+
+def _mirror_index_words(words: list[_Word], uv: bool) -> tuple[str | None, set[int], str | None] | None:
+    """(the mirror host, the positions of its words, the option that names it) when every index option of a
+    `pip install` or `uv pip install` command's words is a single `-i`/`--index-url URL` (or `--index-url=URL`, and
+    uv's `--default-index`) on a listed PyPI mirror, with any `--trusted-host` naming a listed mirror's host; the host
+    and option are None when only `--trusted-host` is given (an ENV may name the mirror). None when another index
+    option is left, so the line's usual refusal holds."""
+    host: str | None = None
+    named_by: str | None = None
+    drop: set[int] = set()
+    options = ("--index-url", "--default-index", "--trusted-host") if uv else ("--index-url", "--trusted-host")
+    i = 0
+    while i < len(words):
+        option, equals, value = words[i].text.partition("=")
+        if words[i].text != "-i" and option not in options:
+            i += 1
+            continue
+        # `-i URL`, `--index-url URL`, `--index-url=URL` (`-iURL` and `-i=URL` stay refused).
+        width = 1 if equals and option != "-i" else 2
+        if not words[i].exact or i + width > len(words) or not words[i + width - 1].exact:
+            return None
+        if width == 2:
+            value = words[i + 1].text
+        if option == "--trusted-host":
+            if value.lower() not in PYPI_MIRRORS:
+                return None
+        elif host is not None or (host := _pypi_mirror(value)) is None:
+            return None
+        else:
+            named_by = option
+        drop.update(range(i, i + width))
+        i += width
+    return (host, drop, named_by) if drop else None
+
+
 _LITERAL_REQUIREMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+!=~,-]*", re.ASCII)
+# A -r FILE on the PyTorch line: a plain path, not quoted, a variable or a glob (those take the line's usual refusal).
+_LITERAL_FILE = re.compile(r"[A-Za-z0-9_./][A-Za-z0-9_./-]*", re.ASCII)
 
 
 def _install_index_option(words: list[str], uv: bool) -> str | None:
@@ -4608,9 +5041,9 @@ def _install_index_option(words: list[str], uv: bool) -> str | None:
 
 def _pytorch_requirements(
     args: str, *, uv_system: bool = False
-) -> tuple[bool, list[str], tuple[str, ...], bool] | None:
-    """The narrow exception is one literal, shell-form RUN pip install or uv pip install NAME... with a single
-    PyTorch index option."""
+) -> tuple[bool, list[str], list[str], tuple[str, ...], bool, str, str] | None:
+    """The narrow exception is one literal, shell-form RUN pip install or uv pip install (NAME... or -r FILE) with
+    a single PyTorch index option. The last two values are that option and its URL, for #958's name listing."""
     words = re.split(r"[ \t]+", args.strip(" \t"))
     is_uv = False
     i = 2
@@ -4626,9 +5059,13 @@ def _pytorch_requirements(
     elif words[:2] != ["pip", "install"]:
         return None
     names: list[str] = []
-    has_index = False
+    has_index = ""  # the index option
+    index_url = ""
     other: list[str] = []
     while i < len(words):
+        if not is_uv and (skip := _read_flag_words(words, i)):
+            i += skip
+            continue
         word = words[i]
         i += 1
         option, equals, url = word.partition("=")
@@ -4638,26 +5075,59 @@ def _pytorch_requirements(
                 i += 1
             if has_index or not _PYTORCH_URL.fullmatch(url):
                 return None
-            has_index = True
+            has_index = option
+            index_url = url
         else:
             other.append(word)
+            if word in (("-r", "--requirement", "--requirements") if is_uv else ("-r", "--requirement")) and i < len(
+                words
+            ):
+                # Keep the original value adjacent so a later flag can't be removed from an invalid -r pair.
+                other.append(words[i])
+                i += 1
     if not has_index:
         return None
     uv_flags: tuple[str, ...] = ()
     no_deps = False
+    files: list[str] = []
     if is_uv:
         read, other = _read_uv_flags(other, "install")
         if _uv_flags_problem(read) is not None:
             return None
         uv_flags = tuple(flag.names[0] for flag, _, _ in read)
         # -U and --reinstall would also replace what earlier, checked lines installed, from PyTorch's index.
-        if any(name in ("-r", "-c", "--upgrade", "--reinstall", "--reinstall-package") for name in uv_flags):
+        # --exclude-newer needs upload times, which only PyPI's JSON API gives.
+        if any(
+            name in ("-c", "--upgrade", "--reinstall", "--reinstall-package", "--exclude-newer") for name in uv_flags
+        ):
             return None
+        for flag, _, value in read:
+            if flag.names[0] == "-r":
+                # uv reads a FILE by its name (_pip_install_files): only a plain *.txt or *.in is requirements.
+                if value is None or not _LITERAL_FILE.fullmatch(value) or not value.endswith(_UV_REQUIREMENTS_SUFFIXES):
+                    return None
+                files.append(value)
         if not (uv_system or "--system" in uv_flags):
             return None
         no_deps = "--no-deps" in uv_flags
-    for word in other:
-        if (
+    j = 0
+    while j < len(other):
+        word = other[j]
+        j += 1
+        if not is_uv and word.startswith(("-r", "--requirement")):
+            if word in ("-r", "--requirement"):
+                req_file = other[j] if j < len(other) else ""
+                j += 1
+            elif word.startswith("--requirement="):
+                req_file = word.removeprefix("--requirement=")
+            elif word.startswith("--"):
+                return None  # --requirements, say: not one of pip's spellings read here
+            else:
+                req_file = word.removeprefix("-r")
+            if not _LITERAL_FILE.fullmatch(req_file):
+                return None
+            files.append(req_file)
+        elif (
             _LITERAL_REQUIREMENT.fullmatch(word)
             and _requirement_name(word) is not None
             and not word.lower().endswith(_ARCHIVE_SUFFIXES)
@@ -4665,7 +5135,7 @@ def _pytorch_requirements(
             names.append(word)
         else:
             return None
-    return (is_uv, names, uv_flags, no_deps) if names else None
+    return (is_uv, files, names, uv_flags, no_deps, has_index, index_url) if (names or files) else None
 
 
 def _command_line_requirement(number: int, tool: str, text: str) -> str:
@@ -4681,7 +5151,7 @@ def _command_line_requirement(number: int, tool: str, text: str) -> str:
     if local and "://" not in text:
         raise DockerfileError(
             f"line {number}: {tool} install {text}: a project folder or a file is installed here, which "
-            "--dockerfile-inputs doesn't read yet: only requirements files and requirements by name are"
+            f"--dockerfile-inputs doesn't read on this line: {_PROJECT_FORMS}"
         )
     try:
         requirement = Requirement(text)
@@ -4693,6 +5163,88 @@ def _command_line_requirement(number: int, tool: str, text: str) -> str:
             "--dockerfile-inputs doesn't read (the text is left out, since a URL may hold credentials)"
         )
     return text
+
+
+# What is read of a local project install, for the messages that refuse the other forms.
+_PROJECT_FORMS = (
+    "a project folder is read only as `pip install PATH`, `PATH[extras]` or `-e PATH` alone on the line (with "
+    "--no-cache-dir at most), not with uv pip, other options or other requirements"
+)
+# A local project as `pip install` names it: a folder, with [extras] after it. pip strips a trailing `[...]` off a path
+# and reads it as extras, lowercased (strip_extras and _convert_extras in pip 26.3's utils/urls.py); the path
+# and the extras here hold no other bracket, so both splits agree. A path is a word with a `/` or a leading dot
+# (_looks_like_path there); the characters are kept to plain ones, since pip reads `;` as markers and `@` as a URL.
+_PIP_PROJECT = re.compile(r"(?P<path>[A-Za-z0-9._/-]+?)(?P<extras>\[[^\[\]]+\])?", re.ASCII)
+
+
+@dataclass(frozen=True)
+class _ProjectInstall:
+    """`pip install [-e] PATH[extras]`: the local project pip builds and installs."""
+
+    path: str  # as written, without the extras
+    extras: tuple[str, ...]  # canonical names, in order, as pip asks the project for them
+    editable: bool
+    shown: str  # the words as written, for messages: `-e ./sub[dev]`
+
+
+def _pip_project(words: Sequence[_Word]) -> tuple[_ProjectInstall, str | None] | None:
+    """The project folder a `pip install` installs, and the word the shell may expand as a glob (an unquoted
+    `.[dev]`), when the words after `install` are one `PATH`, `PATH[extras]`, `-e PATH` or `--editable PATH` (also
+    `-ePATH` and `--editable=PATH`) with any `--no-cache-dir`. None for anything else, which the caller reads as it
+    reads other installs."""
+    project: _ProjectInstall | None = None
+    glob = None
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if not (word.exact or word.brackets):
+            return None
+        if word.exact and word.text == "--no-cache-dir":
+            i += 1
+            continue
+        if project is not None:
+            return None
+        editable = True
+        shown = word.text
+        if word.text in ("-e", "--editable") and word.exact:
+            if i + 1 == len(words) or not (words[i + 1].exact or words[i + 1].brackets):
+                return None
+            i += 1
+            word = words[i]
+            value = word.text
+            shown += f" {value}"
+        elif word.text.startswith("--editable="):
+            value = word.text.removeprefix("--editable=")
+        elif word.text.startswith("-e"):
+            value = word.text.removeprefix("-e")
+        else:
+            value, editable = word.text, False
+        m = _PIP_PROJECT.fullmatch(value)
+        if m is None:
+            return None
+        path = m.group("path")
+        if (
+            path.startswith("-")
+            or not ("/" in path or path.startswith("."))
+            or path.lower().endswith(_ARCHIVE_SUFFIXES)
+        ):
+            return None
+        extras: tuple[str, ...] = ()
+        if m.group("extras"):
+            try:
+                parsed = Requirement("placeholder" + m.group("extras").lower())
+            except InvalidRequirement:
+                return None
+            # Requirement.extras is a set: keep the order they are written in for notes.
+            written = [canonicalize_name(e) for e in re.split(r"[\s,]+", m.group("extras")[1:-1].lower()) if e]
+            if set(written) != {canonicalize_name(e) for e in parsed.extras}:
+                return None
+            extras = tuple(dict.fromkeys(written))
+        if word.brackets:
+            glob = word.text
+        project = _ProjectInstall(path, extras, editable, shown)
+        i += 1
+    return (project, glob) if project is not None else None
 
 
 def _pip_install_files(
@@ -4708,7 +5260,7 @@ def _pip_install_files(
         if option in ("-e", "--editable"):
             raise DockerfileError(
                 f"line {number}: {tool} install {option}: an editable install of a project folder isn't read by "
-                "--dockerfile-inputs yet: only requirements files and requirements by name are"
+                f"--dockerfile-inputs on this line: {_PROJECT_FORMS}"
             )
     names: list[str] = []
     files: list[str] = []
@@ -4820,8 +5372,12 @@ def dockerfile_requirements(
     report: InputsReport | None = None,
     pythons: Sequence[str] | None = None,
     line_files: dict[Path, tuple[Path, ...]] | None = None,
+    target: str | None = None,
 ) -> list[tuple[int, Path]]:
     """(line, requirements file) for each `pip install -r FILE` the RUN lines of the Dockerfile's final stage run.
+
+    `target` is a `docker build --target` stage name: that stage is read as the final one (_target_froms), and no
+    instruction after it is read, though the whole file is still parsed, as Docker parses it.
 
     The answer is the packages of the install lines wheelgap can read, not everything the image holds. FILE is
     followed back through the WORKDIR and COPY instructions before it to a file in the build context, taken to be the
@@ -4891,6 +5447,7 @@ def dockerfile_requirements(
             report=report,
             pythons=tuple(pythons) if pythons is not None else None,
             line_files=line_files,
+            target=target,
         )
     except DockerfileError as e:
         number, _, message = str(e).removeprefix("line ").partition(": ")
@@ -4910,6 +5467,23 @@ def _satisfies(pin: str | None, spec: str | None) -> bool:
         return True
 
 
+def _uv_only_settings(source: Source) -> list[str]:
+    """The uv settings a pyproject.toml read applies that `pip install .` ignores: they'd change which release or
+    which index a row is answered for, or whether it may use a wheel."""
+    found = []
+    if source.exclude_newer is not None or source.exclude_newer_package or source.exclude_newer_unread:
+        found.append("exclude-newer")
+    rules = source.uv_rules
+    if rules is not None:
+        if rules.sources:
+            found.append("[tool.uv.sources]")
+        found.extend(rules.policy.settings_on())
+        index = rules.package_index
+        if index.default or index.no_index or index.extra:
+            found.append("an index setting")
+    return found
+
+
 def _dockerfile_requirements(
     text: str,
     context: Path,
@@ -4925,6 +5499,7 @@ def _dockerfile_requirements(
     report: InputsReport | None = None,
     pythons: tuple[str, ...] | None = None,
     line_files: dict[Path, tuple[Path, ...]] | None = None,
+    target: str | None = None,
 ) -> list[tuple[int, Path]]:
     df_dir = dockerfile_dir if dockerfile_dir is not None else context
     try:
@@ -4958,6 +5533,10 @@ def _dockerfile_requirements(
                 )
     if not froms:
         raise DockerfileError("no FROM line found")
+    # Where each stage's instructions end: at the next FROM, the ones after a --dockerfile-target stage included.
+    from_lines = {number for number, _ in froms}
+    if target is not None:
+        froms = _target_froms(froms, target)
     final_line = froms[-1][0]
     image_read = True  # an official python image, whose own Python is in /usr/local/bin
     official = False  # the official python image: no WORKDIR of its own
@@ -4966,10 +5545,10 @@ def _dockerfile_requirements(
     image_python: str | None = None  # the final image's own Python, when its image is read
     try:
         # The errors plain --dockerfile gives for the FROM lines come first.
-        base_image, base_platform, _, _, _ = _final_from(text, build_args)
+        base_image, base_platform, _, _, _ = _final_from(text, build_args, target=target)
         try:
             final_image = parse_image(base_image, base_platform)
-            image_python = final_image.python
+            image_python = final_image.python_spec
             windows = final_image.platform.startswith("win")
             official = _image_name(base_image) in IMAGE_NAMES
         except UnknownImageError:
@@ -4977,7 +5556,6 @@ def _dockerfile_requirements(
     except UnknownImageError:
         image_read = False  # the caller has -p/-t for an image wheelgap can't read (it raised this error otherwise)
     chain = _stage_chain(froms, global_args)
-    from_lines = {number for number, _ in froms}
     starts = {number: index for index, (number, _) in enumerate(instructions) if number in from_lines}
     ends = sorted(starts.values())
     # The instructions of each stage of the chain, the base stage first, with a None where a stage starts.
@@ -4993,6 +5571,9 @@ def _dockerfile_requirements(
     workdir: str | None = "/" if official else None
     workdir_error: str | None = None
     run_error: str | None = None  # an instruction that changes how a later RUN installs
+    # (line, host) of each ENV in _MIRROR_SETTINGS that names a listed PyPI mirror, which the installs after it use.
+    mirror_env: dict[str, tuple[int, str]] = {}
+    cutoff_env: tuple[int, str | None] | None = None
     dirs = {"/"}
     copies: list[_Copy] = []
     found: dict[Path, int] = {}
@@ -5003,12 +5584,19 @@ def _dockerfile_requirements(
     # (venv or None, package key) -> (line, file, pin or None) of the install that put the package there: what a
     # later install in the same environment finds already installed.
     earlier: dict[tuple[str | None, str], tuple[int, str, str | None]] = {}
+    # The names of the local projects a `pip install PATH` put in the image: (its line, the install as written).
+    local_projects: dict[str, tuple[int, str]] = {}
     # In the same Python environment the installer may keep a build from the uninspected index.
     pytorch_installs: dict[str | None, dict[str, int]] = {}
 
     def copied_requirements(file: str, option: str, uv: bool, install: _Install) -> Path:
         """The file in the build context that `-r FILE` or `-c FILE` on the RUN at `number` reads in the image, for
         pip or (`uv`) for uv pip."""
+        if "://" in file:  # a URL is fetched, not copied: refused here, and redacted like any quoted text (#952)
+            raise DockerfileError(
+                f"line {number}: {option} {file} is a URL, which --dockerfile-inputs doesn't read: a requirements "
+                "file is read from the build context"
+            )
         if file.startswith("/"):
             target = posixpath.normpath(file)
         elif install.cwd is None:
@@ -5035,17 +5623,34 @@ def _dockerfile_requirements(
                 "files named *.txt or *.in for uv"
             )
         if uv:
+            # An index on the command line or in the environment wins over the file's: only then is it noted.
+            noted = install.mirror is None and not install.pytorch
+            noted = noted and not any(name in mirror_env for name in ("UV_DEFAULT_INDEX", "UV_INDEX_URL"))
             for read in (host, *nested):
-                _refuse_uv_option_lines(read, number)
+                urls = _refuse_uv_option_lines(read, number, option == "-r" and not install.pytorch)
+                install.file_indexes += urls
+                if len(set(install.file_indexes)) > 1:
+                    # uv refuses two index URLs across the files of one install ("Multiple index URLs specified",
+                    # and for a nested file "conflicting --index-url"), even one mirror with and without a final /.
+                    raise DockerfileError(
+                        f"line {number}: the requirements files this uv pip install reads name more than one index "
+                        "URL, which uv refuses or reads by its own rules: --dockerfile-inputs only reads one, "
+                        "written the same way in every file"
+                    )
+                for url in urls:
+                    mirror = _pypi_mirror(url)
+                    assert mirror is not None
+                    note = (number, "pypi-mirror", _mirror_note(mirror, f" (an index line in {read.name})"))
+                    if noted and note not in report.notes:
+                        report.notes.append(note)
         for read in (host, *nested):
             reader.check_untouched(number, read, target if read == host else None, install.seen)
         if includes is not None:
             includes[number, host] = nested
         return host
 
-    def copied_sync_file(name: str, install: _Install) -> Path:
-        """The file in the build context that `uv sync` reads as `name` in the folder it runs in, resolved as
-        `copied_requirements` resolves -r FILE."""
+    def copied_project_file(name: str, install: _Install) -> Path:
+        """The file in the build context that an install reads as name in the folder it runs in."""
         assert install.cwd is not None
         target = posixpath.normpath(posixpath.join(install.cwd, name))
         if mount := next((m for m in install.mounts if (target + "/").startswith(m.rstrip("/") + "/")), None):
@@ -5057,53 +5662,68 @@ def _dockerfile_requirements(
         reader.check_untouched(number, host, target, install.seen)
         return host
 
+    def folder_may_hold(folder: str | None, pattern: str, install: _Install) -> tuple[str, str | None] | None:
+        """Why `folder` may hold a name `pattern` matches (fnmatch) when the install runs, or None when it can't:
+        (the reason, and the name when a COPY, a WORKDIR or the image is known to put one there)."""
+        if folder is None:
+            return "the folder it runs in isn't known", None
+        if not image_read:
+            return f"the image may have files in {folder}", None
+        if (
+            (folder != "/" or not official)
+            and (folder == "/" or folder.split("/")[1] in _IMAGE_FOLDERS)
+            and not (official and (folder + "/").startswith(_OFFICIAL_APP_FOLDER + "/"))
+        ):
+            return f"{folder} is a folder of the image, which may hold files", None
+        if copy := next((c for c in copies if c.foreign is not None and _within(c.dest, {folder})), None):
+            return f"the COPY --from={copy.foreign} on line {copy.line} may put files in {folder}", None
+        for line, word, cwd in [*reader.mentions[: install.seen], *reader.created[: install.created]]:
+            if word.startswith("/") or cwd is not None:
+                path = posixpath.normpath(posixpath.join(cwd or "/", word))
+                if path == folder or folder.startswith(path.rstrip("/") + "/"):
+                    return f"line {line} may put files in {folder}", None
+                if posixpath.dirname(path) == folder and (
+                    fnmatch.fnmatchcase(posixpath.basename(path), pattern) or re.search(r"[*?\[]", path)
+                ):
+                    return f"line {line} may put {posixpath.basename(path)} in {folder}", None
+            elif posixpath.basename(word) and fnmatch.fnmatchcase(posixpath.basename(word), pattern):
+                return f"line {line} may create {word}", None
+        root = [(name, None) for name in _OFFICIAL_ROOT] if folder == "/" else []
+        for name, copy_line in [*root, *_names_in_folder(copies, dirs, folder)]:
+            if fnmatch.fnmatchcase(name, pattern):
+                by = (
+                    f"the COPY on line {copy_line}"
+                    if copy_line is not None
+                    else "the image"
+                    if name in _OFFICIAL_ROOT
+                    else "a WORKDIR"
+                )
+                return f"{by} puts {name} in {folder}", name
+        return None
+
     def check_glob(glob: str, install: _Install) -> None:
         """An unquoted `name[extra]` is read as written only when the folder the install runs in can't hold a name
-        the glob matches (`sixa` for `six[a]`, which the shell would put in its place)."""
+        the glob matches (`sixa` for `six[a]`, which the shell would put in its place). A project path with extras
+        (`./sub[dev]`) is a glob for names in its own folder (`subd` in the working folder)."""
         quote = f"quote it ('{glob}') so the shell leaves it as it is"
         folder = install.cwd
-        why = None
-        if folder is None:
-            why = "the folder it runs in isn't known"
-        elif not image_read:
-            why = f"the image may have files in {folder}"
-        elif (folder != "/" or not official) and (folder == "/" or folder.split("/")[1] in _IMAGE_FOLDERS):
-            why = f"{folder} is a folder of the image, which may hold files"
-        if why is None and folder is not None:
-            if copy := next((c for c in copies if c.foreign is not None and _within(c.dest, {folder})), None):
-                why = f"the COPY --from={copy.foreign} on line {copy.line} may put files in {folder}"
-        if why is None and folder is not None:
-            for line, word, cwd in [*reader.mentions[: install.seen], *reader.created[: install.created]]:
-                if word.startswith("/") or cwd is not None:
-                    path = posixpath.normpath(posixpath.join(cwd or "/", word))
-                    if path == folder or folder.startswith(path.rstrip("/") + "/"):
-                        why = f"line {line} may put files in {folder}"
-                        break
-                    if posixpath.dirname(path) == folder and (
-                        fnmatch.fnmatchcase(posixpath.basename(path), glob) or re.search(r"[*?\[]", path)
-                    ):
-                        why = f"line {line} may put {posixpath.basename(path)} in {folder}"
-                        break
-                elif posixpath.basename(word) and fnmatch.fnmatchcase(posixpath.basename(word), glob):
-                    why = f"line {line} may create {word}"
-                    break
-        if why is None:
-            assert folder is not None
-            root = [(name, None) for name in _OFFICIAL_ROOT] if folder == "/" else []
-            for name, copy_line in [*root, *_names_in_folder(copies, dirs, folder)]:
-                if fnmatch.fnmatchcase(name, glob):
-                    by = (
-                        f"the COPY on line {copy_line}"
-                        if copy_line is not None
-                        else "the image"
-                        if name in _OFFICIAL_ROOT
-                        else "a WORKDIR"
-                    )
-                    raise DockerfileError(
-                        f"line {number}: {glob} is a glob to the shell, and {by} puts {name} in {folder}, "
-                        f"which it matches, so pip would install {name}: {quote}"
-                    )
+        pattern = glob
+        if "/" in glob:
+            head, pattern = glob.rsplit("/", 1)
+            if head.startswith("/") or not head:
+                folder = "/" + posixpath.normpath(head or "/").lstrip("/")
+            elif folder is not None:
+                folder = posixpath.normpath(posixpath.join(folder, head))
+        if fnmatch.fnmatchcase("..", pattern) or fnmatch.fnmatchcase(".", pattern):
+            # `.[a.b]`: shells differ on whether a glob matches `.` and `..` (bash 5.2's globskipdots).
+            raise DockerfileError(
+                f"line {number}: {glob} is a glob to the shell, and some shells match it against {pattern[0]}.: {quote}"
+            )
+        if (held := folder_may_hold(folder, pattern, install)) is None:
             return
+        why, name = held
+        if name is not None:
+            why += f", which it matches, so pip would install {name}"
         raise DockerfileError(f"line {number}: {glob} is a glob to the shell, and {why}: {quote}")
 
     python_dirs: dict[str, tuple[int, list[str]]] = {}  # ENV PYTHONPATH and the others: (line, their folders)
@@ -5134,7 +5754,12 @@ def _dockerfile_requirements(
 
     installs_read: list[tuple[int, int]] = []  # (line, how many InputsReport.scripts come before it) per install read
 
-    def kept_versions(install: _Install, constraint_paths: tuple[Path, ...], hosts: tuple[Path, ...]) -> None:
+    def kept_versions(
+        install: _Install,
+        constraint_paths: tuple[Path, ...],
+        hosts: tuple[Path, ...],
+        project: tuple[Path, list[Package]] | None = None,
+    ) -> None:
         """Note each unpinned requirement of the install (in its -r files, or named on the line) that an earlier
         install in the same environment already put there. Without --upgrade, pip and uv keep an installed version
         that satisfies the requirement (pip 26.3 and uv 0.13: `Requirement already satisfied`), so the build may
@@ -5150,6 +5775,21 @@ def _dockerfile_requirements(
         # A name beside -r files also gets the -c lines inside them (sources.parse_named_requirements), which may pin
         # it: noted only on a line that names packages alone.
         own += [(requirement_to_package(name, ""), name, f"{tool} install {name}", not hosts) for name in install.names]
+        if project is not None:
+            host, packages = project
+            try:
+                label = host.relative_to(context).as_posix()  # sub/pyproject.toml, as the build context holds it
+            except ValueError:
+                label = host.name
+            own += [(pkg, label, label, True) for pkg in packages]
+        if local := next((entry for entry in own if entry[0].key in local_projects), None):
+            # pip finds the local project already installed (`Requirement already satisfied`), or replaces it,
+            # depending on its version: either way, PyPI's release of that name isn't the answer.
+            line, installed = local_projects[local[0].key]
+            raise DockerfileError(
+                f"line {number}: {local[2]} requires {local[0].key}, the local project `{installed}` installed on "
+                f"line {line}, which pip may keep instead of fetching it, and --dockerfile-inputs only checks PyPI's"
+            )
         if not install.uv and any(_PIP_PYLOCK_NAME_RE.fullmatch(host.name) for host in hosts):
             # pip installs a lock's own versions over what is there (pip 26.3), and the lock isn't read here.
             for key in [key for key in earlier if key[0] == install.env]:
@@ -5272,8 +5912,8 @@ def _dockerfile_requirements(
         ):
             copy, why = refused
             raise DockerfileError(f"line {copy.line}: {why}")
-        uv_lock = copied_sync_file("uv.lock", install)
-        pyproject = copied_sync_file("pyproject.toml", install)
+        uv_lock = copied_project_file("uv.lock", install)
+        pyproject = copied_project_file("pyproject.toml", install)
         if uv_lock in found and not installed_by_uv[uv_lock]:
             raise DockerfileError(
                 f"line {number}: {uv_lock.name} is installed by pip on line {found[uv_lock]} and by `uv sync` "
@@ -5348,8 +5988,9 @@ def _dockerfile_requirements(
         if pin is not None and downloads_off:
             pin_xy = re.fullmatch(r"(\d+\.\d+)(\.\d+)?(t?)", pin)
             assert pin_xy is not None  # checked above
-            # The image's patch release isn't known, so a patch pin can't be shown to be the one uv finds in it.
-            if image_python is None or pin_xy[2] or pin_xy[1] + pin_xy[3] != image_python:
+            # A patch pin needs an exact image match; a minor pin also admits a known patch of that minor.
+            image_minor = ".".join(image_python.split(".")[:2]) if image_python else None
+            if image_python is None or (pin != image_python if pin_xy[2] else pin_xy[1] + pin_xy[3] != image_minor):
                 raise DockerfileError(
                     f"line {number}: `uv sync` gets Python {pin} from its .python-version, but downloads are off "
                     "here (--no-python-downloads, or UV_PYTHON_DOWNLOADS other than auto, automatic, true or 1), and "
@@ -5398,6 +6039,184 @@ def _dockerfile_requirements(
         if unread := next((copy for copy in copies if copy.error), None):
             raise DockerfileError(f"line {unread.line}: {unread.error}")
 
+    def build_hook_problem(data: dict, folder: str, install: _Install) -> str | None:
+        """Why the project's build backend may give the built project other dependencies than [project] names,
+        outside `dynamic`, or None. pip reads the metadata of the wheel the backend builds (hatchling under pip
+        builds the whole wheel: it leaves out the prepare_metadata hooks when PIP_BUILD_TRACKER is set)."""
+        editable = install.project is not None and install.project.editable
+
+        def table(parent: object, *keys: str) -> dict | None:
+            for key in keys:
+                parent = parent.get(key, {}) if isinstance(parent, dict) else None
+            return parent if isinstance(parent, dict) else None
+
+        build_system = table(data, "build-system") or {}
+        backend = build_system.get("build-backend")
+        project = table(data, "project") or {}
+        requires = build_system.get("requires")
+        if backend is None or (isinstance(backend, str) and backend.split(".")[0] == "setuptools"):
+            # setuptools reads [project] from 61.0 only: an older one builds from setup.py/setup.cfg alone, so the
+            # built project gets their install_requires instead of [project]'s dependencies, or none without them
+            # (checked with `pip install --dry-run --report .` on 59.6.0; #988). 61 to 68.2 still install a
+            # setup.py's or setup.cfg's install_requires when [project] names no dependencies (warning only that it
+            # would be ignored later); 69.0 to 69.4 fail the build; 69.5 and later ignore it. pip's build isolation
+            # installs the newest release requires and the image's Python allow (3.6 stops at 59.6.0, 3.7 at
+            # 68.0.0), so a bound in requires or an old Python keeps an old one in play.
+            if "build-system" in data and "requires" not in build_system:
+                return "[build-system] has no requires, which pip refuses to build"
+            try:
+                ceiling = _setuptools_ceiling(build_system.get("requires"), image_python)
+            except ValueError as e:
+                return str(e)
+            if _ceiling_below(ceiling, "61.0.0"):
+                assert ceiling is not None
+                return (
+                    f"pip builds with a setuptools older than 61 ({ceiling[2]}), which doesn't read [project] and "
+                    "installs a setup.py's or setup.cfg's install_requires instead, or none"
+                )
+            if "dependencies" not in project and _ceiling_below(ceiling, "69.5.0"):
+                assert ceiling is not None
+                for setup_file in ("setup.py", "setup.cfg"):
+                    if held := folder_may_hold(folder, setup_file, install):
+                        return (
+                            f"[project] names no dependencies, and the setuptools pip builds with ({ceiling[2]}) "
+                            f"may install the install_requires of a {setup_file} beside pyproject.toml instead "
+                            f"(setuptools 61 to 68.2 do; 69.0 to 69.4 fail the build), and {held[0]}"
+                        )
+        if not isinstance(backend, str):
+            return None
+        if backend.split(".")[0] == "pdm":
+            # pdm-backend runs pdm_build.py beside pyproject.toml (or [tool.pdm.build] custom-hook) and the
+            # pdm.build.hook entry points of the packages in the build environment; each may change the metadata.
+            pdm_build = table(data, "tool", "pdm", "build")
+            if pdm_build is None:
+                return "its [tool.pdm.build] isn't a table"
+            if "custom-hook" in pdm_build:
+                return "pdm-backend runs the [tool.pdm.build] custom-hook, which may change the dependencies"
+            if held := folder_may_hold(folder, "pdm_build.py", install):
+                return (
+                    f"pdm-backend runs a pdm_build.py beside pyproject.toml, which may change the dependencies, and "
+                    f"{held[0]}"
+                )
+            if not isinstance(requires, list):
+                return "pdm-backend's [build-system] requires isn't a list"
+            for text in requires:
+                try:
+                    name = canonicalize_name(Requirement(text).name) if isinstance(text, str) else None
+                except InvalidRequirement:
+                    name = None
+                if name not in ("pdm-backend", "pdm-pep517"):
+                    return (
+                        f"[build-system] requires {_shown(str(text), 40)} beside pdm-backend, which runs the build "
+                        "hooks other packages install, and they may change the dependencies"
+                    )
+            if editable and pdm_build.get("editable-backend") == "editables":
+                return (
+                    "pdm-backend's editable-backend = \"editables\" adds editables to an editable install's "
+                    "dependencies"
+                )
+        if backend.split(".")[0] == "hatchling":
+            # hatchling runs the build hooks configured in [tool.hatch.build] or its wheel target, which may add
+            # dependencies (build_data["dependencies"]), and reads a hatch.toml beside pyproject.toml over [tool.hatch].
+            build = table(data, "tool", "hatch", "build")
+            wheel = table(build, "targets", "wheel")
+            if build is None or wheel is None:
+                return "its [tool.hatch.build] isn't a table"
+            # hatch-vcs's `vcs` build hook only writes a version file; any other hook may add dependencies.
+            hooks = [table(level, "hooks") for level in (build, wheel) if "hooks" in level]
+            if any(level is None or set(level) - {"vcs"} for level in hooks):
+                return "hatchling runs the build hooks in [tool.hatch.build], which may add dependencies"
+            if held := folder_may_hold(folder, "hatch.toml", install):
+                return f"hatchling reads a hatch.toml beside pyproject.toml, which may set build hooks, and {held[0]}"
+            if editable and (wheel.get("dev-mode-exact") or build.get("dev-mode-exact")):
+                return "hatchling's dev-mode-exact adds editables to an editable install's dependencies"
+        return None
+
+    def read_project(install: _Install) -> None:
+        project = install.project
+        assert project is not None
+        what = f"pip install {project.shown}"
+        if install.cwd is None:
+            raise DockerfileError(install.cwd_error or f"line {number}: {what} needs a known working folder")
+        if dependencies:
+            raise DockerfileError(f"line {number}: {what} checks only direct project dependencies; drop --deps")
+        # The folder pip builds, and its pyproject.toml as the build context holds it: `./sub` reads sub/pyproject.toml.
+        folder = posixpath.normpath(posixpath.join(install.cwd, project.path))
+        shown = posixpath.normpath(posixpath.join(project.path, "pyproject.toml"))
+        try:
+            host = copied_project_file(posixpath.join(project.path, "pyproject.toml"), install)
+        except DockerfileError as e:
+            if "isn't copied from the build context" in str(e) and any(
+                name in ("setup.py", "setup.cfg") for name, _ in _names_in_folder(copies, dirs, folder)
+            ):
+                raise DockerfileError(
+                    f"{e}; projects that use setup.py or setup.cfg without pyproject.toml aren't read"
+                ) from None
+            raise
+        if host in found and host not in report.projects:
+            raise DockerfileError(
+                f"line {number}: {host.name} was already read in another format on line {found[host]}"
+            )
+        try:
+            source = load_file(host, kind="pyproject")
+        except (SourceError, OSError, UnicodeError) as e:
+            error = str(e).removeprefix(f"{host}: ")
+            if error.startswith("no [project] table"):
+                error += "; Poetry metadata outside [project] isn't read"
+            raise DockerfileError(f"line {number}: {what}: {shown}: {error}") from None
+        if source.pyproject_groups_only:
+            raise DockerfileError(f"line {number}: {what}: {shown} has no [project] table")
+        if uv_only := _uv_only_settings(source):
+            # The pyproject reader answers as uv would (wheelgap pyproject.toml); pip ignores these settings, so the
+            # rows would show uv's answer for an install pip makes.
+            raise DockerfileError(
+                f"line {number}: {what}: {shown} has uv settings that pip ignores "
+                f"({', '.join(uv_only)}), so wheelgap can't answer as pip installs it"
+            )
+        if problem := build_hook_problem(tomllib.loads(host.read_text(encoding="utf-8")), folder, install):
+            raise DockerfileError(f"line {number}: {what}: {problem}, so wheelgap can't read what pip installs")
+        provided = source.pyproject_extras or {}
+        known = [extra for extra in project.extras if extra in provided]
+        if project.extras and source.pyproject_dynamic_extras:
+            raise DockerfileError(
+                f"line {number}: {what}: {shown} lists optional-dependencies in [project] dynamic, so the build "
+                "backend sets the extras, and wheelgap can't read them"
+            )
+        if unknown := next((extra for extra in project.extras if extra not in provided), None):
+            # pip only warns about an extra the built project doesn't provide ("... does not provide the extra ...")
+            # and installs it without it, but the backend may still provide one [project] doesn't name: a
+            # pdm-backend pdm_build.py hook can add optional-dependencies without listing them in dynamic, and pip
+            # then installs that extra without a word.
+            raise DockerfileError(
+                f"line {number}: {what}: {shown} has no extra {unknown} in [project] optional-dependencies, and the "
+                "build backend may still provide one, so wheelgap can't tell what pip installs for it: drop the "
+                "extra from the line, or name it in optional-dependencies"
+            )
+        try:
+            select_pyproject_extras(source, known, False)
+        except SourceError as e:
+            error = str(e).removeprefix(f"{source.label}: ")
+            raise DockerfileError(f"line {number}: {what}: {shown}: {error}") from None
+        extras = report.projects.setdefault(host, [])
+        extras += [extra for extra in known if extra not in extras]
+        report.project_installs.setdefault(host, what)
+        read = f"the direct dependencies in {shown}"
+        if known:
+            read += f" with its extras {', '.join(known)}"
+        message = f"{what} reads {read}; the project's own wheel and its isolated build requirements aren't checked"
+        report.notes.append((number, "local-project", message))
+        found.setdefault(host, number)
+        installed_by_uv[host] = False
+        used_constraints[host] = ()
+        used_line_files[host] = ()
+        if includes is not None:
+            includes[number, host] = ()
+        if previous := pytorch_installs.get(install.env):
+            report.pytorch_files.setdefault(host, {}).update(previous)
+        kept_versions(install, (), (), (host, source.packages))
+        if source.pyproject_name is not None:
+            local_projects.setdefault(source.pyproject_name, (number, what))
+
     def read_install(install: _Install) -> None:
         if run_error:
             raise DockerfileError(run_error)
@@ -5405,6 +6224,23 @@ def _dockerfile_requirements(
             raise DockerfileError(reader.config_error)
         if install.uv and reader.uv_config_error:
             raise DockerfileError(reader.uv_config_error)
+        if install.uv and install.exclude_newer is None and (install.cutoff_prefix is not None or cutoff_env):
+            if install.cutoff_prefix is not None:
+                setting_line, (setting,) = number, install.cutoff_prefix
+            else:
+                assert cutoff_env is not None
+                setting_line, setting = cutoff_env
+            if install.sync or install.pytorch:
+                raise DockerfileError(f"line {setting_line}: UV_EXCLUDE_NEWER is only read for PyPI uv pip installs")
+            if setting is None:
+                raise DockerfileError(f"line {setting_line}: UV_EXCLUDE_NEWER is set to a value wheelgap can't read")
+            try:
+                parse_cutoff(setting)
+            except ValueError:
+                raise DockerfileError(
+                    f"line {setting_line}: UV_EXCLUDE_NEWER must be a date, a timestamp or a duration uv reads"
+                ) from None
+            install.exclude_newer = setting
         if error := next(
             (e for n, e in uv_value_errors.items() if _uv_reads(n, install) and n not in install.uv_run), None
         ):
@@ -5412,6 +6248,28 @@ def _dockerfile_requirements(
         settings = uv_settings | dict.fromkeys(install.uv_env, "on this RUN")
         if install.uv and (problem := _uv_env_problem(install.uv_flags, settings)):
             raise DockerfileError(f"line {number}: {problem}")
+        if install.uv and install.index_option in ("-i", "--index-url") and "UV_DEFAULT_INDEX" in mirror_env:
+            # uv takes UV_DEFAULT_INDEX (as --default-index) over -i/--index-url, wherever each is given.
+            raise DockerfileError(
+                f"line {number}: uv pip install {install.index_option} with ENV UV_DEFAULT_INDEX on line "
+                f"{mirror_env['UV_DEFAULT_INDEX'][0]}: uv takes UV_DEFAULT_INDEX over {install.index_option}, which "
+                "--dockerfile-inputs doesn't read: give the index once, with --default-index or the ENV"
+            )
+        mirror, how = install.mirror, ""
+        if mirror is None and not install.pytorch:
+            # An index option on the line replaces the ENV's; with none, the ENV's mirror is the index.
+            names = ("UV_DEFAULT_INDEX", "UV_INDEX_URL") if install.uv else ("PIP_INDEX_URL",)
+            if setting := next((name for name in names if name in mirror_env), None):
+                line, mirror = mirror_env[setting]
+                how = f" (ENV {setting} on line {line})"
+                if install.sync:
+                    # uv checks the lock's index URLs against the index it is given, and a lock records PyPI's.
+                    raise DockerfileError(
+                        f"line {number}: uv sync with ENV {setting} on line {line} isn't read by "
+                        "--dockerfile-inputs: uv checks the lock against the index it is given"
+                    )
+        if mirror is not None and (note := (number, "pypi-mirror", _mirror_note(mirror, how))) not in report.notes:
+            report.notes.append(note)
         if install.sync:
             read_sync(install)
             return
@@ -5512,10 +6370,19 @@ def _dockerfile_requirements(
                 f"line {number}: uv pip install isn't read with --deps: wheelgap follows dependencies as pip "
                 "resolves them, and uv can pick other versions"
             )
+        if install.project:
+            if unread := next((copy for copy in copies if copy.error), None):
+                raise DockerfileError(f"line {unread.line}: {unread.error}")
+            for glob in install.globs:  # an unquoted `.[dev]`: which folder pip gets depends on it
+                check_glob(glob, install)
+            read_project(install)
+            return
         constraint_paths = tuple(copied_requirements(file, "-c", uv, install) for file in install.constraints)
         if constraint_paths and constraints is None:  # never read the requirements without their constraints
             raise DockerfileError(f"line {number}: pip install -c FILE isn't read here")
         hosts = tuple(copied_requirements(file, "-r", uv, install) for file in install.files)
+        if install.file_indexes:
+            report.mirror_files.update(hosts)
         if len(hosts) > 1:
             # pip reads every -r file of the line into one install, so each file's option lines count for the
             # others' requirements: never read one file without the rest.
@@ -5531,6 +6398,10 @@ def _dockerfile_requirements(
                     "install the lock on a line of its own"
                 )
         for host in hosts:
+            if host in report.projects:
+                raise DockerfileError(
+                    f"line {number}: {host.name} was already read as project metadata on line {found[host]}"
+                )
             # Read as load_inputs will read it: with the line's -c files and its other -r files, and through every
             # include, so a requirement in an included file (or in a -r inside a constraints file) counts, and a
             # requirement that only a constraint pins with == counts as pinned.
@@ -5573,10 +6444,16 @@ def _dockerfile_requirements(
                     f"line {number}: {host.name} is installed by pip on one line and by uv on another (line "
                     f"{found[host]}), which --dockerfile-inputs doesn't read"
                 )
+            if host in found and uv and report.exclude_newer.get(host) != install.exclude_newer:
+                raise DockerfileError(
+                    f"line {number}: {host.name} is installed again with another --exclude-newer than on line "
+                    f"{found[host]}, which --dockerfile-inputs doesn't read"
+                )
             if uv:
                 if uv_installs is None:  # never check a file uv installs by pip's rules
                     raise DockerfileError(f"line {number}: uv pip install -r FILE isn't read here")
                 uv_installs.add((number, host))
+                report.exclude_newer[host] = install.exclude_newer
             installed_by_uv[host] = uv
             used_constraints[host] = constraint_paths
             used_line_files.setdefault(host, hosts)
@@ -5584,10 +6461,21 @@ def _dockerfile_requirements(
         for glob in install.globs:
             check_glob(glob, install)
         if install.pytorch:
+            if lock := next((host for host in hosts if _PIP_PYLOCK_NAME_RE.fullmatch(host.name)), None):
+                # pip installs a lock as a lock, not as requirements, and the PyTorch reading is for requirements.
+                raise DockerfileError(
+                    f"line {number}: pip install -r {lock.name} with a PyTorch index option isn't read by "
+                    "--dockerfile-inputs: only a requirements file is"
+                )
             report.pytorch_lines.append(number)
+            if install.pytorch_url:
+                report.pytorch_urls[number] = install.pytorch_url
             current = pytorch_installs.setdefault(install.env, {})
             for name in install.names:
                 current[requirement_to_package(name, "").key] = number
+            for host in hosts:
+                for pkg in parse_requirements(host, constraint_paths, hosts).packages:
+                    current[pkg.key] = number
         if previous := pytorch_installs.get(install.env):
             for host in hosts:
                 report.pytorch_files.setdefault(host, {}).update(previous)
@@ -5614,11 +6502,13 @@ def _dockerfile_requirements(
                 and report.named[-1][0] == number
                 and report.named[-1][2] == uv
                 and report.named_files[-1] == files
+                and report.named_exclude_newer[-1] == install.exclude_newer
             ):
                 report.named[-1][1].extend(install.names)
             else:
                 report.named.append((number, list(install.names), uv))
                 report.named_files.append(files)
+                report.named_exclude_newer.append(install.exclude_newer)
         kept_versions(install, constraint_paths, hosts)
         # An unread COPY or ADD before the one that copies FILE may still put a pip config file in the image.
         if unread := next((copy for copy in copies if copy.error), None):
@@ -5769,6 +6659,8 @@ def _dockerfile_requirements(
                     for world in assumed:
                         world.pop(name, None)
                 if unset:
+                    if name == "UV_EXCLUDE_NEWER":
+                        cutoff_env = (number, None)
                     # An ARG with no default and no --build-arg isn't in the RUN's environment (dispatchArg).
                     if _installer_setting(name):
                         report.notes.append(
@@ -5881,7 +6773,15 @@ def _dockerfile_requirements(
                         )
                         report.copied.append((number, what))
                         report.unseen.append((number, f"uses files copied from another stage or image ({what})"))
-                if _installer_setting(name):
+                if keyword == "ENV" and name in _MIRROR_SETTINGS and (mirror := _pypi_mirror(value or "")):
+                    mirror_env[name] = (number, mirror)  # read as PyPI, with a note on each install that uses it
+                elif keyword == "ENV" and name == "PIP_TRUSTED_HOST" and (value or "").lower() in PYPI_MIRRORS:
+                    pass  # trusting a listed mirror's host changes no file pip picks
+                elif keyword == "ENV" and name == "UV_EXCLUDE_NEWER":
+                    written = _written_value(args, name) if value is None else None
+                    from_env = _expand_word(written, before) if written is not None else None
+                    cutoff_env = (number, from_env[0] if from_env is not None and not from_env[1] else value)
+                elif _installer_setting(name):
                     # The value is left out: an index URL may hold credentials.
                     run_error = f"line {number}: {keyword} {name} may change what pip or uv installs"
                 elif name in _UV_VALUES:
@@ -5929,7 +6829,17 @@ def _dockerfile_requirements(
             body = "\n".join(bodies.get(number, []))
             reader.uv_names = set(uv_settings)
             for install in reader.read(
-                number, instruction, args, env, workdir, workdir_error, uv_system, arg_values, bash, body
+                number,
+                instruction,
+                args,
+                env,
+                workdir,
+                workdir_error,
+                uv_system,
+                arg_values,
+                bash,
+                body,
+                has_cutoff_env=cutoff_env is not None,
             ):
                 read_install(install)
     # A command that runs the project's own code may run pip: a warning in its place. One before an install may also
@@ -5959,9 +6869,9 @@ def _dockerfile_requirements(
             where = ", ".join(str(line) for line, _ in report.copied)
             unseen = f" (it copies files from another stage or image, which may hold some: line {where})"
         stages = "" if len(chain) == 1 else f", like the {len(chain) - 1} it builds on,"
+        stage = "the final stage" if target is None else f"stage {target.lower()}"
         raise DockerfileError(
-            f"the final stage (line {final_line}){stages} has no `RUN pip install` that --dockerfile-inputs can read"
-            + unseen
+            f"{stage} (line {final_line}){stages} has no `RUN pip install` that --dockerfile-inputs can read" + unseen
         )
     if constraints is not None:
         constraints.update(used_constraints)

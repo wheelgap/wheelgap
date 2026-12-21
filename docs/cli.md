@@ -4,17 +4,63 @@
 wheelgap [OPTIONS] [INPUT ...]
 wheelgap diff [-p VER] [-t PLATFORM] [--glibc X.Y] [--musl X.Y] [--distro NAME] [--macos X.Y] [--dockerfile PATH] [--json] [--deps] [--fix] OLD NEW
 wheelgap mcp            (or wheelgap-mcp)
+wheelgap init [DIR] [-p VER] [-t PLATFORM] [--yes | --dry-run]
 ```
 
 `INPUT` is a lockfile, a requirements file, a `pyproject.toml`, a script with a `# /// script` block (PEP 723), a
-directory, or package specs such as `numpy==2.3.4` (default: the current directory). See [Inputs](inputs.md).
+directory, a public GitHub repository as `gh:OWNER/NAME[@REF]` (**after 0.19.0**), or package specs such as
+`numpy==2.3.4` (default: the current directory). See [Inputs](inputs.md).
 
 Flags that take a list (`-p`, `-t`, `--extra`, `--group`, `--only-group`, `--ignore`, `--advisory`)
 can be repeated; `-p`, `-t`, `--ignore` and `--advisory` also take comma-separated values. Flags win over
 [`[tool.wheelgap]`](configuration.md).
 
-`wheelgap --help` lists the flags of the version you run. This page describes `main`; flags marked **after 0.18.0**
+`wheelgap --help` lists the flags of the version you run. This page describes `main`; flags marked **after 0.19.0**
 aren't in a release yet.
+
+## `wheelgap init` {#init}
+
+**After 0.19.0.** `wheelgap init [DIR]` sets up the [pull request gate](ci.md#pr-gate) in one command. In the
+repository's root (`DIR`, default: the current directory), it finds the file `wheelgap DIR` reads, the platforms and
+Pythons as [`--suggest-targets`](#suggest-targets) does, and the `.python-version` beside that file, then shows what
+it would write and asks before writing it:
+
+```console
+$ uvx wheelgap init
+Found uv.lock. Pythons from .python-version and CI: 3.12, 3.13. Platforms from CI: linux-x86_64, macos-arm64.
+...
+Write this? [y/N] y
+
+Wrote .github/workflows/wheelgap.yml (fails a pull request that adds a wheel gap).
+Wrote [tool.wheelgap] to pyproject.toml.
+```
+
+- It adds a `[tool.wheelgap]` table with `python` and `targets` (and `glibc`, `musl` or `macos` when every source of
+  those platforms names the same one) at the end of the `pyproject.toml` beside that file, as text: the rest of the
+  file stays byte for byte. `python` is left out when it would only repeat `.python-version`, so a pull request that
+  bumps that file is still checked on the new Python. With no `pyproject.toml` there (a requirements file on its
+  own), `-t` and `-p` go in the workflow's `args` instead, and no `pyproject.toml` is created.
+- It creates `.github/workflows/wheelgap.yml`: the [GitHub Action](ci.md#github-action) with `compare-to: base`
+  and `comment: true`, pinned to the Action release that matches the wheelgap it runs.
+- With a `.gitlab-ci.yml` it prints a [GitLab CI](ci.md#gitlab-ci) job to paste instead of editing that file, and
+  with no `.github` folder beside it, it writes no GitHub workflow.
+- `-p` and `-t` take the place of the Pythons and platforms it found. With no platform in your workflows,
+  `.gitlab-ci.yml` or Dockerfiles, or no Python in `.python-version` or your workflows, it stops and asks for
+  `-t` or `-p`: it doesn't guess.
+- `--dry-run` only prints the plan. `--yes` (`-y`) writes without asking; with no terminal to ask, nothing is written
+  without it.
+- It never changes what is already there. A `pyproject.toml` that already has `[tool.wheelgap]`, an existing
+  `.github/workflows/wheelgap.yml`, or another workflow that already runs the wheelgap Action stops it before anything
+  is written, and so does a `pyproject.toml` that a table added at its end would read differently, or a folder that
+  isn't a git repository's root. A requirements file's `-r` and `-c` includes are followed on both sides of the gate
+  (the GitLab job's `changes` list covers them too); an include that's a URL or points outside the project is refused.
+
+It exits 0 when it wrote the files (or with `--dry-run`, or when you answer no), and 2 when it stopped. A file or
+folder named `init` in the current directory is still checked as an input: `wheelgap ./init` or `wheelgap init` both
+read it.
+
+Use `--no-action` to generate the [hash-pinned shell workflow](ci.md#without-the-action) instead of using the
+wheelgap Action. The default workflow and GitLab job are unchanged.
 
 ## Targets
 
@@ -84,6 +130,30 @@ A `FROM` that Docker itself rejects stays an error, and so does `FROM scratch` (
 a `COPY` brings), and, with `--dockerfile-inputs`, a `FROM ${NAME}` wheelgap can't expand in a Dockerfile with named
 stages before it, since it may name one of them: pass its value with [`--build-arg`](#build-arg).
 
+### `--dockerfile-target` {#dockerfile-target}
+
+`--dockerfile-target STAGE` (with `--dockerfile`): read the stage `docker build --target STAGE` builds (or `target:`
+in a compose file or a `docker/build-push-action` step) instead of the last one, for the image and, with
+[`--dockerfile-inputs`](#dockerfile-inputs), for what it installs.
+
+```dockerfile
+FROM python:3.13-slim AS runtime
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+FROM runtime AS test
+COPY requirements-dev.txt .
+RUN pip install -r requirements-dev.txt
+```
+
+`wheelgap --dockerfile Dockerfile --dockerfile-target runtime --dockerfile-inputs` checks `requirements.txt` only.
+Nothing after the chosen stage is read: not its `FROM` lines, nor its `RUN` or `COPY` lines. The whole file is still
+parsed, as Docker parses it, so a syntax error after the stage (an unterminated heredoc, a `FROM` with an invalid
+stage name) is still an error. As in BuildKit, `STAGE` matches an `AS` name in any case, and an unnamed stage can't be
+chosen. A name that isn't a stage is an error that lists the stages there are, and so is a name two stages share. A
+note on stderr (`Dockerfile: checked stage runtime (line 1)`) and `--json`'s [`dockerfile_stage`](output.md#json) say
+which stage was read.
+
 ### `--dockerfile-inputs` {#dockerfile-inputs}
 
 `--dockerfile-inputs` (new in 0.14.0; with `--dockerfile`, and no `INPUT`): check the requirements files the
@@ -102,7 +172,7 @@ With one pinned package (`packaging==25.0`) in `requirements.txt`:
 ```console
 $ wheelgap --dockerfile Dockerfile --dockerfile-inputs -p 3.13 -t linux-x86_64
 wheelgap: note: Dockerfile:4: RUN pip install -r reads requirements.txt
-wheelgap 0.18.0 · requirements.txt (Dockerfile:4) · 1 package · Python 3.13
+wheelgap 0.19.0 · requirements.txt (Dockerfile:4) · 1 package · Python 3.13
 
 ✓ The 1 package has a wheel for 1 target.
 ```
@@ -137,6 +207,7 @@ When no install line is left to read, that is an error too, and it names the lin
 | --- | --- |
 | `RUN pip install -r FILE` — also `pip3`, `python -m pip`, `python3 -m pip`, `/usr/local/bin/pip`; `pythonX.Y -m pip` and `pipX.Y` when X.Y is every Python checked; a venv's `pip` when an earlier `python -m venv` made it, also through `ENV PATH=/venv/bin:$PATH` (with `$NAME` from an earlier `ENV` or `ARG` expanded, as BuildKit does: `ENV PATH="$VIRTUAL_ENV/bin:$PATH"`) or `. /venv/bin/activate` | The file's requirements, with `-c FILE` and the flags below |
 | `RUN pip install NAME`, `NAME==VERSION`, `"NAME>=1,<2"`, `NAME[extra]`, alone or beside `-r FILE` — `RUN pip install numpy==2.3.4`, `pip install "numpy<3" pandas`, `pip install 'uvicorn[standard]'` | Checked the way requirements given on wheelgap's own command line are (`wheelgap numpy==2.3.4 pandas`): a pin is that version, and anything else is the newest release pip would pick today, with a note (`Dockerfile:5: RUN pip install names 1 unpinned package (pandas), so the newest matching release was checked`). Each such line is its own source in the report, labelled `Dockerfile:5`, and `--json` lists the lines in [`dockerfile_packages`](output.md#json). What the names pull in is checked with `--deps`, as for any input, extras included. A name written with a variable is read when the variable has a literal value from an earlier `ENV` or `ARG` (`ARG TORCH=2.4.1` then `pip install torch==$TORCH`), with a note that the `ARG`'s default was used (pass `--build-arg` if your build sets another). Only a line that names nothing but `pip`, `setuptools` and `wheel` is passed over; `pip install uv` or `poetry` is checked like any other package |
+| `RUN pip install .`, `pip install -e .` (or `--editable .`), `pip install '.[dev,test]'`, `pip install ./sub` (or `sub/`, `/app/sub`), any of them together (`pip install -e './sub[dev]'`), with or without `--no-cache-dir` | Reads the copied `pyproject.toml` in that folder and checks its static `[project]` dependencies just as `wheelgap pyproject.toml` does: ranges are checked at the newest matching release. The folder's `pyproject.toml` is followed back to the build context as a `-r` file is, so a `COPY` must put it there (`COPY . .`, or `COPY sub ./sub`). An editable install is read with the same dependencies as a regular one; the two backend settings that add `editables` to an editable install's dependencies stop the check for `-e` (pdm-backend's `[tool.pdm.build] editable-backend = "editables"`, hatchling's `dev-mode-exact`). Extras on the line add their `[project.optional-dependencies]`, as `--extra` does for `wheelgap pyproject.toml`, matched as pip matches them (`.[DEV]` is `dev`). An extra the project doesn't name stops the check: pip only warns about an extra the built project lacks, but a build hook may provide one, and then pip installs it. Any extra stops it when `optional-dependencies` is `dynamic`. A build backend that may change the dependencies outside `dynamic` stops the check too: pdm-backend with a `pdm_build.py` that may be beside `pyproject.toml` in the image, a `[tool.pdm.build] custom-hook`, or other packages in `[build-system] requires` (their hooks run too); hatchling with build hooks in `[tool.hatch.build]` other than hatch-vcs's `vcs` hook (which only writes a version file), or a `hatch.toml` that may be beside it; and a setuptools project (or one with no `build-backend`) that pip may build with an older setuptools than reads it as written. pip's build isolation installs the newest setuptools that `[build-system] requires` and the image's Python allow (Python 3.6 stops at 59.6.0, 3.7 at 68.0.0). One older than 61 doesn't read `[project]` at all, so the check stops; one older than 69.5 stops it when `[project]` has no `dependencies` key while a `setup.py` or `setup.cfg` may be beside it, since setuptools 61 to 68.2 then install their `install_requires` (69.0 to 69.4 fail the build). It also stops for setuptools by URL, with an environment marker or with `===`, on an image whose Python isn't known, and for any `[build-system] requires` entry other than `setuptools`, `wheel`, `setuptools-scm`, `setuptools-rust`, `cython`, `numpy` and `pybind11`, whose `setuptools.finalize_distribution_options` entry points run in every build and may change the dependencies. "May be beside" is decided as for an unquoted glob (below): a `COPY`, a `RUN` that may write there, or a folder of the base image all count, except `/usr/src/app` on the official python images, which don't ship it. An unquoted `.[dev]` is a shell glob, read as written only when no name in the folder matches it (below). The local project's wheel and isolated build requirements aren't checked; the report records this in `dockerfile_notes`. A later install that requires a local project installed earlier (by its `[project] name`) stops, since pip may keep that install instead of fetching from PyPI. This form doesn't read other options or requirements on the same line, `uv pip install .`, or `--deps`. Missing or dynamic project metadata is an error that names the line. |
 | `RUN uv pip install --system -r FILE` | The file's requirements as uv installs them (below), with `-c FILE` and uv's flags. The `COPY --from=ghcr.io/astral-sh/uv[:TAG] /uv /uvx DEST/` that puts uv in the image is read (`/uvx` is optional) |
 | `RUN uv pip install --system NAME`, `NAME==VERSION`, `"NAME>=1,<2"`, alone or beside `-r FILE` | Checked as uv installs the requirement. Exact pins use the named version; bare names and ranges are resolved with uv-specific safeguards. If the selected release cannot be established safely, the result is `unknown`, with an explanation. Dependencies remain outside the check unless they are explicitly listed. |
 | `RUN uv sync --locked` or `--frozen` | The `uv.lock` and `pyproject.toml` in the folder the line runs in, followed back to the build context as a `-r` file is — they must come from beside each other there — and the lock is checked as `wheelgap uv.lock` is, with `uv sync`'s own selection: the project's dependencies and its default groups, `--no-dev` leaving the dev group out as uv does. The project itself is listed as skipped, as an editable is for `wheelgap uv.lock`; when it has a `[build-system]`, uv builds it in the image, and the build requirements it fetches for that, which the lock doesn't pin, aren't checked. The sync's flags and files, and what it refuses, are below |
@@ -168,22 +239,68 @@ When no install line is left to read, that is an error too, and it names the lin
 | `--no-deps` | Taken; with `--deps` it is an error, since the line installs no dependencies |
 | `--prefer-binary` | Read only when every requirement the line installs is pinned with `==` (in `FILE`, in the files it includes, and in a `-r` inside a `-c` file; a requirement that a constraint pins with `==` counts) and `--deps` isn't used: otherwise pip may take an older release that has a wheel over a newer one that has none, while wheelgap checks the newest |
 
-**PyTorch's index.** A plain `RUN pip install NAME...` (no other options), or `RUN uv pip install --system NAME...`
-(or with `ENV UV_SYSTEM_PYTHON=1`) with only uv's own output, cache and link options (`--no-cache`, `--link-mode`,
-`-q`), on a `RUN` that may have a cache mount, with one `--index-url` or
-`--extra-index-url` on the exact HTTPS host `download.pytorch.org` no longer stops the rest of the check. For
-example, `RUN pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu` lists `torch` as
-`unknown`, with its Dockerfile line. Wheelgap sends none of the names on that line to either index: even with
-`--extra-index-url`, pip or uv might choose a file from that host. A later requirement for the same name in the same
+**PyTorch's index.** A plain `RUN pip install NAME...` or `RUN pip install -r FILE` (`--requirement FILE`, with
+or without names) accepts, after `install`, the pip flags above that are taken and ignored, such as `--no-cache-dir`,
+`--upgrade`, `--quiet`, `--progress-bar off`, `--root-user-action ignore` and `--disable-pip-version-check`, but not
+`--no-deps` or `--prefer-binary`. A `RUN uv pip install --system NAME...` or `RUN uv pip install --system -r FILE`
+(`--requirement` or `--requirements`, with a plain `FILE` named `*.txt` or `*.in`, with or without names; or with `ENV UV_SYSTEM_PYTHON=1`) with only uv's own output, cache and link options (`--no-cache`, `--link-mode`,
+`-q`) is also read. For either installer, the `RUN` may have a cache mount and must have one `--index-url` or
+`--extra-index-url` on the exact HTTPS host `download.pytorch.org`. For example,
+`RUN pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu` lists `torch` as
+`unknown`, with its Dockerfile line. On a `-r FILE` line, every package in `FILE` and in the files it includes is
+`unknown` the same way. With `--extra-index-url`, the names on the line are narrowed to the ones the PyTorch index
+serves, since pip and uv take any other name from PyPI: the index's root listing (one request per index URL, which
+names no package, cached on disk for a day unless `--online` or `--no-cache` is given) says which names it serves, and
+a name it does not serve is checked on PyPI as usual, so a 60-line requirements file with one `torch` line keeps its
+59 answers. The listing only ever narrows the unknowns, never marks anything fine. With `--index-url`, pip and uv look
+at PyTorch's index alone, so every name on the line stays `unknown`; so does every name when the listing can't be read
+or with `--offline` (which sends no request), with a note saying so. A name the PyTorch index serves is never sent to
+either index: pip or uv might choose a file from that host. A later requirement for the same name in the same
 Python environment is also `unknown` because the installer may keep the installed version. A requirements file used both
 before and after that install is only reported once, with that name marked `unknown` and the reason pointing to
 the index line. Ordinary names on other lines are still checked. This is not a complete build check: the text report
 warns, `--json` sets
 `summary.complete` to `false`, and `--deps` refuses because the uninspected packages can change the dependency
 set. Index URLs are not printed. Other index choices, mirrors, URLs with credentials, ports, queries or fragments,
-compound commands, and index options on a `-r FILE` line are still refused, as is a `uv pip install` line with
-`-r`, `-c`, `-U`, `--reinstall` or `--reinstall-package` (which would also replace what earlier lines installed) or
-without `--system`.
+compound commands, a `-c FILE`, a quoted or variable `FILE`, a `pylock.toml` and other pip options such as `--no-deps`
+are still refused, as is a `uv pip install` line with
+a `-r` FILE uv reads another way (`pyproject.toml`, `pylock.toml`, a script), `-c`, `-U`, `--reinstall` or `--reinstall-package` (which would also replace what earlier lines installed),
+a `--requirements=FILE` or `-rFILE` spelling, option lines in `FILE` or the files it includes (such as an
+`--extra-index-url` of its own), or without `--system`.
+
+**PyPI mirrors.** A public mirror of all of PyPI serves PyPI's own files, so a line whose only index is one of these
+is read as if it used PyPI: its names are checked on PyPI as usual, and `--json`'s `dockerfile_notes` gets a
+`pypi-mirror` entry for the line ("installs from the PyPI mirror `HOST`; a mirror can lag PyPI, so a release
+uploaded since its last sync may be missing there, and one yanked since may still be installable"). The listed
+hosts, each with the exact HTTPS simple index path (a trailing `/` or not):
+
+| Mirror | Index URL |
+| --- | --- |
+| Alibaba Cloud | `https://mirrors.aliyun.com/pypi/simple` |
+| Tsinghua TUNA | `https://pypi.tuna.tsinghua.edu.cn/simple` |
+| USTC | `https://mirrors.ustc.edu.cn/pypi/simple` |
+| Tencent Cloud | `https://mirrors.cloud.tencent.com/pypi/simple` |
+| BFSU | `https://mirrors.bfsu.edu.cn/pypi/web/simple` |
+
+Each serves PyPI's files with the same hashes and the same `data-yanked` and `data-requires-python` marks as PyPI's
+pages; `scripts/check_pypi_mirrors.py` checks that again. Huawei Cloud (`repo.huaweicloud.com`) isn't listed: its
+pages drop the yanked marks, so pip there installs a yanked release PyPI would skip (urllib3 2.0.1 for
+`urllib3<2.0.2`). Nor are `mirror.baidu.com` (it answers 403), and `pypi.doubanio.com` and `pypi.mirrors.ustc.edu.cn`,
+which only redirect to another host.
+
+The mirror may be named by `-i URL`, `--index-url URL` or `--index-url=URL` on a `pip install` or
+`uv pip install --system` line (and by `--default-index` on a uv line), with or without `--trusted-host HOST` for a
+listed host; by an earlier `ENV PIP_INDEX_URL` (for pip, with `ENV PIP_TRUSTED_HOST` for a listed host allowed),
+`ENV UV_INDEX_URL` or `ENV UV_DEFAULT_INDEX` (for `uv pip install`); or by an `-i URL` or `--index-url` line in the
+files one `uv pip install -r FILE` reads, written exactly the same way in each (uv refuses two different index URLs
+across them, even one mirror with and without a final `/`). A `--trusted-host` line in such a file is taken and
+does nothing (uv ignores it with a warning). uv takes `UV_DEFAULT_INDEX` over a line's `-i` or `--index-url`, so a
+uv line with either after `ENV UV_DEFAULT_INDEX` is refused, PyTorch's index included; `uv sync` after
+`ENV UV_INDEX_URL` or `UV_DEFAULT_INDEX` is refused too, since uv checks the lock against the index it is given. A
+`pip install -r FILE` whose file names an index was already read against PyPI, with a note that the file's index
+option isn't read. Still refused: `http://`, a URL with credentials, a port, a query or a fragment, any other host
+or path, two index options, a mirror together with `--extra-index-url`, `-f` or `--no-index`, an `ARG` that sets
+the index, and a `pip.conf` or `uv.toml` copied into the image.
 
 **`uv pip install` flags.** `--system` (or an earlier `ENV UV_SYSTEM_PYTHON=1` or
 `=true`) is required: without it uv installs into a virtual environment. Any other flag is an error, pip's own among
@@ -209,6 +326,7 @@ install -q`).
 | `--no-editable-package NAME` (or `=NAME`) | uv's package names: editable lines are refused here, so this is a no-op for the requirements that are read |
 | `--refresh-package NAME` (or `=NAME`) | uv's package names: only that package's cached data is revalidated |
 | `--reinstall-package NAME` (or `=NAME`) | uv's package names: only that package is installed again |
+| `--exclude-newer DATE` (or `=DATE`) | uv's upload cutoff, applied as uv applies it (below): a timestamp, a date or a duration. A value uv can't read is an error |
 
 **`uv sync` flags**. Exactly one of `--locked` and `--frozen` is required: without one uv may
 relock, and the copied lock may then not be what the image gets. `--no-dev`, `--no-install-project`,
@@ -246,7 +364,9 @@ target — unless the project pins one:
 **A `.python-version` a `COPY` puts in the project's folder is read**: its pin is the Python `uv sync` installs
 for, so that Python is checked — it must be among the `-p` Pythons when `-p` is given, and a pin that isn't the
 image's Python is an error when another install in the stage installs the image's (the answer can't split Pythons).
-A patch pin is checked at its `X.Y`'s newest patch release, as an image's is. A pin that isn't a CPython `X.Y`,
+A patch pin (`3.12.4`) is checked at that patch, unless `-p` names only its `X.Y`, or another install in the
+stage uses the image's own `3.12`: then `3.12` is checked at its newest patch release, with a note. An `X.Y` pin
+in a patch-pinned image (`python:3.12.4-slim`) is checked at the image's patch. A pin that isn't a CPython `X.Y`,
 `X.Y.Z` or `X.Yt` version is an error.
 
 **`ENV` and `ARG` settings.** These don't change
@@ -262,7 +382,8 @@ which files are picked, and are fine: `PIP_NO_CACHE_DIR`, `PIP_CACHE_DIR`, `PIP_
 counts as `--system` on later `uv pip install` lines. Any other name that starts with `PIP_` or `UV_`
 (`PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`, `PIP_NO_BINARY`, `PIP_ONLY_BINARY`, `PIP_CONSTRAINT`, `PIP_PRE`,
 `UV_INDEX…`, `UV_NO_BINARY…`, `UV_PRERELEASE`, `UV_RESOLUTION`, `UV_EXCLUDE_NEWER`, a name wheelgap has never heard
-of) is an error for the install lines after it, naming the variable and never its value. An `ARG` with no default
+of) is an error for the install lines after it, naming the variable and never its value; an `ENV PIP_INDEX_URL`,
+`UV_INDEX_URL` or `UV_DEFAULT_INDEX` set to a listed PyPI mirror is read instead (see **PyPI mirrors** above). An `ARG` with no default
 (`ARG PIP_INDEX_URL`) isn't in the build's environment unless `--build-arg` sets it, so it is read as unset, with a
 note; pass the same `--build-arg` to wheelgap if your build does, and it is then an error like any other value. A
 value that only mentions `PIP_` no longer counts.
@@ -378,10 +499,10 @@ that quotes a requirements file or a lockfile line, in every output format.
 | Any line from the warning list above that comes **before** an install wheelgap reads | It may rewrite the requirements file, write a pip config file, set `PIP_` values or change the pip and Python the install runs — answering could be wrong. Exception: a program that runs the project's own code is a warning there too (``this line runs `npm ci`, which runs the project's own code before the install on line 5, and may change what it installs``), so a full-stack Dockerfile still gets an answer, marked incomplete, and it stops only with `--deps`, as a `COPY --from` does | Move the line after the install, or to a stage the final one isn't built `FROM` |
 | A heredoc that names pip, python, uv or another installer, anywhere | A heredoc's body isn't split into commands | Put the commands on `RUN` lines |
 | An install in a shell position that may not run, or may fail unnoticed: after `\|\|`, after `&&` in a chain that a `;`, `&` or new line ends (`[ "$MODE" = dev ] && pip install -r dev.txt; …`), after an `exit` or `return` on the same `RUN`, negated with `!`, in a pipeline, in the background (also `cmd &> file` under sh, where `&>` is `&` then a redirect; under `SHELL ["/bin/bash", …]` it is a redirect), inside `if`/`for`/`while`/`{ }`/`( )`/`$( )`/`sh -c`/`case`/a function | The packages it installs may never reach the image | Put the install on a plain `RUN` line of its own |
-| `pip install .`, `./pkg`, `-e .`, a wheel or sdist file | The project itself isn't read yet (reading its `pyproject.toml` is planned) | Install from a requirements file |
+| A project folder with other options or requirements on the line (`pip install --no-deps .`, `pip install . six`), more than one project folder, `uv pip install .`, a wheel or sdist file | Only a project folder alone on the line is read (above) | Install the project on a line of its own, or from a requirements file |
 | A URL or `NAME @ URL` | A file from a URL isn't PyPI's, and only PyPI is checked. The text isn't echoed, since a URL may hold credentials | If the package is on PyPI, pin it by name |
-| `-i` / `--index-url`, `--extra-index-url`, `-f` / `--find-links`, `--no-index`, `--trusted-host` (and uv's `--index`, `--default-index`) | The files on another index can differ from PyPI's, and only PyPI is checked. A requirements *file* with such a line is still read against PyPI alone today, a known gap that isn't copied here | Check the other index's files on the command line instead |
-| Any other `pip install` flag — `--require-hashes`, `--pre`, `--only-binary`, `--user`, `--target`, `--ignore-installed`, `-e`, combined short flags such as `-Uq`, `--requirement=FILE` — or a value pip doesn't take (`--progress-bar pretty`); on a `uv pip install` line, any flag not in the uv table above, pip's own among them, or one given twice where uv exits on it | It may change what the installer picks, or make it exit | Drop the flag if the build doesn't need it; write `--requirement=FILE` as `-r FILE` and a combined flag such as `-Uq` as `-U -q` |
+| `-i` / `--index-url`, `--extra-index-url`, `-f` / `--find-links`, `--no-index`, `--trusted-host` (and uv's `--index`, `--default-index`), other than one listed PyPI mirror or PyTorch's index (above) | The files on another index can differ from PyPI's, and only PyPI is checked. A requirements *file* with such a line is still read against PyPI alone today, a known gap that isn't copied here | Check the other index's files on the command line instead |
+| Any other `pip install` flag — `--require-hashes`, `--pre`, `--only-binary`, `--user`, `--target`, `--ignore-installed`, `-e` (except for a project folder as above), combined short flags such as `-Uq`, `--requirement=FILE` — or a value pip doesn't take (`--progress-bar pretty`); on a `uv pip install` line, any flag not in the uv table above, pip's own among them, or one given twice where uv exits on it | It may change what the installer picks, or make it exit | Drop the flag if the build doesn't need it; write `--requirement=FILE` as `-r FILE` and a combined flag such as `-Uq` as `-U -q` |
 | A `uv pip install` without `--system` (or an earlier `ENV UV_SYSTEM_PYTHON=1`) | uv then installs into a virtual environment, not the image's Python | Add `--system` |
 | `pip uninstall` (other than of `pip`, `setuptools` or `wheel` themselves, also with `uv pip uninstall`)/`download`/`config`, `uv sync` in another form than `--locked` or `--frozen` (optionally `--no-dev`, `--no-install-project`, `--no-install-workspace`, `--no-install-local`, `--no-editable`, `--compile-bytecode`/`--compile`, `--reinstall`, `--refresh`, `--inexact`, `--link-mode`, `--output-format`, `--color`, `--keyring-provider`, `--no-editable-package`, `--refresh-package`, `--reinstall-package`, `-q` / `--quiet`, `-v` / `--verbose`, `--no-cache` / `-n` / `--no-cache-dir`, `--no-progress`, `--no-python-downloads` or `--system-certs`) and every other `uv` command (`uv add`, `uv pip sync`), `poetry`, `pdm`, `pipenv`, `conda`, `mamba`, `pipx`, `easy_install`, `hatch`, `pixi`, `python setup.py` | Python packages installed a way that isn't read | Install with `pip install -r` or `uv pip install --system -r`, or sync with `uv sync --locked` |
 | A `uv.lock` or `pyproject.toml` no `COPY` brings before a `uv sync` line, or any `COPY --from` before it other than uv's own `/uv /uvx` (whose files wheelgap can't read), the two from different folders of the build context, or a cache or tmpfs mount over them | The image's pair may not be one project, or the build may read another file than the one on disk | `COPY` the lock and `pyproject.toml` in together, from beside each other in the build context |
@@ -412,7 +533,7 @@ that quotes a requirements file or a lockfile line, in every output format.
 | `-c FILE` together with requirements named on the line | Not read yet | Put the names in a requirements file and install it with `-r` beside the `-c` |
 | `--prefer-binary` with a requirement that isn't pinned with `==`, or with `--deps` | pip may take an older release that has a wheel, while wheelgap checks the newest | Pin every requirement with `==`, or drop `--prefer-binary` |
 | An include that no `COPY` puts where pip looks (pip would stop the build), one where a `COPY` puts a different file, a URL, a `${VAR}`, an absolute path, an abbreviated option (`--req`), an include on a line with an editable, or a symlink anywhere in the chain | Which file pip reads in the image isn't known | Write the include as a plain `-r FILE` / `-c FILE` with a path relative to the including file, and `COPY` that file (not a symlink) to the same spot beside it in the image |
-| An unquoted extras requirement (`uvicorn[standard]`) when a file may match it as a glob | The shell leaves it as written unless the working folder has a file named like the requirement with one letter of the extras in place of the brackets (`uvicorns`), and then pip installs that file's name. wheelgap reads it as the requirement it spells only when it can tell that no such name is there: the folder is one the Dockerfile made, or `/` of an official python image (whose root folders, `usr`, `lib`, `etc` and the rest, are known: `pip install us[r]` there stops), not `/usr/…` or another folder of the base image; the image is one wheelgap read, and no `COPY` from the build context, `WORKDIR`, or unread command before the install may put a matching name in it. A path with brackets (`./pkg[dev]`, `-e ./pkg[dev]`) stops as a project folder or an editable install | Quote it (`'uvicorn[standard]'`) and it is read whatever the folder holds |
+| An unquoted extras requirement (`uvicorn[standard]`) when a file may match it as a glob | The shell leaves it as written unless the working folder has a file named like the requirement with one letter of the extras in place of the brackets (`uvicorns`), and then pip installs that file's name. wheelgap reads it as the requirement it spells only when it can tell that no such name is there: the folder is one the Dockerfile made, or `/` of an official python image (whose root folders, `usr`, `lib`, `etc` and the rest, are known: `pip install us[r]` there stops), not `/usr/…` or another folder of the base image (on the official python images, `/usr/src/app`, which they don't ship, counts as one the Dockerfile made); the image is one wheelgap read, and no `COPY` from the build context, `WORKDIR`, or unread command before the install may put a matching name in it. A project path with extras (`.[dev]`, `-e ./pkg[dev]`) is the same kind of glob, for names in the folder the path is in (`./pkg[dev]` matches `pkgd`) | Quote it (`'uvicorn[standard]'`) and it is read whatever the folder holds |
 | `--deps` with `uv pip install --system` | uv can resolve dependencies differently from pip, and wheelgap cannot safely predict the resulting dependency versions | Check the explicitly listed requirements without `--deps`, or use a lockfile |
 | Under `uv pip install`, a `-r` or `-c` file not named `*.txt` or `*.in` | uv reads other names as locks, scripts or projects | Name a requirements file `*.txt` or `*.in`, or install it with pip |
 | Under `uv pip install`, an option line other than a plain `-r FILE` or `-c FILE` in any file the line reads (`--extra-index-url`, `--index-url`, `--no-binary`, `--only-binary`, `--pre`, `-e`) | uv reads these by its own rules, and with a second index it takes the first one that has the package, where pip takes the best file of them all. An exact-pin requirement with its own `--hash` is supported; hash-constrained uv ranges and bare names return `unknown` because hashes may change the selected release | Keep the file to plain requirements and `-r`/`-c` lines |
@@ -471,13 +592,29 @@ says "if it satisfies".
 `Requires-Python`, so a pin that pip refuses for an upper bound is checked as uv installs it, and the report says
 which packages that changes (`pip_refuses` in `--json`).
 
-Bare names and version ranges under `uv pip install --system` are also read. wheelgap checks release selection
-conservatively and reports `unknown` when it cannot establish a reliable answer. This includes differences between
-pip's and uv's selected releases, explicitly requested or selected pre-releases, incomplete or invalid index
-metadata, and hash-constrained ranges. Rather than reporting a misleading wheel gap, the result includes an
-explanation. A target the selected release has no file for shows `unknown` when an older release in the range that
-uv would take has one, as on a pip line, and `missing` when none has. Dependency resolution with `--deps` is still
-unsupported for uv installation lines.
+Bare names and version ranges under `uv pip install --system` are also read, at the release uv picks: where a
+release's `Requires-Python` upper bound leaves the Python out, uv still takes it, so the answer is for that release,
+and `pip_refuses` says pip would refuse it, as for a pin. Pre-releases follow uv's default too: a final release
+first, even where the specifier names a pre-release (`Django>=4.2,<=5.0rc1` is checked at 4.2.30, where pip takes
+5.0rc1), and a pre-release only when the range allows no final release. wheelgap checks release selection
+conservatively and reports `unknown` when it cannot establish a reliable answer. This includes a pre-release past a
+final release uv can't install on that Python, incomplete or invalid index metadata, and hash-constrained ranges.
+Rather than reporting a misleading wheel gap, the result includes an explanation. A target the selected release has
+no file for shows `unknown` when an older release in the range that uv would take has one, as on a pip line, and
+`missing` when none has. Dependency resolution with `--deps` is still unsupported for uv installation lines.
+
+`--exclude-newer` on a `uv pip install` line is applied to the requirements of that line and its `-r` files, pins,
+bare names and ranges alike, using each file's upload time on PyPI as in a `pyproject.toml`'s
+[upload cutoff](inputs.md#resolution-upload-cutoffs): a file uploaded at or after the cutoff is left out, a release
+with none left isn't picked, and a pin uploaded after it is `unknown`, since uv won't install it.
+`requests>=2.31,<=2.32.3` with `--exclude-newer 2024-05-28` is checked at 2.32.2, as uv installs it. uv reads a date
+(or a timestamp with no offset) as the end of that day in the build's local time zone, which wheelgap doesn't know:
+a package with a file uploaded where that end may fall, in any time zone, is `unknown`, so write the cutoff with an
+offset (`2024-05-28T00:00:00Z`) to check it. A duration (`"7 days"`) counts back from the time of the run, with a
+note. The same cutoff is read from a Dockerfile's `ENV UV_EXCLUDE_NEWER=…` or a prefix
+`RUN UV_EXCLUDE_NEWER=… uv pip install …`. A cutoff flag overrides both; a RUN prefix overrides the stage's ENV for
+that command alone. An empty environment cutoff without a flag is invalid in uv and is refused. A file installed by
+two `uv pip install` lines with different cutoffs is an error.
 
 **What stays unknown, and is said in the notes:** the pip version the install lines run (a
 `pip install --upgrade pip` line is passed over; wheelgap answers for a current pip), and pip, setuptools and wheel
@@ -676,7 +813,7 @@ A wheel that would fit but whose release was yanked is named with the reason `ya
 ### `--from-log` {#from-log}
 
 `--from-log FILE` reads a failed pip, uv, Poetry or PDM install log (`-` reads stdin), finds the
-packages that failed to build, and checks each one as `--explain --suggest` does: why no wheel fits, and the release
+packages that failed to build (or, in a slow install's log, the packages it built from source), and checks each one as `--explain --suggest` does: why no wheel fits, and the release
 that has one. When `-p` isn't given, the Python is read from the log: uv's own `Using CPython 3.13.1 interpreter at:`
 line (or a uv-managed Python's `Using CPython 3.12.15`; `+freethreaded` reads as `3.14t`), uv pip's `Using Python
 3.12.3 environment at:` line, or a pip build folder such as `build/lib.linux-x86_64-cpython-313` or
@@ -694,6 +831,29 @@ If the log names no Python, or more than one, it's an error.
 ```bash
 wheelgap --from-log install.log -p 3.13 -t win-arm64
 pip install -r requirements.txt 2>&1 | wheelgap --from-log - -p 3.13 -t win-arm64
+```
+
+See [Find source builds in a slow Docker install](slow-docker-builds.md) for a worked example.
+
+It reads a slow install too: one that works, but builds packages from source on the way, which on an emulated arm64
+Docker build can take many minutes. When the log has no failed build, `--from-log` checks the packages it built
+instead: uv's `Built NAME==VERSION` lines, and pip's `Created wheel for NAME: filename=...` for a package the log
+collects from an index (a column-0 `Collecting NAME` line), once the install finishes (uv's `Installed N packages`,
+pip's `Successfully installed`, or `Successfully built NAME` for `pip wheel`). A later error line
+(`error:`, `ERROR:`, `×`) makes the log a failed one unless Docker BuildKit's step numbers show it came from
+another step. For example, if step `#35` built the packages, an `ERROR:` in `#13` is ignored when every build has a
+step number. BuildKit's own failure summary (`ERROR: failed to solve: ...`) has none, so a failed build still reads
+as failed. Without step numbers, give `--from-log` just the install's output if a later CI step prints an error.
+
+A local project, an editable install and a URL (uv's
+`Built NAME @ file:///...`, pip's `Processing ./src`, `Collecting NAME @ https://...`) are the project itself, so they
+aren't checked. A package built at two versions is an error, as is a log that built more than 100 (an install that
+refused wheels). A note names what was built, and another each built release that publishes no wheel for any Python
+or platform, only its sdist, since no Python or platform change helps those (in `--json` as
+[`from_log_notes`](output.md#json) with `kind` `sdist-only`). A log with a failed build is read for its failures only.
+
+```bash
+docker buildx build --platform linux/arm64 --progress=plain . 2>&1 | wheelgap --from-log - -t linux-aarch64 --fix
 ```
 
 It reads pip's summary at the end (`Failed to build NAME`; pip 24.1 to 25.1's `Failed to build installable wheels for
@@ -812,10 +972,18 @@ build that works there can still need setup on your machine. Nothing the lab bui
 ### `--build-info`, `--no-build-info` {#build-info}
 
 With `--explain`, also say what each `source` build needs (`build needs: at least a Rust toolchain
-(maturin<2.0,>=1.9)`), from the `[build-system]` table of the sdist's `pyproject.toml`. With `--fix`, also say which
+(maturin<2.0,>=1.9)`), from the `[build-system]` table of the sdist's `pyproject.toml`, plus `a Fortran compiler` when
+a root `meson.build` or `CMakeLists.txt` requires Fortran. With `--fix`, also say which
 distro packages to install to build a gap with no fix on a Linux target (`apk add --no-cache build-base` on Alpine,
 `apt-get update && apt-get install -y build-essential` on Debian or Ubuntu, `dnf install -y gcc gcc-c++ make` on RHEL
-or Amazon Linux, read from a glibc 2.28 or 2.34 floor); only those gaps' sdists are read then.
+or Amazon Linux, read from a glibc 2.28 or 2.34 floor, adding `gfortran` or `gcc-gfortran`, with the C compiler's packages, when Fortran is required,
+and for scipy, whose build docs name one, a BLAS/LAPACK library on Alpine, Debian and Ubuntu);
+only those gaps' sdists are read then.
+When the sdist it read has no compiled-language files and builds with a plain backend, the table marks its `source`
+cells `source*` (with a footnote under the table, in `--markdown` too), the summary says how many of the packages that
+build from source have none (`3 will build from source (2 of them with no compiled-language files in the sdist)`, or
+`at least 2 of them ...; 1 with no answer` when some sdists weren't read or gave no answer), and
+`--json --explain` gives `no_compiled_files`. A package whose sdist wasn't read is never marked.
 It downloads sdists, so it's
 opt-in, and only for packages that pass [the PyPI-origin rule](how-it-works.md#pypi-origin); it's off with `--offline`,
 `--index-url`, `WHEELGAP_INDEX_URL` or a pip or uv index setting in the environment. `build-info = true` in
@@ -891,7 +1059,9 @@ Following the usual output, say how to fix each gap cell (a package on a target,
    the hold stays). The check that the gap package
    reached VERSION is still what proves it, since wheelgap doesn't resolve), the new pins for a requirements file, in the file whose line pins the package (a `-r` include's own file;
    for one that pins hashes, `pip-compile --upgrade-package NAME==VERSION` or `uv pip compile --upgrade-package
-   NAME==VERSION` to regenerate it), `poetry update NAME` or
+   NAME==VERSION` to regenerate it; a package two requirements files pin at the same version is listed and counted
+   once, with one line naming both files when they need the same change, unless each file's own `-c` constraint or
+   range gives it a note naming that file), `poetry update NAME` or
    `pdm update NAME` for those locks (they stay within `pyproject.toml`'s constraints, so check the release they pick),
    and "upgrade NAME to VERSION" for the other lockfiles. Where wheelgap reads your own requirement for the package (a
    uv.lock project's dependencies, dependency groups and `[manifest]` constraints whose markers hold on the target,
@@ -909,7 +1079,8 @@ Following the usual output, say how to fix each gap cell (a package on a target,
 2. **Gap wheel**: when no newer release has the wheel, an unofficial wheel of the pinned version from wheelgap's gap
    wheel index, as below. When both exist, the upgrade comes first and the gap wheel is listed as the fallback
    ("if you can't upgrade NAME"); the gap wheel section opens with "As a fallback" when `--fix` names an upgrade.
-3. **No fix yet**, with the reason (no newer release has a wheel; every one that has drops a wheel elsewhere, naming
+3. **No fix yet**, with the reason and, where the tracker knows it, [where the wheel stands
+   upstream](output.md#upstream-status) (no newer release has a wheel; every one that has drops a wheel elsewhere, naming
    what the nearest one drops; `--no-binary`; or, with `--deps` or for a uv.lock, a package whose newer release with
    the wheel another package in the resolved tree rules out, naming that package and its requirement to upgrade or
    relax instead, which for a uv.lock is only when it can't be upgraded with the gap package as above: it isn't from
@@ -1013,6 +1184,39 @@ the targets you check, and so which packages to let through:
   either order. pip's `--only-binary` covers only what it finds on an index, so pip still builds a requirement given
   by path, URL or `-e` (unless it's a wheel); uv pip refuses to build a path or URL one (not an editable one) unless a
   `--no-binary` line names it. `--lockdown` lists those requirements; what they install in turn isn't checked.
+- For one poetry.lock: `only-binary = [":all:"]`, with `no-binary` naming each package that still has to build, in
+  the `[installer]` table of the project's `poetry.toml` (where `poetry config --local installer.only-binary :all:`
+  writes). This needs Poetry 2.2.0 or later when a package is listed: from 2.2.0 a name in `no-binary` wins over
+  `:all:` ([#10278](https://github.com/python-poetry/poetry/pull/10278)), while 2.0 and 2.1 refuse both files of a
+  listed package, and Poetry 1.x has no `only-binary`. Poetry applies these only to packages from an index: it
+  builds a git, path, file or URL dependency whatever they say, so those are named but not listed. It installs what a
+  build needs with its global settings, not `poetry.toml`'s, and `POETRY_INSTALLER_ONLY_BINARY` /
+  `POETRY_INSTALLER_NO_BINARY` take the place of the file's keys where they're set
+  ([configuration](https://python-poetry.org/docs/configuration/#installerno-binary)). Checked with Poetry 2.5.2.
+- For one pdm.lock: `only-binary = [":all:"]`, with `no-binary` naming each package that still has to build, in the
+  `[tool.pdm.resolution]` table of the project's `pyproject.toml`. This needs PDM 2.15.0 or later: that release added
+  the `no-binary` and `only-binary` keys ([pdm-project/pdm#2819](https://github.com/pdm-project/pdm/issues/2819));
+  the name in `no-binary` wins over `:all:`. PDM applies them only to packages it finds on an index: it builds a git,
+  path, file or URL dependency whatever they say, so those are named but not listed. `PDM_ONLY_BINARY` and
+  `PDM_NO_BINARY` take the place of the file's keys where they're set. Checked with PDM 2.29.8 on a local index with
+  an sdist-only package and a wheel package: `only-binary` alone refused the sdist ("No candidate is found"), with
+  its name in `no-binary` too it built, and a path dependency built either way. PDM installs what a build needs
+  under the same keys, so a package in `no-binary` builds only when its build requirements have wheels. From PDM
+  2.16.0 on the lock's content hash covers `[tool.pdm.resolution]`, so after adding the keys run `pdm lock` and
+  commit pdm.lock: otherwise `pdm install --check` fails and `pdm install` rewrites the lock.
+- For one pylock.toml: the same `--only-binary :all:` and `--no-binary NAME` options, on the install command, since
+  the lock holds no options: `pip install -r pylock.toml --only-binary :all: --no-binary NAME`, in that order. pip
+  reads a pylock.toml from 26.1, and takes `--no-binary` with it from 26.3 (before, it fetched the sdist from the
+  index instead of the lock's, or failed). `uv pip install -r pylock.toml` takes the same options in either order.
+  pip builds a `directory`, `vcs` or non-wheel `archive` entry whatever `--only-binary` says, and uv pip refuses to
+  unless `--no-binary` names it, so those are listed. Checked with pip 26.3 and uv 0.13.13.
+
+For these three `--lockdown` only prints the plan (no `--write`, no `--lockdown-format`). Once the keys are in
+`poetry.toml`, the check applies them to the poetry.lock (see [inputs](inputs.md#poetrylock)), so `--fail-on missing`
+is the gate below. wheelgap reads neither `pyproject.toml`'s `[tool.pdm.resolution]` keys nor an install command's
+options, so for a pdm.lock or a pylock.toml it can't be: run `wheelgap lockdown` again when the lock changes. A
+Pipfile.lock or pixi.lock is refused: what pipenv and pixi can be told to refuse at install time hasn't been checked
+yet.
 
 The settings are **complete** (exit code 0) when they cover every build on the targets checked. They aren't (exit
 code 1, or 0 with [`--exit-zero`](#exit-zero)) when:
@@ -1020,8 +1224,8 @@ code 1, or 0 with [`--exit-zero`](#exit-zero)) when:
 - a package has a wheel on some targets and builds on others. Listing it would make it build everywhere, needing a
   compiler where a wheel works today, so it's named with [`--fix`](#fix)'s way out (an upgrade, or a gap wheel) and
   the settings refuse it until it has a wheel;
-- a uv.lock's git, path or URL entry shares its name with an index package that has wheels: uv's settings go by name,
-  so none lets only that one build;
+- a uv.lock's git, path or URL entry (or a pylock.toml's directory, vcs or archive entry) shares its name with an
+  index package that has wheels: the settings go by name, so none lets only that one build;
 - a package couldn't be looked up;
 - a requirements file was checked without what it installs in turn: run with [`--deps`](#deps), or on a file with a
   `--hash` for every requirement, which pip installs nothing beyond. A path, URL or `-e` requirement's own
@@ -1029,18 +1233,20 @@ code 1, or 0 with [`--exit-zero`](#exit-zero)) when:
 
 The settings hold for the targets checked, at the glibc, musl and macOS versions checked: a package may need a build
 on another platform or Python, or on an older glibc, where its wheel doesn't fit. Check every target you install on.
-For a uv.lock, wheelgap checks every extra and group unless `--extra`, `--group`, `--no-dev` or `--only-group`
-narrows it, and then says the settings cover only those. A package let through still builds, and what its build
-needs (setuptools, cmake, ...) then installs only from wheels: wheelgap doesn't check that.
+For a uv.lock, a poetry.lock or a pdm.lock, wheelgap checks every extra and group unless `--extra`, `--group`,
+`--no-dev` or `--only-group` narrows it, and then says the settings cover only those. A package let through still
+builds, and what its build needs (setuptools, cmake, ...) then installs only from wheels: wheelgap doesn't check that.
 
 Once the settings are in, wheelgap reads them as uv or pip would: a listed package still shows as `source`, and an
 index package that would need a build shows as `missing`. So `wheelgap --fail-on missing` (or `fail-on = "missing"`
 in `[tool.wheelgap]`), in CI or its [GitHub Action](ci.md), fails when a change adds one. wheelgap doesn't check git,
 path or URL dependencies, which uv refuses to build unless they're listed.
 
-It refuses, with exit code 2 and before any lookup, more than one input, any input but a project's uv.lock or a
-requirements file, and an input whose settings already restrict builds (any `no-build`, `no-binary`,
-`no-build-package` or `no-binary-package` key, even one set to false, or `--only-binary` / `--no-binary` lines):
+It refuses, with exit code 2 and before any lookup, more than one input, any input but a project's uv.lock, a
+poetry.lock, a pdm.lock, a pylock.toml or a requirements file, and an input whose settings already restrict builds (any
+`no-build`, `no-binary`, `no-build-package` or `no-binary-package` key, even one set to false, `--only-binary` /
+`--no-binary` lines, `installer.no-binary` / `installer.only-binary` in the `poetry.toml` beside a poetry.lock, or
+`tool.pdm.resolution.no-binary` / `tool.pdm.resolution.only-binary` in the `pyproject.toml` beside a pdm.lock):
 remove those to plan again. It turns on `--fix` unless the run is offline, has text and `--json` output (the
 `lockdown` key) but not `--markdown` or `--print-gap-wheel-snippet`, counts an [`--ignore`](#ignore)d package, which
 still installs, and doesn't use `--fail-on` or `--quiet`.
@@ -1048,6 +1254,59 @@ still installs, and doesn't use `--fail-on` or `--quiet`.
 ```console
 wheelgap lockdown uv.lock -p 3.13 -t linux-x86_64,linux-aarch64,win-amd64
 wheelgap lockdown requirements.txt -p 3.12 --distro alpine --deps
+wheelgap lockdown poetry.lock -p 3.13 -t linux-x86_64,linux-aarch64
+wheelgap lockdown pylock.toml -p 3.13 -t linux-x86_64,win-amd64
+```
+
+### `--write` (with `--lockdown`) {#lockdown-write}
+
+`wheelgap lockdown --write uv.lock ...` applies a complete uv plan to the project's settings. Without `--write`,
+lockdown only prints advice. With it, an existing local `uv.toml` wins even when `pyproject.toml` also has
+`[tool.uv]`. Otherwise the command inserts the keys in `[tool.uv]` in the existing local `pyproject.toml`,
+creating the table if needed. It doesn't change `uv.lock`, preserves comments and unrelated settings, and
+validates the proposed TOML before atomically replacing the file. It names the file and the keys written;
+with `--json`, that confirmation goes to stderr and the JSON plan is unchanged.
+
+`wheelgap lockdown --write requirements.txt ...` writes pip's lines into the requirements file itself, which pip
+reads them from and applies to the whole install: `--only-binary :all:`, then the `--no-binary` lines, at the top
+after any leading comment block. Everything else in the file stays byte for byte: comments, line endings, a byte
+order mark, a missing final newline. Before the file is replaced, wheelgap reads the new one back as pip would and
+keeps it only if pip gets exactly the plan from it, including from the files it includes with `-r` and `-c`, which
+the plan reads too.
+
+A file with a `pip-compile` header would lose the lines the next time it's regenerated, so they go into its `.in`
+source beside it (`requirements.in` for `requirements.txt`) instead, and wheelgap says so. They apply once you
+regenerate the file with the command its header records, and two things matter then:
+
+- **pip-tools 7.5.0 or later.** Check `pip-compile --version`. 7.5.0 and later copy the lines in pip's order; older
+  versions (6.14 to 7.4.1 checked) write the `--no-binary` lines before `--only-binary :all:`, which pip reads as refusing the
+  packages that have to build, so their install fails. The header doesn't record the version. (`--no-emit-options`
+  leaves the lines out altogether, which wheelgap warns about.)
+- **Where it runs.** pip-compile resolves under the lines too, so on a machine that isn't one of the targets checked
+  it can fail, or pick other pins where a pin has no wheel there. Regenerate on a checked target, or in CI on one.
+
+A file generated by `uv pip compile` is refused. A regenerate drops the lines, or with `--emit-build-options` writes
+the `--no-binary` lines before `--only-binary :all:`, which pip reads as refusing to build the listed packages. So is a
+file that looks generated (a `--hash` on every requirement, or `# via` lines) without a header saying by what, since
+it may be `uv pip compile --no-header` output. If pip-compile makes it, add the lines to its `.in` and regenerate
+with pip-tools 7.5.0 or later. Otherwise put the lines in its source yourself and install with `uv pip install`, which
+reads them in either order, or move to a `uv.lock` and run `wheelgap lockdown --write` on that.
+
+With no `.in` beside it, or a header whose command compiles something else (a `pyproject.toml`, another `.in`),
+`--write` refuses: add the printed lines to whatever generates the file. It also refuses when the generated file is
+missing a requirement of the `.in` (regenerate it first).
+
+`--write` refuses inherited settings rather than editing or hiding them, and won't replace existing build
+settings (uv's keys, or `--only-binary`, `--no-binary` and `--prefer-binary` lines in a requirements file, its `.in`,
+or a file either includes), write an incomplete plan, write with missing packages or a narrowed selection of extras
+or groups, or write when offline. It also refuses a symlink, a read-only or a hard-linked file, since the file is
+replaced rather than edited in place (a generated file whose `.in` is written may be read-only or linked, since
+only the `.in` is replaced). Use the read-only plan for `--lockdown-format`, or if the file can't be edited
+safely. Check every target you install on before applying the plan.
+
+```console
+wheelgap lockdown --write uv.lock -p 3.13 -t linux-x86_64,linux-aarch64,win-amd64
+wheelgap lockdown --write requirements.txt -p 3.12 -t linux-x86_64,linux-aarch64
 ```
 
 ### `--lockdown-format` {#lockdown-format}
@@ -1170,6 +1429,21 @@ Exit 0 even when gaps are found, for informational runs. Bad input still exits 2
 (`missing`). A package that couldn't be checked (`unknown`) exits 1 either way.
 
 ## Other
+
+### `--share` {#share}
+
+After the check, print one line: a link to the [repo checker](https://wheelgap.github.io/tracker/check/) that reruns
+this check. Only for a public repository on github.com: wheelgap reads `origin` from the input's git checkout and asks
+GitHub once, without a token, whether the repository is public and which branch is its default. The checker reads the
+file from that branch, so the file checked must be the same as on `origin/BRANCH` as last fetched: an edit not
+committed, a commit not pushed or a file only on another branch gives no link. Nothing is printed for a private
+repository, a folder without a remote, a remote that isn't on github.com, an input that isn't a file or folder (a
+package name), a `WHEELGAP_INDEX_URL` mirror, or a run the checker can't repeat (`--dist`, `--dockerfile`, `diff`,
+`--glibc` and other flags it has no setting for, or a pinned patch such as `-p 3.13.1`, since the page checks
+minor versions). A note on stderr says why. `--fix`, `--json`, `--markdown` and `--exit-zero` change only what's
+printed, so they don't stop the link. The link goes to stdout, or to stderr with
+`--json` or `--markdown`. It is never built with `--offline`, and package names are never sent. The MCP server's
+`check_project` and `check_lockfile` return the same link as `share_url`.
 
 ### `--list-targets` {#list-targets}
 

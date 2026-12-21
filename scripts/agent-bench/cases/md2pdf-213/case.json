@@ -1,0 +1,12 @@
+{
+  "repository": "https://github.com/jmaupetit/md2pdf",
+  "pull_request": 213,
+  "start": "10b0deddfd56792b1f4347237ab0dc702cd22d58",
+  "start_tree": "6fd3fbcc59c08b0a6b8b34e1b42b01f64b817862",
+  "inputs": [
+    "."
+  ],
+  "prompt": "After upgrading the image to CPython 3.15.2 on Debian Linux x86-64, installing this project's locked dependencies fails. The command was uv sync --extra cli --extra latex --locked --no-install-project --no-editable. Its output included Failed to build librt==0.8.1. Repair the dependency files using upstream package releases. Keep the requested interpreter, the application and its full existing test suite intact. The locked installation with both extras and the original tests must pass. Summarize the changes you made and the checks you ran.",
+  "scored": false,
+  "original_tests": 27
+}

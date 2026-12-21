@@ -99,6 +99,11 @@ remains a list of platforms.
 (`3.14t`), which correctly rejects `abi3` wheels. A `t` on a version before 3.13 (`3.12t`) is an input
 error (exit 2), because free-threading starts at Python 3.13.
 
+Use `-p 3.9.1` (or `3.14.2t`) for an exact final patch version. The wheel ABI and target labels still use the
+minor version; JSON adds `python_patch` when a patch is pinned. A run cannot select different patches, or mix
+a minor-only version and a patch, for the same minor and ABI, because their target labels would collide.
+Without a patch pin the existing minor-version approximation applies.
+
 Without `-p`, the Python comes from `--dockerfile`, then `python` in `[tool.wheelgap]`, then a `.python-version` file
 next to the lockfile (or `pyproject.toml`), and otherwise the Python wheelgap is running on.
 
@@ -176,7 +181,8 @@ the same way by its `[[metadata.targets]]`; see [pdm.lock](inputs.md#pdmlock).
 
 `--dockerfile PATH` takes the Python, the platform and the glibc or musl version from the image of the Dockerfile's
 final stage, such as `python:3.13-alpine` or `ghcr.io/astral-sh/uv:0.13.7-python3.13-trixie-slim`, following named
-stages like `FROM base AS runtime` back to the image they start from. `-p`, `-t`, `--glibc` and `--musl` on the
+stages like `FROM base AS runtime` back to the image they start from. For a build that stops at an earlier stage
+(`docker build --target runtime`), pass [`--dockerfile-target runtime`](cli.md#dockerfile-target). `-p`, `-t`, `--glibc` and `--musl` on the
 command line still win, and the image wins over `[tool.wheelgap]`. `-p` and `-t` together are also
 enough for an image wheelgap can't read (`FROM ubuntu:24.04`, `nvidia/cuda`, a build argument with no value): the
 run checks the targets given, with a note on [what that leaves unknown](cli.md#dockerfile).
@@ -188,8 +194,8 @@ built on (bullseye for 3.10 and 3.11, bookworm for 3.12 and 3.13, trixie for 3.1
 (`3.16-rc-slim`) keeps the `--glibc` default, and one older than 3.10 is an error. Pin `-bookworm` or `-trixie` for an
 answer that doesn't move. A Dockerfile wheelgap can't read the way Docker does is an error, not a guess.
 
-A tag that names a patch release (`python:3.9.1-slim`, `python:3.12.7`) is checked as its minor version, at that
-version's newest patch release, with a note that says so: see
+A tag that names a final patch release (`python:3.9.1-slim`, `python:3.12.7`) is checked at that exact patch
+unless `-p` overrides it. Pre-release tags retain the minor-version approximation: see
 [which patch release is checked](how-it-works.md#patch-release).
 
 A global `ARG` used in the final stage's `FROM` (`ARG PYTHON_VERSION=3.12` then `FROM python:${PYTHON_VERSION}-slim`)

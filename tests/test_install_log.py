@@ -6,15 +6,19 @@ import sys
 
 import pytest
 from conftest import FIXTURES
+from packaging.version import Version
 
 from wheelgap.cli import main, running_platform
 from wheelgap.install_log import (
     FIND_LINKS,
+    MAX_BUILT,
     MAX_LOG_BYTES,
     NO_FAILURE,
     OTHER_INDEX,
     LogError,
     build_stopped_on,
+    build_durations,
+    built_packages,
     failed_builds,
     log_install_target,
     ran_on_pypy,
@@ -862,6 +866,50 @@ def test_a_pinned_log_has_empty_from_log_notes(capsys, fake_pypi):
     assert json.loads(out)["from_log_notes"] == []
 
 
+def test_from_log_json_says_failed_or_built(capsys, fake_pypi):
+    _, out, _ = run(capsys, *from_log("pip23-laggard.log", "-t", "win-amd64", "--json"))
+    assert json.loads(out)["from_log"] == {"kind": "failed"}
+    _, out, _ = run(capsys, *from_log("uv-built.log", "-t", "linux-x86_64", "--json"))
+    assert json.loads(out)["from_log"] == {"kind": "built"}
+
+
+def test_timed_log_sorts_builds_in_text_and_json(capsys, fake_pypi, tmp_path):
+    path = tmp_path / "timed.log"
+    path.write_text(
+        "#35 1.00    Building nowheels==0.9\n"
+        "#35 1.50    Building fastlib==2.0.0\n"
+        "#35 2.00       Built nowheels==0.9\n"
+        "#35 67.65       Built fastlib==2.0.0\n"
+        "#35 70.00 Installed 2 packages in 1ms\n",
+        encoding="utf-8",
+    )
+    _, out, err = run(capsys, "--from-log", str(path), "-p", "3.13", "-t", "linux-x86_64", "--json", "--no-cache")
+    assert "fastlib 2.0.0 (1m 06s), nowheels 0.9 (1s)" in err
+    notes = [note for note in json.loads(out)["from_log_notes"] if note["kind"] == "build-duration"]
+    assert [(note["name"], note["build_seconds"]) for note in notes] == [("fastlib", 66.15), ("nowheels", 1.0)]
+
+
+def test_from_log_json_has_no_from_log_without_from_log(capsys, fake_pypi):
+    # A plain package check: no log was read, so neither key belongs in the report.
+    _, out, _ = run(capsys, "laggard==1.0", "-p", "3.13", "-t", "win-amd64", "--json", "--no-cache")
+    report = json.loads(out)
+    assert "from_log" not in report and "from_log_notes" not in report
+
+
+@pytest.mark.parametrize(
+    "name,target,line",
+    [
+        ("pip23-laggard.log", "win-amd64", "The install log has failed builds"),
+        ("uv-built.log", "linux-x86_64", "The install log built these from source"),
+    ],
+)
+def test_from_log_markdown_says_failed_or_built_under_the_heading(capsys, fake_pypi, name, target, line):
+    _, out, _ = run(capsys, *from_log(name, "-t", target, "--markdown"))
+    lines = out.splitlines()
+    assert line in lines
+    assert lines.index(line) > next(i for i, text in enumerate(lines) if text.startswith("### wheelgap:"))
+
+
 def test_uv_failures_are_read_when_buildkit_steps_interleave():
     # uv names the version on its failure line, so other steps' lines in between don't matter.
     text = "#7 1.0 Resolved 1 package\n#8 1.1 Collecting other==1.0\n#7 2.0 × Failed to build `nowheels==0.9`\n"
@@ -1271,12 +1319,274 @@ def test_from_log_on_an_unsupported_machine_is_an_input_error(capsys, fake_pypi,
     assert "wheelgap: error: can't tell this interpreter's platform (freebsd_14_0_release_amd64); pass -t\n" in err
 
 
-def test_build_stopped_on_returns_messages_for_package_names():
-    log_text = """Collecting a
-pg_config executable not found
-Collecting b"""
+# #1054: a slow install, which works but builds packages from source on the way.
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        # A real Docker build of omniload on Python 3.15 (wheelgap/tracker#379), trimmed: GitHub Actions' timestamps,
+        # BuildKit's step and seconds, and uv's `Building` lines between the `Built` ones.
+        (
+            "uv-built-docker.log",
+            [
+                ("oss2", "2.18.4", True),
+                ("clickhouse-sqlalchemy", "0.3.2", True),
+                ("crcmod", "1.7", True),
+                ("dropboxdrivefs", "1.4.1", True),
+                ("crc32c", "2.8", True),
+                ("thrift", "0.25.0", True),
+                ("clickhouse-driver", "0.2.11", True),
+                ("lz4", "4.4.5", True),
+                ("python-pkcs11", "0.9.4", True),
+                ("oracledb", "4.0.2", True),
+            ],
+        ),
+        # uv's `Built myproj @ file:///...` is the project itself.
+        ("uv-built.log", [("nowheels", "0.9", True), ("fastlib", "2.0.0", True)]),
+        # pip's `Created wheel for` names the version in the wheel's filename; a URL (`direct@ https://...`) and a
+        # local project (`Processing ./myproj`) aren't collected from an index, so they don't count.
+        ("pip-built.log", [("nowheels", "0.9", False), ("psycopg2", "2.9.11", False)]),
+        # Real logs, trimmed: pip 20 in a classic `docker build` (irvin-s/docker_repair, logs/fail/483844509.log), which
+        # built three sdists from PyPI; and `pip install -e .[dev]` (NL2Code/CodeR, a seaborn evaluation log), whose
+        # only wheel built is the editable project itself.
+        (
+            "pip20-docker-built.log",
+            [("ansible", "2.3.2.0", False), ("PyYAML", "5.3.1", False), ("pycrypto", "2.6.1", False)],
+        ),
+        ("pip-editable-built.log", []),
+        # A failed install's log builds nothing that worked.
+        ("pip23-laggard.log", []),
+        ("pip-succeeded.log", []),
+    ],
+)
+def test_built_packages(name, expected):
+    assert built_packages(log(name)) == expected
 
-    assert build_stopped_on(log_text, "a") == [
-        ("pg_config executable not found", "PostgreSQL's client headers (libpq) are missing")
+
+def test_buildkit_prefers_step_time_and_preserves_untimed_logs():
+    durations = build_durations(log("uv-built-docker.log"))
+    assert max(durations, key=durations.__getitem__) == ("oracledb", Version("4.0.2"))
+    assert durations[("oracledb", Version("4.0.2"))] == pytest.approx(426.15)
+    assert build_durations(log("uv-built.log")) == {}
+    assert build_durations(log("pip-built.log")) == {}
+
+
+def test_actions_pip_build_uses_the_created_wheel_version():
+    text = (
+        "2026-12-11T20:20:30.1234567Z   Building wheel for My_Pkg (pyproject.toml) ... started\n"
+        "2026-12-11T20:20:32.1234567Z   Created wheel for my-pkg: filename=my_pkg-1.0-py3-none-any.whl\n"
+    )
+    assert build_durations(text) == {("my-pkg", Version("1.0")): 2.0}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "#4 1.00    Building pkg==1.0\n#5 3.00       Built pkg==1.0\n",
+        "#4 3.00    Building pkg==1.0\n#4 1.00       Built pkg==1.0\n",
+        "#4 1.00    Building pkg==1.0\n#4 2.00 Installed 1 package in 1s\n#4 3.00       Built pkg==1.0\n",
+    ],
+)
+def test_build_duration_does_not_cross_steps_or_installs(text):
+    assert build_durations(text) == {}
+
+
+@pytest.mark.parametrize("name", ["uv-built-docker.log", "uv-built.log", "pip-built.log"])
+def test_a_slow_install_has_no_failure(name):
+    with pytest.raises(LogError) as e:
+        failed_builds(log(name))
+    assert e.value.kind == NO_FAILURE
+
+
+def test_built_packages_counts_a_package_built_twice_once():
+    # A multi-platform Docker build runs the same install once per platform.
+    text = log("uv-built.log") + log("uv-built.log").replace("Built nowheels", "Built NoWheels")
+    assert built_packages(text) == [("nowheels", "0.9", True), ("fastlib", "2.0.0", True)]
+
+
+def test_built_packages_refuses_two_versions_of_one_package():
+    text = log("uv-built.log") + "      Built nowheels==1.0\nInstalled 1 package in 1ms\n"
+    with pytest.raises(SourceError, match="built nowheels at more than one version; refusing to guess"):
+        built_packages(text)
+
+
+def test_built_packages_refuses_an_install_that_built_everything():
+    text = "".join(f"      Built pkg{i}==1.0\n" for i in range(MAX_BUILT + 1)) + "Installed 101 packages in 1s\n"
+    with pytest.raises(SourceError, match="refused wheels"):
+        built_packages(text)
+
+
+def test_pip_created_wheel_for_a_package_never_collected_doesnt_count():
+    # `pip install -q` hides `Collecting`: without it, the wheel may be a local project's.
+    text = "  Created wheel for nowheels: filename=nowheels-0.9-cp313-cp313-linux_x86_64.whl size=1 sha256=00\n"
+    assert built_packages(text) == []
+
+
+def test_from_log_reads_a_slow_uv_install(capsys, fake_pypi):
+    code, out, err = run(capsys, *from_log("uv-built.log", "-t", "linux-x86_64", "--json"))
+    assert code == 1
+    report = json.loads(out)
+    results = {p["name"]: p["results"] for p in report["packages"]}
+    assert results == {"fastlib": {"linux-x86_64": "wheel"}, "nowheels": {"linux-x86_64": "source"}}
+    assert (
+        "wheelgap: note: the install log has no failed build, but it built these from source: nowheels 0.9, "
+        "fastlib 2.0.0\n" in err
+    )
+    assert "failed to build" not in err
+    # fastlib has a wheel for the target checked: the log comes from elsewhere (or refused wheels).
+    assert "the install log says fastlib built, but fastlib 2.0.0 has a wheel for linux-x86_64" in err
+    sdist_only = (
+        "nowheels 0.9 publishes no wheel for any Python or platform, only its sdist, so every install builds it"
+    )
+    assert f"wheelgap: note: {sdist_only}\n" in err
+    assert {"name": "nowheels", "version": "0.9", "kind": "sdist-only", "message": sdist_only} in report[
+        "from_log_notes"
     ]
-    assert build_stopped_on(log_text, "b") == []
+    assert "myproj" not in out and "purewheel" not in out
+
+
+def test_from_log_reads_a_slow_pip_install(capsys, fake_pypi):
+    code, out, err = run(capsys, *from_log("pip-built.log", "-t", "linux-x86_64"))
+    assert code == 1
+    assert "nowheels" in out and "psycopg2" in out
+    assert not any(name in out for name in ("purewheel", "direct", "myproj"))
+    assert "it built these from source: nowheels 0.9, psycopg2 2.9.11\n" in err
+    assert "psycopg2 2.9.11 publishes no wheel for any Python or platform" in err
+
+
+def test_a_failure_comes_before_what_the_log_built(capsys, fake_pypi, tmp_path):
+    path = tmp_path / "install.log"
+    path.write_text(log("pip-built.log") + log("pip23-laggard.log"), encoding="utf-8")
+    code, out, err = run(capsys, "--from-log", str(path), "-p", "3.13", "-t", "win-amd64", "--no-cache", "--json")
+    assert code == 1
+    assert [p["name"] for p in json.loads(out)["packages"]] == ["laggard"]
+    assert "the install log says these failed to build: laggard 1.0\n" in err
+    assert "built these from source" not in err and "publishes no wheel" not in err
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        # Old uv: a build worked, then the install failed in a way failed_builds can't read.
+        "error: Failed to prepare distributions\n  Caused by: Failed to fetch wheel: pyyaml==5.4.1\n",
+        # pip: the wheel was built, then the install itself failed.
+        "ERROR: Could not install packages due to an OSError: [Errno 13] Permission denied\n",
+    ],
+)
+def test_builds_an_install_didnt_finish_after_dont_count(tail):
+    text = "Collecting lz4==4.4.5\n  Created wheel for lz4: filename=lz4-4.4.5-cp315-cp315-linux_x86_64.whl\n"
+    assert built_packages(text + tail) == []
+    assert built_packages("      Built lz4==4.4.5\n" + tail) == []
+
+
+def test_an_error_after_a_finished_run_drops_the_builds(tmp_path):
+    # The later run failed in a way failed_builds can't read: say nothing rather than call the log a slow install.
+    text = log("uv-built.log") + "error: Failed to prepare distributions\n"
+    assert built_packages(text) == []
+    # pip's notice about dependency conflicts follows an install that worked.
+    notice = (
+        "ERROR: pip's dependency resolver does not currently take into account all the packages that are installed.\n"
+    )
+    assert built_packages(log("pip-built.log") + notice) == [("nowheels", "0.9", False), ("psycopg2", "2.9.11", False)]
+
+
+def test_a_buildkit_error_only_counts_in_the_step_that_built_packages():
+    # The real install ran in #35, under GitHub Actions timestamps.
+    text = log("uv-built-docker.log")
+    unrelated = "#13 0.412 ERROR: config missing, using defaults\n"
+    assert built_packages(text + unrelated) == built_packages(text)
+    failed = text + "#35 501.0 error: Failed to prepare distributions\n"
+    assert built_packages(failed + unrelated) == []
+    # Another step finishing can't clear this failure. A successful retry in #35 can.
+    assert built_packages(failed + "#13 0.6 Installed 1 package in 1ms\n") == []
+    assert built_packages(failed + "#35 502.0 Installed 1 package in 1ms\n") == built_packages(text)
+    # Without a step on either side we can't rule out a failure in the install itself.
+    assert built_packages(text + "0.412 ERROR: install failed\n") == []
+    assert built_packages(log("uv-built.log") + unrelated) == []
+
+
+def test_buildkits_own_failure_summary_still_counts():
+    # A failed step's error is numbered, but BuildKit's summary at the end isn't, so the build still reads as failed.
+    text = log("uv-built-docker.log") + "#36 0.2 ERROR: Could not find a version that satisfies the requirement nope\n"
+    summary = "ERROR: failed to solve: process did not complete successfully: exit code: 1\n"
+    assert built_packages(text + summary) == []
+
+
+def test_buildkit_errors_after_pip_wheel_and_a_second_install():
+    text = (
+        "#7 0.1 Collecting nowheels==0.9\n"
+        "#7 0.2   Created wheel for nowheels: filename=nowheels-0.9-py3-none-any.whl\n"
+        "#7 0.3 Successfully built nowheels\n"
+        "#8 0.1       Built lz4==4.4.5\n"
+        "#8 0.2 Installed 1 package in 1ms\n"
+    )
+    assert built_packages(text + "#9 0.1 ERROR: config missing\n") == [
+        ("nowheels", "0.9", False),
+        ("lz4", "4.4.5", True),
+    ]
+    assert built_packages(text + "#7 0.4 ERROR: install failed\n") == []
+    assert built_packages(text + "#8 0.3   × Failed to prepare distributions\n") == []
+
+
+def test_the_build_environments_own_pip_doesnt_count():
+    # pip -v: the pip that installs a build's dependencies logs its own lines, indented further. Its cython isn't
+    # the one this run installed (from a wheel).
+    text = (
+        "Collecting cython==0.29.37\n"
+        "  Using cached Cython-0.29.37-py2.py3-none-any.whl (989 kB)\n"
+        "    Collecting cython<3\n"
+        "    Created wheel for cython: filename=Cython-0.29.36-cp313-cp313-linux_x86_64.whl size=1 sha256=00\n"
+        "Successfully installed cython-0.29.37\n"
+    )
+    assert built_packages(text) == []
+
+
+def test_a_pip_run_doesnt_lend_its_index_packages_to_the_next():
+    text = (
+        "Collecting mylib==1.0\n"
+        "  Using cached mylib-1.0-py3-none-any.whl (4 kB)\n"
+        "Successfully installed mylib-1.0\n"
+        "Processing ./mylib\n"
+        "  Created wheel for mylib: filename=mylib-1.1.dev0-py3-none-any.whl size=1 sha256=00\n"
+        "Successfully installed mylib-1.1.dev0\n"
+    )
+    assert built_packages(text) == []
+
+
+def test_old_pips_vcs_collect_line_isnt_an_index_package():
+    text = (
+        "Collecting foo from git+https://github.com/example/foo.git#egg=foo\n"
+        "  Created wheel for foo: filename=foo-0.1-py3-none-any.whl size=1 sha256=00\n"
+        "Successfully installed foo-0.1\n"
+    )
+    assert built_packages(text) == []
+
+
+def test_pip_wheel_finishes_the_builds_it_names():
+    # `pip wheel -w /wheels -r requirements.txt` builds without installing.
+    text = (
+        log("pip-built.log")
+        .split("Installing collected packages")[0]
+        .replace("Successfully built nowheels psycopg2 direct myproj", "Successfully built nowheels psycopg2")
+    )
+    assert built_packages(text) == [("nowheels", "0.9", False), ("psycopg2", "2.9.11", False)]
+    # A build `Successfully built` doesn't name isn't finished.
+    assert built_packages(text.replace("Successfully built nowheels psycopg2", "Successfully built nowheels")) == [
+        ("nowheels", "0.9", False)
+    ]
+
+
+def test_a_slow_install_on_pypy_says_so(capsys, fake_pypi, tmp_path):
+    path = tmp_path / "install.log"
+    path.write_text("$ /opt/venv/bin/pypy3 -m pip install nowheels==0.9\n" + log("pip-built.log"), encoding="utf-8")
+    _, _, err = run(capsys, "--from-log", str(path), "-p", "3.13", "-t", "linux-x86_64", "--no-cache")
+    assert "the answers are for CPython and don't say why it built from source there" in err
+    assert "why the build failed there" not in err
+
+
+def test_from_log_fix_says_an_sdist_only_release_once(capsys, fake_pypi):
+    # The note already says nowheels publishes only an sdist, so --fix's line keeps its usual wording (#1065).
+    code, out, err = run(capsys, *from_log("uv-built.log", "-t", "linux-x86_64", "--fix"))
+    assert code == 1
+    assert "nowheels 0.9 publishes no wheel for any Python or platform" in err
+    assert "  nowheels 0.9: no newer release has a wheel for linux-x86_64\n" in out
+    assert "only its sdist" not in out

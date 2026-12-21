@@ -18,6 +18,14 @@ inputs:
     description: Also write the gap table to the job summary page (true or false; skipped when args include --json).
     required: false
     default: "true"
+  share:
+    description: >-
+      End the job summary of a public github.com repository's check with a link that reruns the same check on the
+      repo checker page (true or false). Left out when the page can't repeat the check exactly (see the docs), for
+      private repositories, with compare-to or dist, and on schedule events, which don't say whether the repository
+      is public.
+    required: false
+    default: "true"
   compare-to:
     description: >
       "base" to fail only when the pull request makes the lockfile worse than on its base branch, or a git ref to
@@ -30,14 +38,15 @@ inputs:
   comment:
     description: >
       With compare-to, also post a pull request comment when something got worse, and update it on later runs
-      (true or false). Needs the pull-requests write permission, and is refused on pull_request_target and
-      workflow_run events; see the README.
+      (true or false); with lockdown, also when there's a plan to show. Needs the pull-requests write permission, and
+      is refused on pull_request_target and workflow_run events; see the README.
     required: false
     default: "false"
   fix:
     description: >
       With compare-to, say how to fix each gap that got worse, in the job summary and the comment, as --fix does: an
       upgrade to a newer official release first, else an unofficial gap wheel, else none and why (true or false).
+      With lockdown, the same for a package the build settings can't allow without losing a wheel elsewhere.
       It looks the gap packages up on PyPI (only those positively from PyPI) and reads wheelgap's gap wheel list;
       it never changes the result.
     required: false
@@ -45,15 +54,42 @@ inputs:
   github-token:
     description: >
       The token for the pull request comment, and with compare-to: base, for fetching the base commit when the
-      checkout is shallow and kept no credentials (persist-credentials: false).
+      checkout is shallow and kept no credentials (persist-credentials: false). With watch, for its issue.
     required: false
     default: ${{ github.token }}
   comment-author:
     description: >
-      The login the token comments as, e.g. my-app[bot], for a GitHub App's token. Only that login's comment is
-      updated. Leave it empty for the default token (github-actions[bot]) or a personal token (its user).
+      The login the token comments as, e.g. my-app[bot], for a GitHub App's token. Only that login's comment (with
+      watch, its issue) is updated. Leave it empty for the default token (github-actions[bot]) or a personal token
+      (its user).
     required: false
     default: ""
+  watch:
+    description: >
+      For a schedule: workflow (true or false). Check the lockfile with --fix, and when a gap gets a fix it didn't have
+      on the last run (an official release with the wheel, or else a gap wheel), open one issue in this repository
+      ("wheelgap: 2 gaps now have a fix") listing each gap with its fix and where it was found. Later runs edit that
+      issue as fixes come and go, and close it when none is left; a closed one reopens only for a new fix. args takes
+      the lockfile first, then the Pythons and targets, e.g. "uv.lock -p 3.15 -t linux-x86_64". Needs the issues write
+      permission; it never comments. It can't be combined with compare-to, dist or lockdown.
+    required: false
+    default: "false"
+  dry-run:
+    description: >
+      With watch, write the issue it would open, edit or close to the job summary and change nothing (true or
+      false), e.g. from a workflow_dispatch input.
+    required: false
+    default: "false"
+  lockdown:
+    description: >
+      Keep source builds off (true or false). While the project has no build settings, the job summary (and with
+      comment: true, a pull request comment) shows the plan wheelgap lockdown prints, and nothing fails. Once its
+      no-build settings are in, the step is the gate: it fails when a package needs a build the settings refuse, and
+      says which line would allow it. args must start with the lockfile (a uv.lock or a requirements file). With
+      compare-to, only what the change adds or makes worse fails, as usual, unless the change edits the build
+      settings: then every build is checked against the new ones. It can't be combined with dist or watch.
+    required: false
+    default: "false"
   dist:
     description: >
       A folder with the wheels and sdist about to be uploaded (e.g. "dist", after `uv build` or
@@ -65,24 +101,33 @@ inputs:
 
 outputs:
   report:
-    description: With compare-to, the path of the Markdown report that went to the job summary.
+    description: With compare-to or lockdown, the path of the Markdown report that went to the job summary.
     value: ${{ steps.compare.outputs.report }}
   comment:
     description: >
-      With compare-to, the path of the pull request comment's Markdown body: what comment: true posts or edits,
-      written whether or not it does.
+      With compare-to or lockdown, the path of the pull request comment's Markdown body: what comment: true posts or
+      edits, written whether or not it does.
     value: ${{ steps.compare.outputs.comment }}
+  issue:
+    description: >
+      With watch, the path of the JSON body (title, body, state) for GitHub's issues API that the run sent, or with
+      dry-run would have sent.
+    value: ${{ steps.watch.outputs.issue }}
 
 runs:
   using: composite
   steps:
     - name: Run wheelgap
-      if: inputs.compare-to == ''
+      if: inputs.compare-to == '' && (inputs.lockdown == 'false' || inputs.lockdown == '') && (inputs.watch == 'false' || inputs.watch == '')
       shell: bash
       env:
         WHEELGAP_ARGS: ${{ inputs.args }}
         WHEELGAP_DIST: ${{ inputs.dist }}
         WHEELGAP_SUMMARY: ${{ inputs.summary }}
+        WHEELGAP_SHARE: ${{ inputs.share }}
+        WHEELGAP_REPO: ${{ github.repository }}
+        WHEELGAP_REPO_PRIVATE: ${{ github.event.repository.private }}
+        WHEELGAP_SERVER_URL: ${{ github.server_url }}
         FORCE_COLOR: "1"
       # WHEELGAP_ARGS is split into separate arguments in the script. It is a file, so the log shows this one
       # line rather than the whole script.
@@ -90,13 +135,14 @@ runs:
 
     - name: Compare with the base
       id: compare
-      if: inputs.compare-to != ''
+      if: (inputs.compare-to != '' || (inputs.lockdown != 'false' && inputs.lockdown != '')) && (inputs.watch == 'false' || inputs.watch == '')
       shell: bash
       env:
         WHEELGAP_ARGS: ${{ inputs.args }}
         WHEELGAP_DIST: ${{ inputs.dist }}
         WHEELGAP_SUMMARY: ${{ inputs.summary }}
         WHEELGAP_COMPARE_TO: ${{ inputs.compare-to }}
+        WHEELGAP_LOCKDOWN: ${{ inputs.lockdown }}
         WHEELGAP_COMMENT: ${{ inputs.comment }}
         WHEELGAP_FIX: ${{ inputs.fix }}
         WHEELGAP_TOKEN: ${{ inputs.comment == 'true' && inputs.github-token || '' }}
@@ -110,3 +156,21 @@ runs:
         WHEELGAP_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
       # The script is a file, so the log shows this one line rather than the whole script.
       run: bash -eo pipefail "$GITHUB_ACTION_PATH/scripts/action_compare_step.sh"
+
+    - name: Watch for fixes
+      id: watch
+      if: inputs.watch != 'false' && inputs.watch != ''
+      shell: bash
+      env:
+        WHEELGAP_WATCH: ${{ inputs.watch }}
+        WHEELGAP_DRY_RUN: ${{ inputs.dry-run }}
+        WHEELGAP_ARGS: ${{ inputs.args }}
+        WHEELGAP_DIST: ${{ inputs.dist }}
+        WHEELGAP_SUMMARY: ${{ inputs.summary }}
+        WHEELGAP_COMPARE_TO: ${{ inputs.compare-to }}
+        WHEELGAP_LOCKDOWN: ${{ inputs.lockdown }}
+        WHEELGAP_TOKEN: ${{ inputs.github-token }}
+        WHEELGAP_COMMENT_AUTHOR: ${{ inputs.comment-author }}
+        WHEELGAP_EVENT: ${{ github.event_name }}
+      # The script is a file, so the log shows this one line rather than the whole script.
+      run: bash -eo pipefail "$GITHUB_ACTION_PATH/scripts/action_watch_step.sh"

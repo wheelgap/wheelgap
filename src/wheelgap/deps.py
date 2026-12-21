@@ -278,7 +278,7 @@ class Resolver:
         """The release pip would pick: the newest meeting every specifier with a file that isn't yanked, supports the
         target's Python and installs there (a matching wheel, or an sdist). An exact `==` pin may pick a yanked release,
         as pip does. When no matching release installs there, the newest matching one, which then shows the gap."""
-        python = f"{target.major}.{target.minor}"
+        python = target.resolution_python
         releases = self._project(key)["releases"]
         exact = {s.version for spec in specs for s in SpecifierSet(spec) if s.operator in ("==", "===")}
         combined = SpecifierSet(",".join(s for s in specs if s))
@@ -315,7 +315,7 @@ class Resolver:
         return usable[chosen] if chosen is not None else None
 
     def _round(self, roots: list[Requirement], target: Target, learned: dict[str, set[str]]) -> _Tree | _Conflict:
-        python = f"{target.major}.{target.minor}"  # for messages
+        python = target.resolution_python  # for messages
         tree = _Tree()
         extras: dict[str, frozenset[str]] = {}
         queue: deque[tuple[Requirement, frozenset[str], list[str]]] = deque((r, frozenset(), []) for r in roots)

@@ -93,6 +93,8 @@ nav:
   - Getting started: getting-started.md
   - Guides:
       - Failed building wheel on Alpine or ARM: failed-building-wheel.md
+      - Slow Docker builds: slow-docker-builds.md
+      - pg_config executable not found: errors/pg-config-executable-not-found.md
       - Inputs: inputs.md
       - Targets: targets.md
       - Windows on ARM: windows-arm.md
@@ -134,6 +136,7 @@ nav:
           - dlt: case-studies/dlt.md
           - Home Assistant Core: case-studies/home-assistant.md
           - OnlineJudge: case-studies/onlinejudge.md
+          - OpenAI Python SDK: case-studies/openai-python.md
   - Reports:
       - Python 3.15 readiness (Nov 2026): reports/python-3-15.md
   - Integrations:
@@ -143,5 +146,6 @@ nav:
   - Reference:
       - Command line: cli.md
       - How it works: how-it-works.md
+      - Why not a short script?: why-not-a-script.md
       - FAQ: faq.md
   - Changelog: https://github.com/wheelgap/wheelgap/blob/main/CHANGELOG.md

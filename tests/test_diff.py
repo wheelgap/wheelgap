@@ -715,6 +715,34 @@ def test_diff_reads_a_git_ref(fake_pypi, repo, capsys):
 
 
 @needs_git
+def test_diff_reads_requirements_includes_from_a_git_ref(fake_pypi, tmp_path, monkeypatch, capsys):
+    # #1025: the base side of a compare-to gate is a git ref, so its -r/-c files must come from that commit too.
+    git("init", "-q", cwd=tmp_path)
+    (tmp_path / "requirements").mkdir()
+    (tmp_path / "requirements.txt").write_text("-r requirements/base.txt -c requirements/pins.txt\n", encoding="utf-8")
+    (tmp_path / "requirements" / "base.txt").write_text("purewheel==3.1\n", encoding="utf-8")
+    (tmp_path / "requirements" / "pins.txt").write_text("purewheel==3.1\n", encoding="utf-8")
+    git("add", ".", cwd=tmp_path)
+    git("commit", "-q", "-m", "old", cwd=tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["HEAD:requirements.txt", "requirements.txt", *TWO_TARGETS]) == 0
+    assert capsys.readouterr().out.splitlines() == ["Nothing got worse."]
+
+
+@needs_git
+def test_diff_refuses_an_include_outside_the_git_ref(fake_pypi, tmp_path, monkeypatch, capsys):
+    git("init", "-q", cwd=tmp_path)
+    (tmp_path / "requirements.txt").write_text("-r ../outside.txt\n", encoding="utf-8")
+    git("add", "requirements.txt", cwd=tmp_path)
+    git("commit", "-q", "-m", "old", cwd=tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["HEAD:requirements.txt", "requirements.txt", *TWO_TARGETS]) == 2
+    assert "outside the repository" in capsys.readouterr().err
+
+
+@needs_git
 def test_diff_reads_a_git_ref_json(fake_pypi, repo, capsys):
     assert main(["HEAD:uv.lock", "uv.lock", *TWO_TARGETS, "--json"]) == 1
     data = json.loads(capsys.readouterr().out)
@@ -864,6 +892,77 @@ def test_diff_git_ref_brings_uv_toml_along(fake_pypi, tmp_path, monkeypatch, cap
     monkeypatch.chdir(tmp_path)
     assert main(["HEAD:uv.lock", "uv.lock", *TARGET]) == 0
     assert capsys.readouterr().out.splitlines() == ["Nothing got worse."]
+
+
+def _poetry_lock_2_1(*packages):
+    lock = '[metadata]\nlock-version = "2.1"\npython-versions = ">=3.9"\ncontent-hash = "00"\n\n'
+    for name, version, files in packages:
+        lock += f'[[package]]\nname = "{name}"\nversion = "{version}"\ndescription = ""\noptional = false\n'
+        lock += 'python-versions = ">=3.9"\ngroups = ["main"]\n'
+        lock += "files = [" + ", ".join(f'{{file = "{f}", hash = "sha256:00"}}' for f in files) + "]\n\n"
+    return lock
+
+
+POETRY_SDIST = ("nowheels", "0.9", ["nowheels-0.9.tar.gz"])
+POETRY_BOTH = ("prelib", "1.0", ["prelib-1.0-py3-none-any.whl", "prelib-1.0.tar.gz"])
+POETRY_ADDED = ("purewheel", "3.1", ["purewheel-3.1-py3-none-any.whl"])
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "poetry_toml",
+    [
+        # Left behind, the old side would say source for nowheels and the new one missing.
+        '[installer]\nonly-binary = [":all:"]\n',
+        # Left behind, the old side would say wheel for prelib and the new one source.
+        '[installer]\nno-binary = ["prelib"]\n',
+    ],
+)
+def test_diff_git_ref_brings_poetry_toml_along(fake_pypi, tmp_path, monkeypatch, capsys, poetry_toml):
+    # Only the lock changes (a pure wheel is added), so the two sides must read the same poetry.toml (#1050).
+    git("init", "-q", cwd=tmp_path)
+    (tmp_path / "poetry.lock").write_text(_poetry_lock_2_1(POETRY_SDIST, POETRY_BOTH), encoding="utf-8")
+    (tmp_path / "poetry.toml").write_text(poetry_toml, encoding="utf-8")
+    git("add", "poetry.lock", "poetry.toml", cwd=tmp_path)
+    git("commit", "-q", "-m", "lock", cwd=tmp_path)
+    (tmp_path / "poetry.lock").write_text(_poetry_lock_2_1(POETRY_SDIST, POETRY_BOTH, POETRY_ADDED), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    assert main(["HEAD:poetry.lock", "poetry.lock", *TARGET]) == 0
+    assert capsys.readouterr().out.splitlines() == ["Nothing got worse."]
+
+
+@needs_git
+def test_diff_git_ref_with_no_poetry_toml_has_no_settings(fake_pypi, tmp_path, monkeypatch, capsys):
+    # No poetry.toml at the ref means no settings there, as on disk: adding one that forbids builds is a change.
+    git("init", "-q", cwd=tmp_path)
+    (tmp_path / "poetry.lock").write_text(_poetry_lock_2_1(POETRY_SDIST), encoding="utf-8")
+    git("add", "poetry.lock", cwd=tmp_path)
+    git("commit", "-q", "-m", "lock", cwd=tmp_path)
+    (tmp_path / "poetry.toml").write_text('[installer]\nonly-binary = [":all:"]\n', encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    assert main(["HEAD:poetry.lock", "poetry.lock", *TARGET]) == 1
+    assert "nowheels" in capsys.readouterr().out
+
+
+@needs_git
+def test_diff_git_ref_brings_poetry_toml_along_for_a_poetry_lock_only(tmp_path, monkeypatch):
+    from wheelgap.diff import read_git_ref
+
+    git("init", "-q", cwd=tmp_path)
+    for name in ("poetry.lock", "uv.lock", "poetry.toml"):
+        (tmp_path / name).write_text("", encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "poetry.lock").write_text("", encoding="utf-8")
+    (tmp_path / "sub" / "poetry.toml").write_text("# sub\n", encoding="utf-8")
+    git("add", "-A", cwd=tmp_path)
+    git("commit", "-q", "-m", "files", cwd=tmp_path)
+    monkeypatch.chdir(tmp_path)
+    into = tmp_path / "into"
+    into.mkdir()
+    assert (Path(read_git_ref("HEAD", "poetry.lock", into)).parent / "poetry.toml").is_file()
+    assert not (Path(read_git_ref("HEAD", "uv.lock", into)).parent / "poetry.toml").exists()
+    nested = Path(read_git_ref("HEAD", "sub/poetry.lock", into)).parent / "poetry.toml"
+    assert nested.read_text(encoding="utf-8") == "# sub\n"
 
 
 def test_diff_reports_origins_only_for_worsened_targets():
@@ -1904,7 +2003,7 @@ def test_diff_python_version_bump_json(fake_pypi, tmp_path, monkeypatch, capsys)
     assert main(["HEAD:requirements.txt", "requirements.txt", "-t", "linux-x86_64", "--json"]) == 1
     data = json.loads(capsys.readouterr().out)
     assert data["interpreter"] == {
-        "old": {"pythons": ["3.13"], "from": ".python-version"},
+        "old": {"pythons": ["3.13"], "python_patches": {"3.13": "3.13.5"}, "from": ".python-version"},
         "new": {"pythons": ["3.14"], "from": ".python-version"},
     }
     assert [t["python"] for t in data["targets"]] == ["3.14"]

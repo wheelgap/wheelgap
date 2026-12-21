@@ -6,6 +6,14 @@ Pyodide, iOS and Android), and to suggest the release or gap wheel that fixes ea
 fails with "Failed building wheel for", when you move to ARM, Alpine or a new Python, or when you ask whether your
 dependencies will install somewhere.
 
+The plugin also warns before straightforward dependency installs when a package lacks wheels on the project's
+configured or discoverable targets. This advisory Bash hook needs Python 3.11 or later as `python3` and uv,
+shares a 20-second limit for target discovery and the wheel check, and never blocks the install.
+
+The separate post-change hook compares tracked lockfiles and pinned requirements with HEAD after Bash calls and dependency edits, with a shared
+20-second budget and non-blocking gap advice. It skips ambiguous/private inputs; set `WHEELGAP_POST_TOOL_USE=0`
+to opt out. See [agent documentation](https://wheelgap.github.io/wheelgap/agents/) for scope and limitations.
+
 ## What it runs and fetches
 
 - It runs `uvx wheelgap@latest` (the [wheelgap](https://pypi.org/project/wheelgap/) package from PyPI, MIT licensed),
@@ -24,5 +32,6 @@ dependencies will install somewhere.
   wheelgap.github.io.
 - A `pyodide-lock` given as an https URL is downloaded from that URL.
 
-It keeps no data beyond a local cache of what it looked up, in your user cache folder (`--clear-cache` empties it).
+It keeps a local lookup cache (`--clear-cache` empties it) and the post-change hook's per-session fingerprints
+and reported gap identities in `~/.cache/wheelgap/post-tool-use/`. No lockfile contents are stored by the hook.
 Docs: https://wheelgap.github.io/wheelgap/

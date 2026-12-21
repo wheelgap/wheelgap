@@ -9,6 +9,7 @@ wheelgap                          # the current directory: its lockfile, or what
 wheelgap uv.lock                  # one file
 wheelgap services/api services/worker   # the same for each directory
 wheelgap psycopg2 numpy==2.3.4    # package names, with or without a version
+wheelgap gh:ray-project/ray -p 3.15   # a public GitHub repository, without cloning it (after 0.19.0)
 ```
 
 | input | read without network? | dependency path in `--explain` |
@@ -170,8 +171,11 @@ the lock.
 
 **Python versions outside `requires-python`:** uv only keeps the wheels that can serve the lock's `requires-python`.
 If it leaves out a Python you check (say `==3.13.*`, checked with `-p 3.14t`), wheelgap also looks the lock's PyPI
-packages up on the index, keeps the locked files if a lookup fails, and prints a note. `--offline` skips that
-lookup, with a note that those Pythons may show false gaps.
+packages up on the index, keeps the locked files if a lookup fails, and prints a note. uv also simplifies away
+dependency markers that can't change inside `requires-python`: for such a Python, wheelgap reads each parent's own
+`Requires-Dist` from PyPI and leaves out a package no parent would install there, naming it in a note. A parent it
+can't read keeps its child in the check. `--offline` skips both lookups, with a note that those Pythons may show false
+gaps.
 
 **Dependency selection:** with no selection flags, every project extra and dependency group counts. To match what a
 deployment installs:
@@ -283,6 +287,20 @@ another index (a `legacy` source) keeps its locked files and isn't looked up on 
 (old locks that record only hashes, or `files = []`, which Poetry writes when the source gave it no hashes) is looked
 up on the index, since Poetry then installs the best file the index has; such a package from another index is skipped
 as `private index`.
+
+**Build settings:** `installer.only-binary` and `installer.no-binary` in the `poetry.toml` beside the lock (where
+`poetry config --local` writes) are applied to the packages from an index, as Poetry 2.2.0 and later read them: a
+package `only-binary` covers (`:all:`, or its name) is `missing` where it has no wheel, and one `no-binary` covers
+never takes a wheel, but a name in one list wins over the other's `:all:`. A string value is read as Poetry reads it
+(comma-separated names, `true` for `:all:`); in a list, Poetry matches only names written in canonical form, as
+`poetry config` writes them, and so does wheelgap. Odd values are read as Poetry 2.5.3 reads them too: a list item
+that isn't a string (`[1]`) names no package, and a table is read by its keys. A `poetry.toml` that can't be read, or a
+value Poetry would fail on (`true`, a number, a list or table inside a list), is an error.
+`POETRY_INSTALLER_ONLY_BINARY`, `POETRY_INSTALLER_NO_BINARY` and Poetry's global config aren't read, and a
+note on stderr says so whenever the file sets either key; it also says that Poetry 1.x ignores `only-binary` when the
+file sets it, and when an answer depends on Poetry 2.2.0, since 2.0 and 2.1 refuse both files of a package named in one
+list while the other is `:all:`. [`wheelgap diff`](diff.md#git-refs) reads the `poetry.toml` beside a `REF:poetry.lock`
+at that ref, so both sides are checked with their own settings.
 
 **Lock versions before 2.1** (all of Poetry 1.x) record markers only on dependency edges, so wheelgap walks the
 dependency graph from the packages nothing depends on and from the dependencies declared in the `pyproject.toml`
@@ -504,7 +522,9 @@ Listing only the sdist's hash gives `source`, as pip and uv build it then; listi
 `missing`. If no file of the release has a listed hash, the package is `unknown` (`none of the hashes in
 requirements.txt matches a file of NAME VERSION`), as pip refuses the download. `--explain` names each wheel left
 out: `its hash isn't listed in requirements.txt`. As pip does, a file the index gives no `sha256` for (some mirrors
-behind `WHEELGAP_INDEX_URL`) isn't left out, since pip checks it after the download. A requirement whose hashes are
+behind `WHEELGAP_INDEX_URL`) isn't left out, since pip checks it after the download. For a range, pip filters the
+files of every release the range allows by `--hash`, so an older release with a listed hash (or a file with no
+`sha256`) that fits a target makes it `unknown` rather than `missing`, on PyPI's JSON API and on a simple index alike. A requirement whose hashes are
 all `sha384` or `sha512` is `unknown` (`requirements.txt:3 lists sha512 hashes for NAME, which wheelgap can't match`):
 PyPI gives no such digest, and pip checks them against the file it picks, so wheelgap can't tell which file pip
 accepts. Beside `sha256` ones they count per target: where a file with a listed `sha256` fits, pip installs one of
@@ -721,8 +741,11 @@ them is passed over. That holds for ranges, unpinned requirements and exact `==`
 unknown, since uv won't install it. `exclude-newer-package` gives each package it names its own cutoff (a
 timestamp, a date or a duration), or none with `false`.
 
-A cutoff is an RFC 3339 timestamp with an explicit offset (for example `"2025-01-01T00:00:00Z"`), or a `"YYYY-MM-DD"`
-date, which includes that whole day in the local time zone, as uv does. It can also be a duration,
+A cutoff is a timestamp with an offset (for example `"2025-01-01T00:00:00Z"`), in any form uv reads: a space or
+lowercase `t` for the `T`, the time cut short after the hour or minute, the basic form `"20250101T000000Z"`, a comma
+for the fraction, an offset written `+05`, `+0530`, `+05:30` or with seconds. A leap second is read as `:59`, as uv
+does. A cutoff can also be a date, `"YYYY-MM-DD"` or `"YYYYMMDD"`, which includes that whole day in the local time
+zone, as uv does; uv reads a timestamp with no offset (`"2025-01-01T12:00"`) the same way, keeping only its date. It can also be a duration,
 uv's [dependency cooldown](https://docs.astral.sh/uv/concepts/resolution/#dependency-cooldowns): `"3 days"`,
 `"1 week"`, `"24 hours"`, `"P3D"`, `"PT24H"`. uv counts a duration back from the current time whenever it resolves,
 and wheelgap counts it back from the time of the run, so the answer is what `uv lock` would pick now and can change
@@ -738,8 +761,9 @@ Durations are read exactly as uv reads them:
 - a file uploaded at the cutoff itself is left out, compared in whole milliseconds.
 
 `exclude-newer = false` means no cutoff. Any other value is an input error that names the file: a duration uv
-refuses (`"1 month"`, `"3 dayz"`, `"1.5 days"`), a date or timestamp written another way (`"20250101"`,
-`"2025-01-01T00:00:00"` without an offset), and uv's table form (`{ timestamp = ..., span = ... }`), which wheelgap
+refuses (`"1 month"`, `"3 dayz"`, `"1.5 days"`), a timestamp uv refuses (a fraction without seconds, colons in
+only part of the time, anything after 9999-12-30T22:00:00Z) or one written in a form wheelgap doesn't read (with a
+`[time zone]` annotation), and uv's table form (`{ timestamp = ..., span = ... }`), which wheelgap
 doesn't read. uv itself warns about a value it can't read and then ignores the file's settings; wheelgap stops, since
 the project meant to set a cutoff.
 
@@ -753,10 +777,66 @@ own, uv uses the settings in the nearest folder above that has them; wheelgap do
 doesn't read user settings, `UV_EXCLUDE_NEWER` or uv's command-line options. It prints a note when a folder above or
 `UV_EXCLUDE_NEWER` sets a cutoff. Lockfiles (`uv.lock`, `script.py.lock`) already record the files uv resolved, so no cutoff is applied to
 them. For requirements files, `uv pip` applies the cutoff from `[tool.uv]` or a `uv.toml`, but wheelgap doesn't (and
-doesn't read `[tool.uv.pip]` `exclude-newer` either): their packages are checked at the newest matching release.
+doesn't read `[tool.uv.pip]` `exclude-newer` either): their packages are checked at the newest matching release. A
+Dockerfile's `uv pip install --exclude-newer` is read: see [`--dockerfile-inputs`](cli.md#dockerfile-inputs).
 
 A file without a valid PyPI `upload_time_iso_8601` makes its package unknown rather than being assumed old enough.
 wheelgap reads upload times only from PyPI's JSON API, so under `--index-url` a package with a cutoff is unknown.
+
+## A GitHub repository
+
+**After 0.19.0.** `gh:OWNER/NAME` checks a public GitHub repository without cloning it, and `gh:OWNER/NAME@REF` the
+branch, tag or commit `REF`:
+
+```bash
+wheelgap gh:ray-project/ray -p 3.15
+wheelgap gh:OWNER/NAME@COMMIT -p 3.15 -t linux-x86_64,macos-arm64
+```
+
+wheelgap asks GitHub which commit the ref names (the default branch when there's no `@REF`), lists the repository's
+root at that commit, and downloads the files [`wheelgap DIR`](#which-file-is-read) reads there into a fresh temporary
+folder: the lockfiles, `pyproject.toml`, the requirements files `wheelgap DIR` reads under other names (with those in
+`requirements/`), and `uv.toml`, `pdm.toml`, `.python-version`, `setup.py` and `setup.cfg` beside them. It then
+checks that folder exactly as `wheelgap DIR` checks a checkout, and removes it. The
+[repo checker](https://wheelgap.github.io/tracker/check/) picks a repository's file by `wheelgap DIR`'s rules too.
+The Pythons and platforms come from `-p` and `-t`, else from the repository's `[tool.wheelgap]`, else from its own
+`.python-version` and `[tool.uv] required-environments`, else from the Pythons and targets its GitHub Actions workflows
+name (`.github/workflows/*.yml` and `*.yaml`, read as `--suggest-targets` reads them), else from the defaults. Reading
+the workflows is what the [repo checker](https://wheelgap.github.io/tracker/check/) does, so both answer for the same
+repo the same way. A note on stderr names the workflow files the values came from; when a job or a line in them can't
+be read for sure (a `runs-on: ${{ matrix.os }}` expression, a `pypy-3.11` matrix entry), a note says which one, so the
+values it would add aren't silently missing, and the note says the set is the CI's as far as it could be read. A
+workflow file that didn't download, or one past the 20-file cap, is a note too, and the values read from the others
+are said to be the CI's as far as it could be read; when none could be read at all, the check goes on with the flags and
+the defaults. `--json` records where each axis came from under `targets_from`, in the shape the MCP `check_project`
+tool uses:
+
+```json
+"targets_from": {
+  "python": {"source": "CI", "values": ["3.14", "3.14t", "3.15"], "findings": [{"python": "3.15", "file": ".github/workflows/tests.yml", "line": 20, "from": "python-version: 3.15 (matrix.python, line 31)"}]},
+  "targets": {"source": "pyproject.toml [tool.uv] required-environments", "values": ["win-arm64"]}
+}
+```
+
+The commit the files were read at is named too, and `--json` has it under `github`:
+
+```json
+"github": {"repo": "OWNER/NAME", "ref": "main", "commit": "2812c0c25701604a52158dd5e278ad3b21bbf1dd", "files": ["pyproject.toml", "uv.lock"]}
+```
+
+- It sends no token, so only public repositories can be read. That's 3 or 4 requests to GitHub's API per check
+  (the repository, the commit, the root's file list, and `requirements/` when there is one), plus two more file lists
+  and one request per file in `.github/workflows/` (at most 20 files) when the repository has workflows; the files
+  come from `raw.githubusercontent.com`. All of it is against GitHub's limit of 60 requests an hour without a token.
+- A workflow file that can't be read is a note, not an error: the check goes on with what `-p`, `-t` and
+  `[tool.wheelgap]` say, and a repository whose CI names no Python or platform is checked the same way.
+- The files are data: nothing in them runs. What the root alone can't answer for sure exits 2 with a message, never a
+  pass: no input at the root (one only a subfolder has), a file with nothing to check, a requirements file that
+  includes a file that wasn't downloaded (from another folder) or one outside the repository, a symlink, and a
+  `[tool.wheelgap]` that sets `index-url` or `pyodide-lock`. Clone the repository to check those.
+- It's checked on its own: no other input, and not with `--offline`, `--dist`, `--dockerfile`, `--from-log`,
+  `--suggest-targets`, `--list-targets` or `--write`.
+- A file or folder here named like it (`gh:acme`) is still read as that file or folder.
 
 ## Package names
 

@@ -1,0 +1,41 @@
+[project]
+name = "poetry-plugin-wheelgap"
+version = "0.1.0"
+description = "A Poetry plugin that adds `poetry wheelgap`: check poetry.lock for packages with no wheel for your platforms."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Patrick Ballard" }]
+requires-python = ">=3.11"
+dependencies = ["poetry>=2,<3", "wheelgap>=0.19"]
+keywords = ["poetry", "poetry-plugin", "wheels", "lockfile", "wheelgap"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Environment :: Plugins",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Build Tools",
+]
+
+[project.urls]
+Homepage = "https://github.com/wheelgap/wheelgap/tree/main/integrations/poetry"
+Documentation = "https://wheelgap.github.io/wheelgap/"
+Issues = "https://github.com/wheelgap/wheelgap/issues"
+
+[project.entry-points."poetry.application.plugin"]
+wheelgap = "poetry_plugin_wheelgap.plugin:WheelgapPlugin"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+# Tests run against this checkout's wheelgap, not the release on PyPI.
+[tool.uv.sources]
+wheelgap = { path = "../..", editable = true }
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

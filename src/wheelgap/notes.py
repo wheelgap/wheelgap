@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from . import cache, origin, pypi
@@ -38,6 +39,7 @@ from .sources import Package, Source
 from .targets import Target
 
 TRACKER = "https://wheelgap.github.io/tracker/data/packages"
+TRACKER_PAGE = "https://wheelgap.github.io/tracker/p"  # a package's page: <TRACKER_PAGE>/<canonical name>/
 SCHEMA = 1  # of the tracker's package files: it goes up if a field changes meaning or goes away
 TIMEOUT = 10.0  # seconds, for each request (one attempt, no retries)
 DEADLINE = 15.0  # seconds, for all the lookups of a run
@@ -412,7 +414,9 @@ def may_send(pkg: Package, source: Source, private: Collection[str] = frozenset(
     """Whether the package's name may go to the tracker: origin.known_pypi (the rule --conda-forge uses too), with
     one narrowing. known_pypi trusts a pypi.org registry from any lock, but notes take it only from uv.lock and
     pylock.toml; from another lock (a poetry.lock legacy source of pypi.org, say), only the found-on-pypi.org route
-    counts, which those locks never satisfy. The caller has already ruled out another index (origin.other_index).
+    counts, which those locks never satisfy. A pdm.lock entry whose files are all on PyPI's file host
+    (Package.pypi_files) records no registry, so it counts as known_pypi says. The caller has already ruled out
+    another index (origin.other_index).
     `private`: the names another input of the run places elsewhere (origin.private_names), which never go."""
     if not origin.known_pypi(pkg, source, private=private):
         return False
@@ -422,6 +426,40 @@ def may_send(pkg: Package, source: Source, private: Collection[str] = frozenset(
 
 
 _CONNECTION = (urllib.error.URLError, OSError, http.client.HTTPException)  # HTTPError is handled before these
+
+
+def load_packages(*, read_cache: bool = True, write_cache: bool = True) -> frozenset[str]:
+    """The canonical names the tracker has a page for, from its data/packages.json (`{"schema": 1, "packages":
+    {name: version}, ...}`, pypi.fetch_tracker_packages), cached for 24 hours. Empty when the list can't be read
+    (unreachable, not JSON, over the cap, another shape), so the report shows no link rather than a 404."""
+    if read_cache and (cached := cache.load_tracker_packages(pypi.TRACKER_PACKAGES_URL)) is not None:
+        return frozenset(cached)
+    try:
+        doc = pypi.fetch_tracker_packages()
+    except Exception:  # the links are extra: no failure (cut-off gzip, the deadline, odd JSON) may stop the check
+        return frozenset()
+    packages = doc.get("packages") if isinstance(doc, dict) and doc.get("schema") == SCHEMA else None
+    if not isinstance(packages, dict):
+        return frozenset()
+    names: list[str] = sorted({canonicalize_name(name) for name in packages if isinstance(name, str) and name.strip()})
+    if write_cache and names:
+        cache.save_tracker_packages(pypi.TRACKER_PACKAGES_URL, names)
+    return frozenset(names)
+
+
+def tracker_url(
+    pkg: Package,
+    source: Source | None,
+    tracked: Collection[str],
+    private: Collection[str] = frozenset(),
+) -> str | None:
+    """The tracker page of `pkg` when it is positively PyPI's (origin.known_pypi, so no private name is ever shown in a
+    public URL) and `tracked` (load_packages) lists it, else None."""
+    if source is None or not origin.known_pypi(pkg, source, private=private):
+        return None
+    if pkg.key not in tracked:
+        return None
+    return f"{TRACKER_PAGE}/{pkg.key}/"
 
 
 TIMED_OUT, UNREACHABLE = "timed out", "unreachable"

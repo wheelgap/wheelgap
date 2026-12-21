@@ -1,4 +1,17 @@
+---
+description: Is your project ready for Python 3.15? Why pip install fails on a new Python, and one command that finds every package with no wheel for Python 3.15.
+---
+
 # Is my project ready for Python 3.15?
+
+Installs usually break on a new Python because a package you depend on has no
+wheel that works there yet: no `cp315` wheel, and no pure-Python or
+stable-ABI (`abi3`) one to fall back on. pip and uv then build it from the
+source distribution on your machine, which needs a compiler (and a Rust
+toolchain for Rust extensions) and the library's headers, and on a brand-new
+Python often fails anyway until the package itself is updated for it. That's
+pip's "Failed building wheel". If there's no source distribution at all, or
+every release caps `Requires-Python` below 3.15, the install fails outright.
 
 One command answers the question for your own lockfile, at the platforms you
 actually ship:
@@ -11,6 +24,12 @@ Point it at a `uv.lock`, `requirements.txt`, `pyproject.toml` or another
 [supported input](inputs.md). `-p 3.15` sets the Python version, `-t` lists the
 platforms, and `--fix` explains how to close each gap. It never edits your
 files.
+
+No lockfile to hand? The [checker](https://wheelgap.github.io/tracker/check/?py=3.15)
+runs the same check on a public GitHub repo in your browser, with Python 3.15
+already selected. To see how well-known projects are doing, the
+[Python 3.15 projects page](https://wheelgap.github.io/tracker/python-3.15/)
+lists them with the date they were last checked.
 
 ## A real result
 
@@ -86,7 +105,9 @@ unofficial index of wheels built from PyPI sdists, clearly not from the
 package maintainers. Use it only where you cannot upgrade, and read
 [Installing from the gap wheel index](recipes.md#installing-from-the-gap-wheel-index)
 before adding it. The package's own issue tracker is the right place to ask
-for an official wheel.
+for an official wheel: search it for "3.15" first, since there is often an
+issue already, and a thumbs-up there tells the maintainers more people are
+waiting.
 
 ## Next
 

@@ -50,8 +50,9 @@ from packaging.version import InvalidVersion, Version
 
 from . import __version__, cache
 from ._download_pool import DownloadPool
-from .cutoff import UploadTimeError, before_cutoff, describe
+from .cutoff import UploadTimeError, before_cutoff, describe, zone_dependent
 from .sources import Package, SourceError, uv_ignores_python_rejection
+from .targets import python_check_version
 
 DEFAULT_INDEX = "https://pypi.org/pypi"
 _clock = time.monotonic  # deadlines are _clock() values; tests replace it
@@ -300,6 +301,93 @@ def fetch_gap_wheels(timeout: float = 10.0) -> dict:
     """--fix: the whole gap wheel list, in one request that names no package. Tried twice, and capped at
     GAP_WHEELS_MAX_BYTES; the caller checks every entry (gapwheels.parse)."""
     return fetch_json(GAP_WHEELS_URL, timeout=timeout, attempts=2, max_bytes=GAP_WHEELS_MAX_BYTES)
+
+
+# --fix: where each missing wheel stands upstream, from the coverage tracker (see upstream.py, #1030).
+UPSTREAM_STATUS_URL = "https://wheelgap.github.io/tracker/data/upstream-status.json"
+UPSTREAM_STATUS_MAX_BYTES = 8 * 1024 * 1024
+
+
+def fetch_upstream_status(timeout: float = 3.0) -> dict:
+    """--fix: the whole upstream status feed, in one request that names no package. Tried once (it only adds a hint
+    line), capped at UPSTREAM_STATUS_MAX_BYTES, and cut off after `timeout` seconds in all (name resolution and a
+    server that trickles bytes included); the caller checks every entry (upstream.parse)."""
+    return fetch_json(
+        UPSTREAM_STATUS_URL,
+        timeout=timeout,
+        attempts=1,
+        max_bytes=UPSTREAM_STATUS_MAX_BYTES,
+        deadline=_clock() + timeout,
+    )
+
+
+# The coverage tracker's list of the packages it has a page for, for the report's links to those pages (see
+# notes.load_packages). About 130 KB for its 5,000 packages.
+TRACKER_PACKAGES_URL = "https://wheelgap.github.io/tracker/data/packages.json"
+TRACKER_PACKAGES_MAX_BYTES = 1024 * 1024
+
+
+def fetch_tracker_packages(timeout: float = 5.0) -> dict:
+    """The tracker's whole package list, in one request that names no package. Tried once (the links are extra),
+    capped at TRACKER_PACKAGES_MAX_BYTES, and cut off after `timeout` seconds in all (name resolution and a server that
+    trickles bytes included); the caller checks its shape."""
+    return fetch_json(
+        TRACKER_PACKAGES_URL,
+        timeout=timeout,
+        attempts=1,
+        max_bytes=TRACKER_PACKAGES_MAX_BYTES,
+        deadline=_clock() + timeout,
+    )
+
+
+# --dockerfile-inputs (#958): the root listing of a PyTorch index a Dockerfile's --extra-index-url names, which says
+# which project names it serves. A few kilobytes of anchors; anything far larger isn't one.
+PYTORCH_HOST = "download.pytorch.org"
+PYTORCH_LISTING_MAX_BYTES = 256 * 1024
+
+
+def fetch_pytorch_listing(index: str, timeout: float = 10.0, deadline: float | None = None) -> str:
+    """The root listing (`{index}/`) of the PyTorch index URL a Dockerfile names, in one request that names no
+    package. Only for an https URL on download.pytorch.org (ValueError otherwise); tried once, and capped at
+    PYTORCH_LISTING_MAX_BYTES. pytorch.py checks the page is a listing."""
+    parts = urlparse(index)
+    if parts.scheme.lower() != "https" or parts.hostname != PYTORCH_HOST or parts.username or parts.port:
+        raise ValueError(f"not a {PYTORCH_HOST} index")
+    return fetch_text(
+        f"{index.rstrip('/')}/", PYTORCH_LISTING_MAX_BYTES, timeout=timeout, attempts=1, deadline=deadline
+    )
+
+
+# gh:OWNER/NAME (#966): a public GitHub repository, read without a token. GitHub's REST API answers for the repository,
+# the commit a ref names and the root's file list (a few requests against the unauthenticated limit of 60 an hour), and
+# raw.githubusercontent.com serves the files themselves at that commit. No Authorization header is ever sent.
+GITHUB_API = "https://api.github.com"
+GITHUB_RAW = "https://raw.githubusercontent.com"
+GITHUB_JSON_MAX_BYTES = 4 * 1024 * 1024  # a root listing is a few kilobytes
+GITHUB_FILE_MAX_BYTES = 16 * 1024 * 1024  # one file
+
+
+def fetch_github_json(path: str, timeout: float = 20.0) -> object:
+    """GET `{GITHUB_API}{path}` (path starts with /repos/), without a token. Tried twice and capped."""
+    return fetch_json(f"{GITHUB_API}{path}", timeout=timeout, attempts=2, max_bytes=GITHUB_JSON_MAX_BYTES)
+
+
+def fetch_github_commit(repo: str, ref: str, timeout: float = 20.0) -> str:
+    """The commit a branch, tag or commit SHA names in `repo` (OWNER/NAME), as GitHub answers it: the commits API with
+    its sha media type, whose answer is only the commit's SHA (the caller checks it's 40 hex digits)."""
+    url = f"{GITHUB_API}/repos/{repo}/commits/{quote(ref, safe='/')}"
+    headers = {"User-Agent": f"wheelgap/{__version__}", "Accept": "application/vnd.github.sha"}
+    body = _request(urllib.request.Request(url, headers=headers), timeout, 2, lambda resp: _read_capped(resp, 1024))
+    return body.decode("ascii", "replace").strip()
+
+
+def fetch_github_file(repo: str, commit: str, path: str, timeout: float = 30.0) -> bytes:
+    """One file of `repo` at `commit`, byte for byte, from raw.githubusercontent.com. Tried twice, and capped at
+    GITHUB_FILE_MAX_BYTES (ResponseTooLarge)."""
+    url = f"{GITHUB_RAW}/{repo}/{commit}/{quote(path)}"
+    headers = {"User-Agent": f"wheelgap/{__version__}", "Accept-Encoding": "gzip"}
+    req = urllib.request.Request(url, headers=headers)
+    return _request(req, timeout, 2, lambda resp: _read_capped(resp, GITHUB_FILE_MAX_BYTES))
 
 
 def _plain(url: str) -> bool:
@@ -574,6 +662,7 @@ _SETUP_DYNAMIC = re.compile(
 # Build hooks Hatch and PDM run from the sdist's root, and hatch.toml's build hooks, which may compile.
 _ROOT_HOOKS = frozenset({"hatch_build.py", "pdm_build.py", "hatch.toml"})
 _sdist_pure: ContextVar[list[bool | None] | None] = ContextVar("_sdist_pure", default=None)
+_sdist_fortran: ContextVar[list[bool] | None] = ContextVar("_sdist_fortran", default=None)
 _HEADER_TYPES = (tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK, tarfile.XHDTYPE, tarfile.XGLTYPE, b"X")
 _MEMBER_TYPES = (
     *(tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.CONTTYPE, tarfile.DIRTYPE),
@@ -681,6 +770,23 @@ def _fold_name(part: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFD", part.casefold()) if unicodedata.category(c) != "Cf")
 
 
+# Root build files that may prove a Fortran compiler, by lower-cased name.
+_ROOT_BUILD_FILES = {"meson.build": "meson.build", "cmakelists.txt": "CMakeLists.txt"}
+
+
+def _keep_root_file(
+    tar: tarfile.TarFile, member: tarfile.TarInfo, rest: str, name: str, kept: dict[str, bytes | None]
+) -> None:
+    """Keep root file `name`'s content in `kept`, or None when it may not be what the build reads: not a plain file
+    named exactly so, bigger than SETUP_PY_MAX_BYTES, or a second copy with other content."""
+    if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or rest != name or member.size > SETUP_PY_MAX_BYTES:
+        kept[name] = None
+        return
+    f = tar.extractfile(member)
+    data = f.read() if f else b""
+    kept[name] = None if name in kept and kept[name] != data else data
+
+
 def _root_pyproject(stream: _Limited) -> bytes | None:
     """The pyproject.toml pip finds at the root of the unpacked sdist, read from an uncompressed tar stream, or None.
 
@@ -710,6 +816,7 @@ def _root_pyproject(stream: _Limited) -> bytes | None:
     found: bytes | None = None
     compiled = setup_uncertain = False
     setup_data: bytes | None = None
+    build_files: dict[str, bytes | None] = {}  # root meson.build and CMakeLists.txt (see _keep_root_file)
     with tarfile.open(fileobj=stream, mode="r|", tarinfo=_TarInfo, encoding="utf-8") as tar:  # type: ignore[call-overload]
         while (member := tar.next()) is not None:
             tar.members.clear()  # stream mode keeps every header otherwise
@@ -808,6 +915,8 @@ def _root_pyproject(stream: _Limited) -> bytes | None:
                             setup_uncertain = True
                         else:
                             setup_data = data
+                if (build_file := _ROOT_BUILD_FILES.get(path)) is not None:
+                    _keep_root_file(tar, member, rest, build_file, build_files)
             if path != "pyproject.toml":
                 continue
             if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or rest != "pyproject.toml":
@@ -834,6 +943,12 @@ def _root_pyproject(stream: _Limited) -> bytes | None:
             pure = None
     if (box := _sdist_pure.get()) is not None:
         box.append(pure)
+    meson, cmake = build_files.get("meson.build"), build_files.get("CMakeLists.txt")
+    needs_fortran = (meson is not None and _meson_needs_fortran(meson.decode("utf-8", "replace"))) or (
+        cmake is not None and _cmake_needs_fortran(cmake.decode("utf-8", "replace"))
+    )
+    if (fbox := _sdist_fortran.get()) is not None:
+        fbox.append(needs_fortran)
     return found
 
 
@@ -865,11 +980,351 @@ def _setup_py_pure(text: str) -> bool | None:
     return True
 
 
-def fetch_sdist_inspect(
+_MESON_KW = re.compile(r"^\s*([A-Za-z_]\w*)\s*:(.*)$", re.DOTALL)
+_MESON_FORTRAN_LITERAL = re.compile(r"""(?:'fortran'|"fortran")""", re.IGNORECASE)
+_CMAKE_PROJECT_NON_LANG_KW = frozenset({"version", "compat_version", "description", "homepage_url", "spdx_license"})
+
+
+def _meson_skip_string(text: str, i: int) -> int:
+    """Advance past a Meson string literal starting at `text[i]` (`'''...'''`, `'...'`, or `"..."`)."""
+    n = len(text)
+    if text.startswith("'''", i):
+        end = text.find("'''", i + 3)
+        return n if end == -1 else end + 3
+    quote = text[i]
+    i += 1
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == quote:
+            return i + 1
+        if ch == "\n":
+            return i
+        i += 1
+    return n
+
+
+def _meson_read_call_args(text: str, start: int) -> tuple[str | None, int]:
+    """Read balanced `(...)` arguments starting right after `(` in Meson, stripping `#` comments outside strings."""
+    n = len(text)
+    i = start
+    seg = start
+    depth = 1
+    chunks: list[str] = []
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"'):
+            i = _meson_skip_string(text, i)
+            continue
+        if ch == "#":
+            chunks.append(text[seg:i])
+            nl = text.find("\n", i + 1)
+            i = n if nl == -1 else nl
+            seg = i
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                chunks.append(text[seg:i])
+                return "".join(chunks), i + 1
+        i += 1
+    return None, n
+
+
+def _meson_calls(text: str) -> list[tuple[str, str]]:
+    """Top-level (outside `if`/`endif` blocks, strings, and comments) `project` / `add_languages` calls in Meson."""
+    n = len(text)
+    i = 0
+    paren_depth = 0
+    if_depth = 0
+    prev_non_ws = ""
+    calls: list[tuple[str, str]] = []
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"'):
+            i = _meson_skip_string(text, i)
+            prev_non_ws = ch
+            continue
+        if ch == "#":
+            nl = text.find("\n", i + 1)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch.isspace():
+            i += 1
+            continue
+        if ch in "([{":
+            paren_depth += 1
+            prev_non_ws = ch
+            i += 1
+            continue
+        if ch in ")]}":
+            paren_depth = max(0, paren_depth - 1)
+            prev_non_ws = ch
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            ident = text[i:j]
+            if paren_depth == 0 and prev_non_ws != ".":
+                if ident == "if":
+                    if_depth += 1
+                elif ident == "endif":
+                    if_depth = max(0, if_depth - 1)
+                elif if_depth == 0 and ident in ("project", "add_languages"):
+                    k = j
+                    while k < n and text[k] in " \t\r\n":
+                        k += 1
+                    if k < n and text[k] == "(":
+                        args, next_i = _meson_read_call_args(text, k + 1)
+                        if args is not None:
+                            calls.append((ident, args))
+                        i = next_i
+                        prev_non_ws = ")"
+                        continue
+            prev_non_ws = ident[-1]
+            i = j
+            continue
+        prev_non_ws = ch
+        i += 1
+    return calls
+
+
+def _split_top_level(args: str) -> list[str]:
+    """Split a Meson argument list on top-level commas, respecting quotes (`'''...'''`, `'...'`) and nested brackets."""
+    parts: list[str] = []
+    start = 0
+    depth = 0
+    i = 0
+    n = len(args)
+    while i < n:
+        ch = args[i]
+        if ch in ("'", '"'):
+            i = _meson_skip_string(args, i)
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            parts.append(args[start:i].strip())
+            start = i + 1
+        i += 1
+    tail = args[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _meson_arg_has_fortran(arg: str) -> bool:
+    """Whether a Meson positional language argument (string or list of strings) names `'fortran'`."""
+    s = arg.strip()
+    if _MESON_FORTRAN_LITERAL.fullmatch(s):
+        return True
+    if s.startswith("[") and s.endswith("]"):
+        return any(_MESON_FORTRAN_LITERAL.fullmatch(item.strip()) for item in _split_top_level(s[1:-1]))
+    return False
+
+
+def _meson_needs_fortran(text: str) -> bool:
+    """True only when a root meson.build proves Fortran is required via top-level `project(...)` or required
+    `add_languages(...)`."""
+    for name, args in _meson_calls(text):
+        if name == "project":
+            # Argument 0 is the project name; subsequent positional arguments are languages.
+            for arg in _split_top_level(args)[1:]:
+                if _MESON_KW.match(arg):
+                    continue
+                if _meson_arg_has_fortran(arg):
+                    return True
+        elif name == "add_languages":
+            has_fortran = False
+            required: str | None = None
+            for arg in _split_top_level(args):
+                if m := _MESON_KW.match(arg):
+                    if m.group(1) == "required":
+                        required = m.group(2).strip().lower()
+                elif _meson_arg_has_fortran(arg):
+                    has_fortran = True
+            if has_fortran and (required is None or required == "true"):
+                return True
+    return False
+
+
+def _cmake_bracket_end(text: str, i: int) -> int | None:
+    """If `text[i:]` starts a CMake bracket (`[=*[`), return the index right after its matching `]=*]`, else None."""
+    n = len(text)
+    if i >= n or text[i] != "[":
+        return None
+    j = i + 1
+    while j < n and text[j] == "=":
+        j += 1
+    if j >= n or text[j] != "[":
+        return None
+    closing = "]" + ("=" * (j - i - 1)) + "]"
+    end = text.find(closing, j + 1)
+    return n if end == -1 else end + len(closing)
+
+
+def _cmake_skip_quoted(text: str, i: int) -> int:
+    """Advance past a CMake double-quoted string starting at `text[i] == '"'` (multiline, respecting `\\` escapes)."""
+    n = len(text)
+    i += 1
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == '"':
+            return i + 1
+        i += 1
+    return n
+
+
+def _cmake_read_call_tokens(text: str, start: int) -> tuple[list[str] | None, int]:
+    """Read tokens inside a balanced CMake `(...)` call starting right after `(`, skipping comments."""
+    n = len(text)
+    i = start
+    depth = 1
+    tokens: list[str] = []
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "#":
+            bracket_end = _cmake_bracket_end(text, i + 1)
+            if bracket_end is not None:
+                i = bracket_end
+            else:
+                nl = text.find("\n", i + 1)
+                i = n if nl == -1 else nl + 1
+            continue
+        if ch == '"':
+            end = _cmake_skip_quoted(text, i)
+            if end <= n and end > i + 1 and text[end - 1] == '"':
+                tokens.append(text[i + 1 : end - 1])
+            else:
+                tokens.append(text[i + 1 : end])
+            i = end
+            continue
+        if ch == "[":
+            bracket_end = _cmake_bracket_end(text, i)
+            if bracket_end is not None:
+                tokens.append(text[i:bracket_end])
+                i = bracket_end
+                continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth == 0:
+                return tokens, i + 1
+            i += 1
+            continue
+        # Unquoted argument (`'` is not a string delimiter in CMake).
+        j = i
+        while j < n and not text[j].isspace() and text[j] not in '()"#':
+            if text[j] == "\\" and j + 1 < n:
+                j += 2
+                continue
+            j += 1
+        if j == i:
+            j = i + 1
+        tokens.append(text[i:j])
+        i = j
+    return None, n
+
+
+def _cmake_calls(text: str) -> list[tuple[str, list[str]]]:
+    """Top-level (outside `if`/`endif` blocks, strings, and comments) `project` / `enable_language` calls in CMake."""
+    n = len(text)
+    i = 0
+    if_depth = 0
+    calls: list[tuple[str, list[str]]] = []
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "#":
+            bracket_end = _cmake_bracket_end(text, i + 1)
+            if bracket_end is not None:
+                i = bracket_end
+            else:
+                nl = text.find("\n", i + 1)
+                i = n if nl == -1 else nl + 1
+            continue
+        if ch == '"':
+            i = _cmake_skip_quoted(text, i)
+            continue
+        if ch == "[":
+            bracket_end = _cmake_bracket_end(text, i)
+            if bracket_end is not None:
+                i = bracket_end
+                continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            cmd = text[i:j].lower()
+            k = j
+            while k < n and text[k] in " \t":
+                k += 1
+            if k < n and text[k] == "(":
+                tokens, next_i = _cmake_read_call_tokens(text, k + 1)
+                if tokens is not None:
+                    if cmd == "if":
+                        if_depth += 1
+                    elif cmd == "endif":
+                        if_depth = max(0, if_depth - 1)
+                    elif if_depth == 0 and cmd in ("project", "enable_language"):
+                        calls.append((cmd, tokens))
+                i = next_i
+                continue
+            i = j
+            continue
+        i += 1
+    return calls
+
+
+def _cmake_needs_fortran(text: str) -> bool:
+    """True only when a root CMakeLists.txt proves Fortran is required via top-level `project(...)` or non-OPTIONAL
+    `enable_language(...)`."""
+    for cmd, tokens in _cmake_calls(text):
+        if cmd == "project":
+            # Token 0 is the project name; languages follow (legacy form) before any keyword or after LANGUAGES.
+            in_languages = True
+            for tok in tokens[1:]:
+                low = tok.lower()
+                if low == "languages":
+                    in_languages = True
+                    continue
+                if low in _CMAKE_PROJECT_NON_LANG_KW:
+                    in_languages = False
+                    continue
+                if in_languages and low == "fortran":
+                    return True
+        elif cmd == "enable_language":
+            lowered = [tok.lower() for tok in tokens]
+            if "fortran" in lowered and "optional" not in lowered:
+                return True
+    return False
+
+
+def fetch_sdist_build(
     url: str, sha256: str | None = None, deadline: float | None = None, timeout: float = 10.0
-) -> tuple[dict | None, bool | None, bool]:
+) -> tuple[dict | None, bool | None, bool, bool]:
     """(parsed pyproject.toml at the root of the .tar.gz sdist or None, whether a clean tar pass saw no compiled-
-    language files or extension-building `setup.py` or None if uncertain, whether the download matched `sha256`).
+    language files or extension-building `setup.py` or None if uncertain, whether a root `meson.build` or
+    `CMakeLists.txt` proves a Fortran compiler is required, whether the download matched `sha256`).
 
     The whole sdist is streamed in memory, never to disk, and hashed to the end before any answer counts. Raises
     SdistRefused for no answer (see _root_pyproject, and the SDIST_MAX_* caps), SdistHashMismatch,
@@ -883,7 +1338,7 @@ def fetch_sdist_inspect(
     if deadline is not None:
         timeout = max(0.1, min(timeout, deadline - _clock()))
 
-    def read(resp) -> tuple[tuple[bytes | None, bool | None], bool]:
+    def read(resp) -> tuple[tuple[bytes | None, bool | None, bool], bool]:
         headers = getattr(resp, "headers", None)
         declared = headers.get("Content-Length", "") if headers is not None else ""
         if declared.isdigit() and int(declared) > SDIST_MAX_BYTES:
@@ -892,13 +1347,19 @@ def fetch_sdist_inspect(
         digest = hashlib.sha256()
         packed = _Limited(resp, SDIST_MAX_BYTES, deadline, digest)
         refused: SdistRefused | None = None
-        inspected: tuple[bytes | None, bool | None] = (None, None)
+        inspected: tuple[bytes | None, bool | None, bool] = (None, None, False)
         pure_box: list[bool | None] = []
+        fortran_box: list[bool] = []
         token = _sdist_pure.set(pure_box)
+        ftoken = _sdist_fortran.set(fortran_box)
         try:
             with gzip.GzipFile(fileobj=packed, mode="rb") as unpacked:  # type: ignore[call-overload]
                 raw = _root_pyproject(_Limited(unpacked, SDIST_MAX_UNPACKED, deadline))
-                inspected = (raw, pure_box[0] if pure_box else None)
+                inspected = (
+                    raw,
+                    pure_box[0] if pure_box else None,
+                    fortran_box[0] if fortran_box else False,
+                )
         except SdistRefused as e:
             refused = e
         except (tarfile.TarError, gzip.BadGzipFile, zlib.error) as e:
@@ -907,6 +1368,7 @@ def fetch_sdist_inspect(
             refused = SdistRefused(type(e).__name__)
         finally:
             _sdist_pure.reset(token)
+            _sdist_fortran.reset(ftoken)
         if sha256 is None:  # nothing to check the bytes against: an answer, but not one to keep
             if refused is not None:
                 raise refused
@@ -921,13 +1383,30 @@ def fetch_sdist_inspect(
         return inspected, True
 
     with _deadline_watch(deadline):
-        (raw, pure), verified = _request(req, timeout, 1, read)
+        (raw, pure, needs_fortran), verified = _request(req, timeout, 1, read)
     if raw is None:
-        return None, pure, verified
+        return None, pure, needs_fortran, verified
     try:  # as pip reads it: UTF-8 text with universal newlines
-        return tomllib.loads(raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")), pure, verified
+        return (
+            tomllib.loads(raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")),
+            pure,
+            needs_fortran,
+            verified,
+        )
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
         raise SdistRefused(f"invalid pyproject.toml ({type(e).__name__})", verified) from None
+
+
+def fetch_sdist_inspect(
+    url: str, sha256: str | None = None, deadline: float | None = None, timeout: float = 10.0
+) -> tuple[dict | None, bool | None, bool]:
+    """(parsed pyproject.toml at the root of the .tar.gz sdist or None, whether a clean tar pass saw no compiled-
+    language files or extension-building `setup.py` or None if uncertain, whether the download matched `sha256`).
+
+    See `fetch_sdist_build` for streaming caps, hash verification, and exceptions.
+    """
+    pyproject, pure, _, verified = fetch_sdist_build(url, sha256, deadline, timeout)
+    return pyproject, pure, verified
 
 
 def fetch_sdist_pyproject(
@@ -1046,7 +1525,24 @@ def fill_simple(
     except Exception as e:  # never put str(e) here: it can contain the URL
         pkg.error = f"lookup failed ({type(e).__name__})"
         return pkg
-    return _resolve_pythons(pkg, pythons, lambda p, py: _fill_simple_data(p, data, py), python)
+    return _resolve_pythons(
+        pkg,
+        pythons,
+        lambda p, py: _fill_simple_data(p, data, py),
+        python,
+        lambda py: _leaves_out(_latest_simple_files(data, pkg.key), py, "requires-python"),
+    )
+
+
+def _latest_simple_files(data: dict, key: str) -> list[dict]:
+    """The files of the release a bare name checks on a simple index: the newest final one not wholly yanked."""
+    try:
+        grouped = _group_by_version(data, key)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return []
+    live = {v: kept for v, es in grouped.items() if (kept := [e for e in es if not _is_yanked(e)])}
+    chosen = max(SpecifierSet("").filter(live), default=None)
+    return live[chosen] if chosen is not None else []
 
 
 def _fill_simple_data(pkg: Package, data: dict, python: str | None) -> Package:
@@ -1057,8 +1553,13 @@ def _fill_simple_data(pkg: Package, data: dict, python: str | None) -> Package:
             if not entries:
                 pkg.error = f"version {pkg.version} not on index"
                 return pkg
-            live_entries = [e for e in entries if _supports_python(e, python, "requires-python")]
-            rejected_entries = [e for e in entries if not _supports_python(e, python, "requires-python")]
+            # A pinned requirement's --hash filters its files too, as on the JSON path (and as pip does). The
+            # ranged branch below already calls _filter_hashes; a pin must not keep a wheel pip would refuse.
+            filtered = _filter_hashes(pkg, entries)
+            if filtered is None:
+                return pkg
+            live_entries = [e for e in filtered if _supports_python(e, python, "requires-python")]
+            rejected_entries = [e for e in filtered if not _supports_python(e, python, "requires-python")]
             pkg.files = [e["filename"] for e in live_entries]
             pkg.yanked = frozenset(e["filename"] for e in live_entries if _is_yanked(e))
             pkg.python_rejected_yanked = frozenset(e["filename"] for e in rejected_entries if _is_yanked(e))
@@ -1067,23 +1568,57 @@ def _fill_simple_data(pkg: Package, data: dict, python: str | None) -> Package:
             }
             return pkg
 
+        uv_pick = None
         if pkg.uv_resolution:
-            refusal = _uv_range_refusal(pkg, grouped, "requires-python", python)
+            refusal, uv_pick = _uv_range_pick(pkg, grouped, "requires-python", python)
             if refusal is not None:
                 pkg.error = refusal
                 return pkg
 
         # A range, or no pin: the newest matching release that isn't fully yanked. As in fill(), a range only
         # counts files whose Requires-Python admits `python`.
+        ranged = pkg.uv_resolution or pkg.spec or pkg.hashes or pkg.prereleases is not None
+
         def usable(e: dict) -> bool:
-            ranged = pkg.uv_resolution or pkg.spec or pkg.prereleases is not None
             return not _is_yanked(e) and (not ranged or _supports_python(e, python, "requires-python"))
 
         live = {v: kept for v, es in grouped.items() if (kept := [e for e in es if usable(e)])}
-        chosen = max(SpecifierSet(pkg.spec or "").filter(live, prereleases=pkg.prereleases), default=None)
+        spec = SpecifierSet(pkg.spec or "")
+        if pkg.hashes:
+            # As on the JSON path, rank releases with a listed hash ahead of all others.
+            # Filter the range first, so a matching hash outside the range doesn't exclude its releases.
+            allowed = {
+                v: es
+                for v, es in live.items()
+                if spec.contains(v, prereleases=True) and any(_sha256(e) in pkg.hashes for e in es)
+            }
+            live = allowed or live
+        chosen = max(spec.filter(live, prereleases=pkg.prereleases), default=None)
+        if not ranged and chosen is not None and python is not None:
+            # As on the JSON path: past a newest release whose every file leaves this Python out, pip takes the newest
+            # one that admits it, and with none it can't install the package (#1080).
+            if not any(_supports_python(e, python, "requires-python") for e in live[chosen]):
+                admits = {
+                    v: es for v, es in live.items() if any(_supports_python(e, python, "requires-python") for e in es)
+                }
+                chosen = max(spec.filter(admits, prereleases=pkg.prereleases), default=chosen)
+        if uv_pick is not None:  # uv's pick, which may be one pip refuses for its Requires-Python upper bound
+            chosen = Version(uv_pick[0])
         if chosen is None:
             final = " final" if pkg.prereleases is False else ""
-            if pkg.spec:
+            if (
+                pkg.spec
+                and not pkg.hashes
+                and (capped := _requires_python_only(grouped, pkg.spec, python, pkg.prereleases, "requires-python"))
+                is not None
+            ):
+                # Every release the constraint allows is left out only by its Requires-Python: say so, not
+                # "no release matches", which sends people to the wrong fix (#1077). The JSON path says it too;
+                # a --hash could leave a release out for another reason, so not with hashes.
+                pkg.error = (
+                    f"every release matching {pkg.spec} requires Python {capped}" + _MERGED_REFUSAL * pkg.merged_ranges
+                )
+            elif pkg.spec:
                 pkg.error = (
                     f"no{final} release matches {pkg.spec}"
                     + (f" for Python {python}" if python else "")
@@ -1095,17 +1630,31 @@ def _fill_simple_data(pkg: Package, data: dict, python: str | None) -> Package:
                 pkg.error = "not on index"
             return pkg
         pkg.version, pkg.version_from_index = str(chosen), True
-        pkg.files = [e["filename"] for e in live[chosen]]
+        filtered = _filter_hashes(pkg, uv_pick[1] if uv_pick is not None else live[chosen])
+        if filtered is None:
+            return pkg
+        if uv_pick is not None:
+            _set_uv_pick_files(pkg, filtered, python, "requires-python")
+        elif ranged:
+            pkg.files = [e["filename"] for e in filtered]
+        else:
+            # A bare name checks the newest release whatever its Requires-Python; pip still refuses a file of it
+            # that leaves the Python out, sdist included, as for a pin (#1080).
+            rejected = [e for e in filtered if not _supports_python(e, python, "requires-python")]
+            pkg.files = [e["filename"] for e in filtered if _supports_python(e, python, "requires-python")]
+            pkg.requires_python_rejected = {e["filename"]: f"requires Python {e['requires-python']}" for e in rejected}
+
         # The releases pip falls back to where the chosen one has no file for a target (#929): the others the range
         # allows, counting only files whose Requires-Python admits `python`, as pip does when it falls back. On a uv
         # line, by uv's Requires-Python rule (the upper bound ignored), and resolved per Python for a bare name too.
-        ranged = pkg.uv_resolution or pkg.spec or pkg.prereleases is not None  # else a bare name, resolved once
-
         def fallback(e: dict) -> bool:
-            if _is_yanked(e):
+            # A file the index gives no sha256 for isn't left out: pip checks it after the download (_filter_hashes).
+            if _is_yanked(e) or (pkg.hashes and _sha256(e) not in (None, *pkg.hashes)):
                 return False
             if not ranged:
-                return True
+                # Resolved for one Python, pip's Requires-Python filter applies (None: shared by several, see
+                # _resolve_pythons).
+                return _supports_python(e, python, "requires-python")
             if pkg.uv_resolution:
                 return _uv_takes_python(e, python, "requires-python")
             return _supports_python(e, python, "requires-python")
@@ -1115,12 +1664,8 @@ def _fill_simple_data(pkg: Package, data: dict, python: str | None) -> Package:
             for v, es in grouped.items()
             if v != chosen and (names := [e["filename"] for e in es if fallback(e)])
         }
-        keep_pre = _fallback_prereleases(pkg.spec or "", pkg.prereleases, pkg.uv_resolution)
-        pkg.older_files = (
-            []
-            if pkg.hashes
-            else [f for v in SpecifierSet(pkg.spec or "").filter(others, prereleases=keep_pre) for f in others[v]]
-        )
+        keep_pre = _fallback_prereleases(pkg.prereleases, pkg.uv_resolution)
+        pkg.older_files = [f for v in spec.filter(others, prereleases=keep_pre) for f in others[v]]
     except (ValueError, TypeError, KeyError, AttributeError):  # InvalidVersion is a ValueError
         pkg.error = "unexpected response from the index"
     return pkg
@@ -1142,7 +1687,7 @@ def _supports_python(entry: dict, python: str | None, key: str = "requires_pytho
     try:
         # A real interpreter is on a later patch release than x.y.0 (pip compares sys.version_info[:3]),
         # so `>=3.8.1` must admit 3.8 and `!=3.9.0` must admit 3.9: compare against a late patch.
-        return SpecifierSet(requires).contains(f"{python}.99")
+        return SpecifierSet(requires).contains(python_check_version(python))
     except InvalidSpecifier:
         return True
 
@@ -1211,41 +1756,44 @@ def _no_file_for_python(entries: list[dict], python: str | None, no_binary: bool
     return True
 
 
-def _uv_range_refusal(
+def _uv_range_pick(
     pkg: Package,
     releases: object,
     python_key: str,
     python: str | None = None,
-) -> str | None:
-    """Refuse uv ranges unless pip and uv agree on the selected release and files."""
+) -> tuple[str | None, tuple[str, list[dict]] | None]:
+    """(why a uv range can't be read, or None; the release uv picks and its live files uv takes, or None). uv's pick
+    follows uv where its Requires-Python rule differs from pip's (only the lower bound counts, #643): sktime>=0.1,<0.21
+    on Python 3.13 is 0.20.1, whose Requires-Python is <3.12, where pip would install 0.1.0. The files pip refuses are
+    in the second list too; the caller marks them (Package.requires_python_rejected, then pip_refuses). Neither: no
+    release matches, which the caller reports as for pip."""
     prefix = f"uv pip install: {pkg.name}{pkg.spec or ''}: "
     # Hash restrictions can change which release the installer selects.
     # Until uv's hash-constrained resolution is modeled, refuse the range
     # rather than checking a potentially different release.
     if pkg.hashes or pkg.other_hashes:
-        return prefix + "hash-constrained uv range resolution is unsupported: hashes may change the selected release"
+        return (
+            prefix + "hash-constrained uv range resolution is unsupported: hashes may change the selected release",
+            None,
+        )
 
     if not isinstance(releases, dict):
-        return prefix + "cannot check the range without a complete release list"
+        return prefix + "cannot check the range without a complete release list", None
 
     constraint = SpecifierSet(pkg.spec or "")
-
-    # An explicit pre-release constraint needs uv's separate pre-release
-    # selection policy, which this PR does not implement.
     for clause in constraint:
         try:
-            named = Version(clause.version.removesuffix(".*"))
+            Version(clause.version.removesuffix(".*"))
         except InvalidVersion:
-            return prefix + "unsupported version specifier"
-        if named.is_prerelease:
-            return prefix + "specifier explicitly names a pre-release"
+            return prefix + "unsupported version specifier", None
 
     pip_candidates: dict[Version, list[dict]] = {}
     uv_candidates: dict[Version, list[dict]] = {}
     # Requires-Python metadata uv's rule can't be applied to, by release: it only matters for a release at or above
-    # pip's pick, which uv could take instead.
+    # the lower of the two picks, which uv could take instead.
     metadata_problems: dict[Version, str] = {}
-    matching_prerelease = False
+    stable_in_range = False  # a final release the range allows has a live file, whatever its Requires-Python
+    texts: dict[Version, str] = {}  # each release as the index writes its version
 
     for text, entries in releases.items():
         try:
@@ -1257,17 +1805,16 @@ def _uv_range_refusal(
             continue
 
         try:
-            live = [entry for entry in _files(entries) if not _is_yanked(entry)]
+            files = _files(entries)
         except ValueError:
-            return prefix + "incomplete release metadata"
+            return prefix + "incomplete release metadata", None
+        # uv's exclude-newer leaves out each file uploaded at or after the cutoff, so a release can keep some, and one
+        # with none left isn't a candidate. A file of unknown age raises UploadTimeError, for the caller to report.
+        live = [entry for entry in before_cutoff(files, pkg.exclude_newer) if not _is_yanked(entry)]
 
         if not live:
             continue
-
-        # An unselected pre-release does not invalidate a stable selection.
-        if version.is_prerelease:
-            matching_prerelease = True
-            continue
+        stable_in_range = stable_in_range or not version.is_prerelease
 
         pip_files: list[dict] = []
         uv_files: list[dict] = []
@@ -1289,63 +1836,114 @@ def _uv_range_refusal(
             pip_candidates.setdefault(version, []).extend(pip_files)
         if uv_files:
             uv_candidates.setdefault(version, []).extend(uv_files)
+            texts.setdefault(version, str(text))
 
     pip_selected = max(
         constraint.filter(pip_candidates, prereleases=pkg.prereleases),
         default=None,
     )
-    for version in sorted(metadata_problems):
-        if pip_selected is None or version >= pip_selected:
-            return prefix + f"{metadata_problems[version]} for {version}"
+    if pkg.prereleases is not None and any(v.is_prerelease for v in uv_candidates):
+        # --pre, --all-releases or --only-final: uv doesn't read them from a requirements file.
+        return prefix + "a requirements file's pre-release option isn't read for uv", None
 
-    # uv passes over a release with no file this Python can install (only wheels for other Pythons) and takes the
-    # next one, so such a release above pip's pick doesn't make the picks differ. pip's own pick is left to the
-    # file check.
-    uv_choices = sorted(constraint.filter(uv_candidates, prereleases=pkg.prereleases), reverse=True)
-    while (
-        uv_choices
-        and uv_choices[0] != pip_selected
-        and _no_file_for_python(uv_candidates[uv_choices[0]], python, pkg.no_binary, pkg.only_binary)
+    def first_installable(choices: list[Version]) -> Version | None:
+        """The newest of `choices` uv can take: uv passes over a release with no file this Python can install (only
+        wheels for other Pythons) and takes the next one, so such a release above pip's pick doesn't make the picks
+        differ. pip's own pick is left to the file check."""
+        for version in sorted(choices, reverse=True):
+            if version == pip_selected or not _no_file_for_python(
+                uv_candidates[version], python, pkg.no_binary, pkg.only_binary
+            ):
+                return version
+        return None
+
+    # uv's default pre-release policy (if-necessary) is stable first: a pre-release only when the range allows no
+    # final release, whether or not the specifier names one. uv 0.13.10 installs Django 4.2.30 for
+    # Django>=4.2,<=5.0rc1 on Python 3.11, where pip installs 5.0rc1, and 5.0rc1 for Django>4.2.999,<5.0.1,!=5.0,
+    # as pip does. https://docs.astral.sh/uv/concepts/resolution/#pre-release-handling
+    uv_selected = first_installable([v for v in uv_candidates if not v.is_prerelease])
+    if (
+        stable_in_range
+        and any(v.is_prerelease for v in uv_candidates)
+        and (
+            uv_selected is None
+            or _no_file_for_python(uv_candidates[uv_selected], python, pkg.no_binary, pkg.only_binary)
+        )
     ):
-        uv_choices.pop(0)
-    uv_selected = uv_choices[0] if uv_choices else None
+        # A final release the range allows that uv can't take here (Requires-Python, or no file for this Python):
+        # whether uv then falls back to a pre-release isn't modelled.
+        return prefix + "a pre-release may be selected where a final release can't be installed", None
+    if uv_selected is None:
+        uv_selected = first_installable([v for v in uv_candidates if v.is_prerelease])
 
-    if pip_selected != uv_selected:
-        if uv_selected is not None:
-            pip_answer = (
-                f"pip would install {pip_selected}"
-                if pip_selected is not None
-                else "pip would find no matching release"
-            )
-            return (
-                prefix
-                + f"Requires-Python: uv may install {pkg.name} {uv_selected}, "
-                + f"whose Requires-Python leaves out {python}; {pip_answer}"
-            )
-        return prefix + (f"uv would find no matching release; pip would install {pip_selected}")
+    floor = min((v for v in (pip_selected, uv_selected) if v is not None), default=None)
+    for version in sorted(metadata_problems):
+        # A pre-release never counts while uv takes a final release.
+        if version.is_prerelease and uv_selected is not None and not uv_selected.is_prerelease:
+            continue
+        if floor is None or version >= floor:
+            return prefix + f"{metadata_problems[version]} for {version}", None
 
     if uv_selected is None:
-        if matching_prerelease:
-            return prefix + "a pre-release may be selected; uv pre-release resolution is unsupported"
-        return None
+        if pip_selected is not None:
+            return prefix + f"uv would find no matching release; pip would install {pip_selected}", None
+        return None, None
 
     # Missing metadata on a selected distribution prevents us from
     # establishing whether the index response is complete
     # Explicit None is permitted and represents no declared restriction.
     if any(python_key not in entry for entry in uv_candidates[uv_selected]):
-        return prefix + f"missing Requires-Python metadata for selected release {uv_selected}"
+        return prefix + f"missing Requires-Python metadata for selected release {uv_selected}", None
 
-    pip_names = {entry["filename"] for entry in pip_candidates[uv_selected]}
-    uv_names = {entry["filename"] for entry in uv_candidates[uv_selected]}
+    return None, (texts[uv_selected], uv_candidates[uv_selected])
 
-    if pip_names != uv_names:
-        return (
-            prefix
-            + f"Requires-Python: pip and uv select {uv_selected}, but "
-            + f"uv admits additional files for Python {python}"
-        )
 
-    return None
+def _cutoff_text(pkg: Package) -> str:
+    """Package.exclude_newer as a message gives it: for a date read in an unknown time zone, the span it can fall in."""
+    assert pkg.exclude_newer is not None
+    if pkg.exclude_newer_until is None:
+        return describe(pkg.exclude_newer)
+    return f"between {describe(pkg.exclude_newer)} and {describe(pkg.exclude_newer_until)}, by the build's time zone"
+
+
+def _check_zone_window(pkg: Package, data: dict, pinned: bool) -> None:
+    """UploadTimeError when a file of the pinned release, or of a release the range allows, was uploaded where a date
+    cutoff that depends on the time zone (Package.exclude_newer_until) may fall: uv may keep it or leave it out."""
+    assert pkg.exclude_newer is not None and pkg.exclude_newer_until is not None
+    releases = data.get("releases")
+    groups: list[object] = [data.get("urls", [])]
+    if not pinned and isinstance(releases, dict):
+        constraint = SpecifierSet(pkg.spec or "")
+        groups = []
+        for text, entries in releases.items():
+            try:
+                if constraint.contains(Version(str(text)), prereleases=True):
+                    groups.append(entries)
+            except InvalidVersion:
+                continue
+    for entries in groups:
+        try:
+            files = _files(entries)
+        except ValueError:
+            continue  # reported where the files are read
+        if found := zone_dependent(files, pkg.exclude_newer, pkg.exclude_newer_until):
+            raise UploadTimeError(
+                f"exclude-newer: {found['filename']} was uploaded at {found['upload_time_iso_8601']}, which uv counts "
+                "as before or after a date cutoff depending on the time zone it runs in; give the cutoff as a "
+                "timestamp with an offset (such as 2025-01-01T00:00:00Z) to check it"
+            )
+
+
+def _set_uv_pick_files(pkg: Package, entries: list[dict], python: str | None, python_key: str) -> None:
+    """The files of the release a uv range picked (_uv_range_pick): those pip takes for `python` in `files`, and the
+    others, which pip refuses for their Requires-Python upper bound, as rejected ones, as a pin's are. They are the
+    files sources.restore_uv_python_files gives back, listed in pip_refuses, as for a uv.lock checked with --online."""
+    pkg.files = [e["filename"] for e in entries if _supports_python(e, python, python_key)]
+    pkg.requires_python_rejected = {
+        e["filename"]: f"requires Python {e[python_key]}"
+        for e in entries
+        if not _supports_python(e, python, python_key)
+    }
 
 
 def _newest_matching(
@@ -1397,6 +1995,43 @@ def _newest_matching(
     return usable[chosen] if chosen is not None else None
 
 
+def _requires_python_only(
+    releases: object, spec: str, python: str | None, prereleases: bool | None, key: str = "requires_python"
+) -> str | None:
+    """The Requires-Python that leaves out every release matching `spec`, when that's the only reason none of them
+    installs: each one has non-yanked files, and every file requires a Python `python` doesn't satisfy (#1077).
+    `releases` maps versions to their files, keyed by version text (PyPI's JSON API) or Version (a simple index),
+    with Requires-Python spelled `key`. None when a release matches that pip could use, when one has no files or
+    only yanked ones (it may be left out for another reason), or when a file's Requires-Python can't be read."""
+    if python is None or not isinstance(releases, dict):
+        return None
+    try:
+        constraint = SpecifierSet(spec)
+    except InvalidSpecifier:
+        return None
+    specs: set[str] = set()
+    for text, entries in releases.items():
+        try:
+            version = text if isinstance(text, Version) else Version(text)
+            files = _files(entries)
+        except (InvalidVersion, ValueError):
+            continue
+        if not constraint.contains(version, prereleases=True):
+            continue
+        if prereleases is False and version.is_prerelease:
+            continue  # not inside the constraint as pip applies it
+        if not files or all(_is_yanked(e) for e in files):
+            return None
+        if any(_supports_python(e, python, key) for e in files):
+            return None
+        if any(not isinstance(e.get(key), str) for e in files):
+            return None
+        specs |= {e[key] for e in files}
+    if not specs:
+        return None
+    return " and ".join(sorted(specs))
+
+
 def _other_matching_files(
     data: dict,
     spec: str,
@@ -1405,12 +2040,13 @@ def _other_matching_files(
     prereleases: bool | None,
     chosen: str,
     uv: bool = False,
+    hashes: frozenset[str] = frozenset(),
 ) -> list[str] | None:
     """The live files (not yanked, uploaded before the cutoff, Requires-Python admitting `python`) of every release
     other than `chosen` that `spec` allows, as pip filters them: where `chosen` has no file for a target, pip installs
     the newest of these that has one (#929). None without the release list, so nobody claims there's no fallback.
-    With `uv`, as uv filters them: only the lower bound of Requires-Python counts, and pre-releases only when the
-    requirement names one."""
+    With `uv`, as uv filters them: only the lower bound of Requires-Python counts, and pre-releases always count
+    (_fallback_prereleases). For a hash-constrained range, only a file carrying a listed hash proves a fallback."""
     releases = data.get("releases")
     if not isinstance(releases, dict):
         return None
@@ -1425,27 +2061,25 @@ def _other_matching_files(
         if text == chosen or not constraint.contains(version, prereleases=True):
             continue
         takes = _uv_takes_python if uv else _supports_python
-        live = [e for e in before_cutoff(files, exclude_newer) if not e.get("yanked") and takes(e, python)]
+        live = [
+            e
+            for e in before_cutoff(files, exclude_newer)
+            if not e.get("yanked") and takes(e, python) and (not hashes or _sha256(e) in (None, *hashes))
+        ]
         if live:
             usable[version] = [e["filename"] for e in live]
-    keep_pre = _fallback_prereleases(spec, prereleases, uv)
+    keep_pre = _fallback_prereleases(prereleases, uv)
     return [f for v in constraint.filter(usable, prereleases=keep_pre) for f in usable[v]]
 
 
-def _fallback_prereleases(spec: str, prereleases: bool | None, uv: bool) -> bool:
+def _fallback_prereleases(prereleases: bool | None, uv: bool) -> bool:
     """Whether a range's fallback releases include pre-releases. pip decides on pre-releases among the candidates that
     fit the target, which the list can't know: keep them unless the requirement rules them out, since an extra one can
-    only turn `missing` into `unknown`. uv's default policy (if-necessary-or-explicit) only takes a pre-release when no
-    stable release matches or the requirement names one: without that, leave them out."""
-    if uv and prereleases is None:
-        for clause in SpecifierSet(spec):
-            try:
-                if Version(clause.version.removesuffix(".*")).is_prerelease:
-                    return True
-            except InvalidVersion:
-                continue
-        return False
-    return prereleases is not False
+    only turn `missing` into `unknown`. uv's default policy (if-necessary) falls back to a pre-release once every final
+    release the range allows is rejected, as one with no file for the target is, whether or not the range names one:
+    uv 0.13.13 installs 1.0rc1 for `>=0.9` on aarch64 where 2.0 has only an x86-64 wheel. It doesn't read a
+    requirements file's pre-release option either, so for uv they are always kept."""
+    return uv or prereleases is not False
 
 
 def _in_spec(version: str, spec: str) -> bool:
@@ -1469,23 +2103,56 @@ def _not_found(base: str, name: str, version: str | None) -> str:
 
 
 def _resolve_pythons(
-    pkg: Package, pythons: tuple[str, ...], resolve: Callable[[Package, str | None], Package], python: str | None
+    pkg: Package,
+    pythons: tuple[str, ...],
+    resolve: Callable[[Package, str | None], Package],
+    python: str | None,
+    latest_leaves_out: Callable[[str], bool] = lambda _python: False,
 ) -> Package:
-    """Share one index response, never files, between per-Python resolutions."""
+    """Share one index response, never files, between per-Python resolutions.
+
+    latest_leaves_out(python): whether a file of the latest release (what a bare name checks) has a Requires-Python
+    that leaves `python` out. A bare name is resolved once for every Python unless one does, since pip refuses those
+    files there: backports-zstd's every file is `<3.14`, so on 3.14 even its sdist doesn't install (#1080)."""
     versions = tuple(dict.fromkeys(pythons))
+    pkg.older_files_by_python = {}
     if (
         pkg.uv_resolution
         or bool(pkg.version)
         or bool(pkg.spec)
         or pkg.exclude_newer is not None
+        or bool(pkg.hashes)
         or pkg.prereleases is not None
+        or any(py.count(".") == 2 for py in versions)
+        or any(latest_leaves_out(py) for py in versions)
     ) and len(versions) > 1:
         for py in versions:
-            resolved = resolve(replace(pkg, resolutions={}), py)
+            resolved = resolve(replace(pkg, resolutions={}, older_files_by_python={}), py)
+            if resolved.version_from_index:
+                pkg.older_files_by_python[py] = resolved.older_files
             # Equal versions can still have different eligible files. Coalesce only identical answers.
             pkg.resolutions[py] = next((p for p in pkg.resolutions.values() if p == resolved), resolved)
+        # The project's links and where it was found are the same for every Python: keep them on pkg too, for the
+        # issue-tracker lookup (origin.known_pypi, explain_issues_urls), which reads pkg.
+        if not pkg.project_urls and not pkg.home_page:
+            if has := next((p for p in pkg.resolutions.values() if p.project_urls or p.home_page), None):
+                pkg.project_urls, pkg.home_page = has.project_urls, has.home_page
+        pkg.found_on_pypi = pkg.found_on_pypi or any(p.found_on_pypi for p in pkg.resolutions.values())
         return pkg
-    return resolve(pkg, versions[0] if versions else python)
+    # Several Pythons resolved once (a bare name whose latest files admit them all): no one Python filters it.
+    return resolve(pkg, (versions[0] if len(versions) == 1 else None) if versions else python)
+
+
+def _leaves_out(entries: list[dict], python: str, key: str = "requires_python") -> bool:
+    return any(not e.get("yanked") and not _supports_python(e, python, key) for e in entries)
+
+
+def _latest_json_files(data: object) -> list[dict]:
+    """The latest release's files in a JSON API response, or [] when it isn't the shape fill() reads."""
+    try:
+        return _files(data.get("urls", [])) if isinstance(data, dict) else []
+    except ValueError:
+        return []
 
 
 def _filter_locked_python(pkg: Package, python: str | None) -> Package:
@@ -1545,7 +2212,13 @@ def fill(
     except Exception as e:  # network trouble shouldn't kill the whole report
         pkg.error = f"lookup failed ({type(e).__name__})"
         return pkg
-    _resolve_pythons(pkg, pythons, lambda p, py: _fill_json_data(p, data, py, base), python)
+    _resolve_pythons(
+        pkg,
+        pythons,
+        lambda p, py: _fill_json_data(p, data, py, base),
+        python,
+        lambda py: _leaves_out(_latest_json_files(data), py),
+    )
     # Only a fresh, valid pinned response is cached; a range is resolved anew on every run.
     # With several Pythons the error is on each resolution, not on pkg.
     valid = not any(p.error for p in pkg.variants) and isinstance(data, dict) and isinstance(data.get("urls"), list)
@@ -1593,8 +2266,8 @@ def previous_release(name: str, version: str) -> tuple[str, list[tuple[str, str 
 
 
 def _sha256(entry: dict) -> str | None:
-    """A JSON API file entry's sha256 (`digests.sha256`, lowercased), or None where the index gives none."""
-    digests = entry.get("digests")
+    """An index file entry's sha256 (JSON `digests` or PEP 691 `hashes`), or None if not given."""
+    digests = entry.get("digests", entry.get("hashes"))
     sha256 = digests.get("sha256") if isinstance(digests, dict) else None
     return sha256.lower() if isinstance(sha256, str) else None
 
@@ -1655,8 +2328,11 @@ def _fill_json_data(pkg: Package, data: dict, python: str | None, base: str) -> 
             if isinstance(info.get("home_page"), str):
                 pkg.home_page = info["home_page"]
 
+        if pkg.exclude_newer is not None and pkg.exclude_newer_until is not None:
+            _check_zone_window(pkg, data, pinned)
+        uv_pick = None
         if not pinned and pkg.uv_resolution:
-            refusal = _uv_range_refusal(pkg, data.get("releases"), "requires_python", python)
+            refusal, uv_pick = _uv_range_pick(pkg, data.get("releases"), "requires_python", python)
             if refusal is not None:
                 pkg.error = refusal
                 return pkg
@@ -1665,40 +2341,59 @@ def _fill_json_data(pkg: Package, data: dict, python: str | None, base: str) -> 
         ):
             # A range (numpy>=1.26,<2): check the release an installer would pick, not the latest. So for a bare name
             # under --pre or --only-final, which change which release that is.
-            found = _newest_matching(data, pkg.spec or "", python, pkg.exclude_newer, pkg.hashes, pkg.prereleases)
+            found = uv_pick or _newest_matching(
+                data, pkg.spec or "", python, pkg.exclude_newer, pkg.hashes, pkg.prereleases
+            )
             if found is None:
                 final = " final" if pkg.prereleases is False else ""
-                pkg.error = (
-                    (f"no{final} release matches {pkg.spec}" if pkg.spec else f"no{final} release")
-                    + (f" uploaded before exclude-newer ({describe(pkg.exclude_newer)})" if pkg.exclude_newer else "")
-                    + (f" for Python {python}" if python else "")
-                    + _MERGED_REFUSAL * pkg.merged_ranges
-                )
+                if (
+                    pkg.spec
+                    and pkg.exclude_newer is None
+                    and not pkg.hashes
+                    and (capped := _requires_python_only(data.get("releases"), pkg.spec, python, pkg.prereleases))
+                    is not None
+                ):
+                    # Every release the constraint allows is left out only by its Requires-Python: say so, not
+                    # "no release matches", which sends people to the wrong fix (#1077).
+                    pkg.error = (
+                        f"every release matching {pkg.spec} requires Python {capped}"
+                        + _MERGED_REFUSAL * pkg.merged_ranges
+                    )
+                else:
+                    pkg.error = (
+                        (f"no{final} release matches {pkg.spec}" if pkg.spec else f"no{final} release")
+                        + (f" uploaded before exclude-newer ({_cutoff_text(pkg)})" if pkg.exclude_newer else "")
+                        + (f" for Python {python}" if python else "")
+                        + _MERGED_REFUSAL * pkg.merged_ranges
+                    )
                 return pkg
             pkg.version, urls = found
             pkg.version_from_index = True
-            # A hash-pinned range installs only files with a listed hash, which the other releases' files aren't.
-            pkg.older_files = (
-                []
-                if pkg.hashes
-                else _other_matching_files(
-                    data, pkg.spec or "", python, pkg.exclude_newer, pkg.prereleases, pkg.version, pkg.uv_resolution
-                )
+            pkg.older_files = _other_matching_files(
+                data,
+                pkg.spec or "",
+                python,
+                pkg.exclude_newer,
+                pkg.prereleases,
+                pkg.version,
+                pkg.uv_resolution,
+                pkg.hashes,
             )
             filtered = _filter_hashes(pkg, urls)
             if filtered is None:
                 pkg.found_on_pypi = base == DEFAULT_INDEX
                 return pkg
-            urls = filtered
-            names = [u["filename"] for u in urls if not u.get("yanked")]
-            pkg.files = names
+            live_urls = [u for u in filtered if not u.get("yanked")]
+            if uv_pick is not None:
+                _set_uv_pick_files(pkg, live_urls, python, "requires_python")
+            else:
+                pkg.files = [u["filename"] for u in live_urls]
         elif pinned:
             listed = _files(data.get("urls", []))
             urls = before_cutoff(listed, pkg.exclude_newer)
             if pkg.exclude_newer is not None and listed and not urls:
                 pkg.error = (
-                    f"{pkg.version} was uploaded after exclude-newer ({describe(pkg.exclude_newer)}), "
-                    "so uv won't install it"
+                    f"{pkg.version} was uploaded after exclude-newer ({_cutoff_text(pkg)}), so uv won't install it"
                 )
                 return pkg
             filtered = _filter_hashes(pkg, urls)
@@ -1717,19 +2412,33 @@ def _fill_json_data(pkg: Package, data: dict, python: str | None, base: str) -> 
             info = data.get("info")
             pkg.version = info.get("version") if isinstance(info, dict) else None
             pkg.version_from_index = True
-            if pkg.version is not None and not pkg.hashes:
-                # Resolved once for every Python (_resolve_pythons), so no Python's Requires-Python filter here: a
-                # fallback that only some Pythons can take makes the others `unknown`, never a wrong `missing`.
-                pkg.older_files = _other_matching_files(data, "", None, pkg.exclude_newer, None, pkg.version)
-            elif pkg.hashes:
-                pkg.older_files = []
+            if (
+                python is not None
+                and urls
+                and not any(not u.get("yanked") and _supports_python(u, python) for u in urls)
+            ):
+                # pip skips a release whose every file leaves this Python out for the newest one that admits it, as
+                # for a range (#1080). With none, the latest stays, its files refused below: pip can't install it.
+                try:
+                    older = _newest_matching(data, "", python)
+                except ValueError:  # a mirror without the release list
+                    older = None
+                if older is not None:
+                    pkg.version, urls = older
+            if pkg.version is not None:
+                # `python` is None when one resolution serves several Pythons (_resolve_pythons): then no Python's
+                # Requires-Python filters the fallbacks, so one only some Pythons can take makes the others
+                # `unknown`, never a wrong `missing`. Resolved for one Python, pip's filter applies, as below.
+                pkg.older_files = _other_matching_files(data, "", python, pkg.exclude_newer, None, pkg.version)
             filtered = _filter_hashes(pkg, urls)
             if filtered is None:
                 pkg.found_on_pypi = base == DEFAULT_INDEX
                 return pkg
-            urls = filtered
-            names = [u["filename"] for u in urls if not u.get("yanked")]
-            pkg.files = names
+            # As for a pin: pip refuses a file whose Requires-Python leaves the Python out, sdist included (#1080).
+            rejected = [u for u in filtered if not _supports_python(u, python)]
+            pkg.files = [u["filename"] for u in filtered if not u.get("yanked") and _supports_python(u, python)]
+            pkg.python_rejected_yanked = frozenset(u["filename"] for u in rejected if u.get("yanked"))
+            pkg.requires_python_rejected = {u["filename"]: f"requires Python {u['requires_python']}" for u in rejected}
         pkg.found_on_pypi = base == DEFAULT_INDEX
     except UploadTimeError as e:
         pkg.error = str(e)

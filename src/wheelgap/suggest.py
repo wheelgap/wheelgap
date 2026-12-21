@@ -73,7 +73,7 @@ def _older(releases: dict, pinned: str) -> list[str]:
 def _has_wheel(releases: dict, text: str, target: Target, seen: _Seen, cutoff: datetime | None = None) -> bool:
     """`cutoff`: uv's exclude-newer for the package, which leaves out each file uploaded after it (#822); a release
     with a file of unknown age is skipped then. `seen` must only ever be used with one cutoff."""
-    python = f"{target.major}.{target.minor}"
+    python = target.resolution_python
     if (text, python) not in seen:
         try:
             entries = before_cutoff(_files(releases[text]), cutoff)
@@ -92,7 +92,7 @@ def _admits(releases: dict, text: str, target: Target, cutoff: datetime | None =
         entries = before_cutoff(_files(releases[text]), cutoff)
     except ValueError:
         return True  # unreadable: don't claim it leaves the Python out
-    python = f"{target.major}.{target.minor}"
+    python = target.resolution_python
     return any(not e.get("yanked") and _supports_python(e, python) for e in entries)
 
 
@@ -136,6 +136,10 @@ class Suggestion:
     # whatever it drops elsewhere: --fix claims another package holds the package back only when its requirement
     # leaves out every one of them (#840). Set by suggest() only; not part of what a suggestion is.
     wheeled: dict[Target, tuple[str, ...]] = field(default_factory=dict, compare=False, repr=False)
+    # gap targets of `found` and `beyond` -> the Requires-Python of each live file of the release named for it (None
+    # where a file declares none), of the files uv would see: --fix keeps a uv.lock's older Pythons when the release
+    # leaves them out (#1038). Set by suggest() only; not part of what a suggestion is.
+    requires_python: dict[Target, tuple[str | None, ...]] = field(default_factory=dict, compare=False, repr=False)
 
 
 def suggest(
@@ -156,8 +160,9 @@ def suggest(
     newer, seen = _candidates(releases, pinned), _Seen()  # no cutoff: wheeled counts every release
     wheeled = {t: tuple(v for v in newer if _has_wheel(releases, v, t, seen)) for t in targets}
     within = replace(_pick(releases, pinned, targets, keep, cutoff), wheeled=wheeled)
+    requires = _requires_pythons(releases, within.found, cutoff)
     if cutoff is None or not (rest := [t for t in targets if t not in within.found and t not in within.loses]):
-        return replace(within, cutoff=cutoff)
+        return replace(within, cutoff=cutoff, requires_python=requires)
     past = _pick(releases, pinned, rest, keep, None)
     beyond = {}
     for t in rest:
@@ -165,7 +170,28 @@ def suggest(
             beyond[t] = past.found[t], uploaded
     last = {t: v for t, v in within.last.items() if t not in beyond}
     last_loses = tuple(t for t in within.last_loses if t in last)
-    return replace(within, last=last, last_loses=last_loses, cutoff=cutoff, beyond=beyond)
+    # Past the cutoff, every live file counts: the cutoff must be moved past the last one first.
+    requires |= _requires_pythons(releases, {t: v for t, (v, _) in beyond.items()}, None)
+    return replace(within, last=last, last_loses=last_loses, cutoff=cutoff, beyond=beyond, requires_python=requires)
+
+
+def _requires_pythons(
+    releases: dict, named: Mapping[Target, str], cutoff: datetime | None
+) -> dict[Target, tuple[str | None, ...]]:
+    """Each target's named release -> the Requires-Python of its live files uploaded before `cutoff` (None for a file
+    that declares none, or not as a string). A release whose file list or upload times can't be read is left out."""
+    out = {}
+    for t, text in named.items():
+        try:
+            entries = before_cutoff(_files(releases[text]), cutoff)
+        except ValueError:
+            continue
+        out[t] = tuple(
+            requires if isinstance(requires := e.get("requires_python"), str) else None
+            for e in entries
+            if not e.get("yanked")
+        )
+    return out
 
 
 def _uploaded(releases: dict, text: str) -> datetime | None:

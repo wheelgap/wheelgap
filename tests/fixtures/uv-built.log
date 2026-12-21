@@ -1,0 +1,14 @@
+Using Python 3.13.1 environment at: .venv
+Resolved 5 packages in 120ms
+   Building nowheels==0.9
+   Building myproj @ file:///home/me/myproj
+   Building fastlib==2.0.0
+      Built myproj @ file:///home/me/myproj
+      Built nowheels==0.9
+      Built fastlib==2.0.0
+Prepared 3 packages in 1.20s
+Installed 4 packages in 5ms
+ + fastlib==2.0.0
+ + myproj==0.1 (from file:///home/me/myproj)
+ + nowheels==0.9
+ + purewheel==3.1

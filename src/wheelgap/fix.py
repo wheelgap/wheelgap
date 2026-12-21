@@ -29,12 +29,12 @@ from urllib.parse import quote, unquote, urlsplit
 
 from packaging.markers import Marker
 from packaging.requirements import InvalidRequirement, Requirement
-from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.specifiers import InvalidSpecifier, Specifier, SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
-from . import cache, gapwheels, pypi
-from .build import RUST, BuildInfo, SystemPackages, system_packages
+from . import cache, gapwheels, pypi, upstream
+from .build import BLAS, PREBUILT_PYTHON, RUST, BuildInfo, SystemPackages, system_packages
 from .check import (
     ABI3_ON_FREETHREADED,
     Row,
@@ -46,17 +46,24 @@ from .check import (
     marker_value,
     reachable,
     rejection,
+    status_for,
 )
 from .cutoff import before_cutoff, current_time, describe, is_duration, parse_cutoff
 from .deps import METADATA_MAX_BYTES, _os_family
 from .origin import known_pypi
 from .sources import Package, Source, SourceError, _find_uv_settings, _script_metadata
-from .suggest import DEADLINE, TIMEOUT, Suggestion, _has_wheel, _Seen
+from .suggest import DEADLINE, TIMEOUT, Suggestion, _has_wheel, _requires_pythons, _Seen
 from .targets import Target
 
 UPGRADE, GAP_WHEEL, NONE = "upgrade", "gap_wheel", "none"
 # Why a cell has no fix (`reason` in --json).
 NO_NEWER = "no_newer_release"  # looked up: no newer release has a wheel for the target (and no gap wheel fits)
+# As NO_NEWER, but the release publishes no wheel for any Python or platform, only its sdist (#1065): no other Python
+# or platform helps either.
+SDIST_ONLY = "sdist_only"
+# The release has files, but every one of them (wheels and sdist) is ruled out only by its Requires-Python: no other
+# Python or platform helps either, and the maintainers don't need to build a wheel, they need to widen it (#1077).
+PYTHON_EXCLUDED = "python_excluded"
 LOSES = "loses_wheel"  # every newer release with a wheel for the target drops one the package has elsewhere
 NOT_LOOKED_UP = "not_looked_up"  # the releases weren't looked up (see the why line), and no gap wheel fits
 NO_BINARY = "no_binary"  # --no-binary: pip uses no wheel for it, so neither an upgrade nor a gap wheel helps
@@ -66,7 +73,9 @@ UV_MAY_FORK = "uv_may_fork"
 # --deps (#821) and uv.lock (#840): a dependency of another package whose requirement leaves the upgrade out.
 HELD_BACK = "held_back"
 # The reasons that mean no fix is known; NOT_LOOKED_UP and UV_MAY_FORK don't, so the summary counts them apart.
-NO_FIX = (NO_NEWER, LOSES, NO_BINARY, HELD_BACK)
+NO_FIX = (NO_NEWER, SDIST_ONLY, PYTHON_EXCLUDED, LOSES, NO_BINARY, HELD_BACK)
+# The reasons where no release has the wheel, so it waits on upstream (and asking for one helps).
+NO_WHEEL_YET = (NO_NEWER, SDIST_ONLY)
 
 RESOLVE_NOTE = "wheelgap doesn't resolve dependencies: the rest of them must allow these releases."
 # Inputs whose ranged requirement (Package.spec) is the user's own constraint, written in that input.
@@ -82,6 +91,8 @@ class Cell:
     version: str | None = None  # UPGRADE: the release to move to (HELD_BACK: the newer release with the wheel)
     fill: gapwheels.Fill | None = None  # an unofficial gap wheel of the pinned version (for UPGRADE, the fallback)
     reason: str | None = None  # NONE: one of the reasons above
+    # NONE with NO_NEWER or SDIST_ONLY: where the wheel stands upstream, if the tracker's feed says (upstream.py, #1030)
+    upstream: upstream.State | None = None
     abi3_only: bool = False  # NONE, on a free-threaded target: the release has abi3 wheels for its platform only
     # LOSES and UV_MAY_FORK: the nearest newer release with a wheel for the target, and the targets it has none for
     drops: tuple[str, tuple[Target, ...]] | None = None
@@ -95,6 +106,11 @@ class Cell:
     held: tuple[tuple[str, str], ...] = ()
     # NONE with a NO_FIX reason, --build-info: what to install to build it from source on the target's distro
     build: SystemPackages | None = None
+    # UPGRADE: the Requires-Python of each live file of `version` (None for a file that declares none), as --suggest
+    # read them; None when not known. A uv.lock's edit keeps the lock's older Pythons when it leaves them out (#1038).
+    requires_python: tuple[str | None, ...] | None = None
+    # NONE with PYTHON_EXCLUDED: the Requires-Python every file of the checked release declares, as written (#1077)
+    python_excluded: str | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +134,35 @@ def abi3_only(row: Row, target: Target) -> bool:
         f.endswith(".whl") and f not in pkg.yanked and rejection(f, target) == ABI3_ON_FREETHREADED
         for f in pkg.files or []
     )
+
+
+def sdist_only(pkg: Package) -> bool:
+    """Whether the release has files and none is a wheel: it publishes only its sdist, for every Python and platform.
+    Only where `files` is the whole release: not a lock that records some of them (partial_files) or a cutoff
+    (exclude_newer) that may leave out wheels uploaded after the sdist. Files --hash or Requires-Python ruled out
+    are still the release's, so a wheel among them counts."""
+    if not pkg.files or pkg.partial_files or pkg.exclude_newer is not None:
+        return False
+    names = [*pkg.files, *pkg.hash_rejected, *pkg.requires_python_rejected]
+    return not any(name.endswith(".whl") for name in names)
+
+
+def python_excluded(pkg: Package, target: Target) -> str | None:
+    """The release's Requires-Python, as written, when it has files and every one of them (wheels and sdist) is ruled
+    out only by Requires-Python (#1077): no other Python or platform helps either, and the fix isn't a wheel, it's
+    widening it. Same limits as sdist_only: only where `files` is the whole release, not a lock that records some of
+    them (partial_files) or a cutoff (exclude_newer) that may leave files out. None when a file is ruled out by
+    anything else (a --hash, yanked), or when lifting the cap alone still wouldn't install it on `target` (a capped
+    cp39-only wheel on 3.12 needs a wheel too): then the cell keeps its usual reason."""
+    if pkg.partial_files or pkg.exclude_newer is not None or pkg.files is None or not pkg.requires_python_rejected:
+        return None
+    names = [*pkg.files, *pkg.hash_rejected, *pkg.requires_python_rejected]
+    if any(name not in pkg.requires_python_rejected for name in names):
+        return None
+    if status_for(list(pkg.requires_python_rejected), target) not in (Status.WHEEL, Status.SOURCE):
+        return None  # the capped files don't fit the target's tags either: a wheel is still needed
+    specs = sorted(set(pkg.requires_python_rejected.values()))
+    return " and ".join(spec.removeprefix("requires Python ") for spec in specs)
 
 
 def plan(
@@ -157,7 +202,10 @@ def plan(
                 # #687: in a uv.lock, a parent from PyPI that the project doesn't pin to one release goes into the same
                 # uv lock --upgrade-package command, when the release of it uv would pick lets in a release of the gap
                 # package with the wheel: the one uv would land on, which the check line names (not the nearest).
-                cells.append(Cell(r, t, source, UPGRADE, version=landing, fill=fill, held=blockers))
+                requires = parents.release_python(source, r.package.key, landing, t)
+                cells.append(
+                    Cell(r, t, source, UPGRADE, version=landing, fill=fill, held=blockers, requires_python=requires)
+                )
                 held_instead[id(cells[-1])] = (
                     Cell(r, t, source, GAP_WHEEL, fill=fill)
                     if fill is not None
@@ -171,12 +219,16 @@ def plan(
                 else:
                     cells.append(Cell(r, t, source, NONE, version=newer, reason=HELD_BACK, held=blockers))
                 continue
+            requires = None if found is None else found.requires_python.get(t)
             if found is not None and t in found.found:
-                cells.append(Cell(r, t, source, UPGRADE, version=found.found[t], fill=fill))
+                cells.append(Cell(r, t, source, UPGRADE, version=found.found[t], fill=fill, requires_python=requires))
                 continue
             if found is not None and t in found.beyond and found.cutoff is not None:  # only past exclude-newer
                 version, uploaded = found.beyond[t]
-                cells.append(Cell(r, t, source, UPGRADE, version=version, fill=fill, cutoff=(found.cutoff, uploaded)))
+                cutoff = found.cutoff, uploaded
+                cells.append(
+                    Cell(r, t, source, UPGRADE, version=version, fill=fill, cutoff=cutoff, requires_python=requires)
+                )
                 continue
             if fill is not None:
                 cells.append(Cell(r, t, source, GAP_WHEEL, fill=fill))
@@ -200,9 +252,16 @@ def plan(
                 cells.append(Cell(r, t, source, NONE, reason=reason, drops=drops, blocked=blocked))
                 continue
             else:
-                reason = NO_NEWER
+                if (spec := python_excluded(r.package, t)) is not None:
+                    cells.append(Cell(r, t, source, NONE, reason=PYTHON_EXCLUDED, python_excluded=spec))
+                    continue
+                reason = SDIST_ONLY if sdist_only(r.package) else NO_NEWER
             cells.append(Cell(r, t, source, NONE, reason=reason, abi3_only=abi3_only(r, t)))
-    return _one_landing(cells, held_instead, parents)
+    cells = _one_landing(cells, held_instead, parents)
+    # A row another target can be fixed for has a way out after all: its "no wheel for any Python or platform" line
+    # would read as if nothing helps, so its unfixed targets get the usual line, naming them (#1065).
+    fixed = {id(c.row) for c in cells if c.kind != NONE}
+    return [replace(c, reason=NO_NEWER) if c.reason == SDIST_ONLY and id(c.row) in fixed else c for c in cells]
 
 
 def _one_landing(cells: list[Cell], held_instead: dict[int, Cell], parents: UvParents) -> list[Cell]:
@@ -234,8 +293,16 @@ def _one_landing(cells: list[Cell], held_instead: dict[int, Cell], parents: UvPa
                 for i in rest
             )
         ):
+            requires = next(
+                (
+                    cells[i].requires_python
+                    for i in indexes
+                    if cells[i].version == landing and cells[i].requires_python is not None
+                ),
+                None,
+            )
             for i in rest:
-                out[i] = replace(cells[i], version=landing)
+                out[i] = replace(cells[i], version=landing, requires_python=requires)
         else:
             for i in landed:
                 out[i] = held_instead[id(cells[i])]
@@ -598,14 +665,52 @@ def buildable_rows(cells: list[Cell]) -> list[Row]:
     return list({id(c.row): c.row for c in cells if _buildable(c)}.values())
 
 
-def with_build(cells: list[Cell], build_info: dict[int, BuildInfo]) -> list[Cell]:
+def upstream_rows(cells: list[Cell]) -> list[Row]:
+    """The rows with a cell with_upstream can answer for: a gap no newer release and no gap wheel fixes. A wheel a
+    newer release has (held back, or dropped elsewhere) and a --no-binary package aren't waiting on upstream."""
+    return list({id(c.row): c.row for c in cells if c.kind == NONE and c.reason in NO_WHEEL_YET}.values())
+
+
+def with_upstream(
+    cells: list[Cell], feed: dict[str, dict[str, upstream.State]], allowed: Collection[int]
+) -> list[Cell]:
+    """The cells, with `upstream` set on each one with no fix because no newer release has the wheel, where the
+    tracker's feed has the package and the target. `allowed`: id() of the rows whose package is positively PyPI's;
+    the feed is about PyPI's packages, so it says nothing about any other."""
+    out = []
+    for c in cells:
+        if c.kind == NONE and c.reason in NO_WHEEL_YET and id(c.row) in allowed:
+            found = upstream.look_up(feed, c.row.package.key, c.target)
+            if found is not None:
+                c = replace(c, upstream=found)
+        out.append(c)
+    return out
+
+
+def _upstream_lines(name: str, cs: list[Cell], multi_py: bool) -> list[str]:
+    """What the feed says about a no-fix package, one line per distinct state, naming its targets when they differ."""
+    by_state: dict[upstream.State, list[Cell]] = {}
+    for c in cs:
+        if c.upstream is not None:
+            by_state.setdefault(c.upstream, []).append(c)
+    lines = []
+    for state, group in by_state.items():
+        said = upstream.text(name, state)
+        if said is not None:
+            where = f" ({_labels(group, multi_py)})" if len(by_state) > 1 else ""
+            lines.append(f"upstream{where}: {said}")
+    return lines
+
+
+def with_build(cells: list[Cell], build_info: dict[int, BuildInfo], named_release: str | None = None) -> list[Cell]:
     """The cells, with `build` set on each one with no fix (a NO_FIX reason) whose target builds the release from
-    source, where `build_info` (--build-info's answers, by id() of the package) proves what the build needs."""
+    source, where `build_info` (--build-info's answers, by id() of the package) proves what the build needs.
+    `named_release` is the Debian/Ubuntu release the caller named, for --build-info's own-build line."""
     out = []
     for c in cells:
         info = build_info.get(id(c.row.package))
         if info is not None and _buildable(c):
-            c = replace(c, build=system_packages(info, c.target))
+            c = replace(c, build=system_packages(info, c.target, c.row.package, named_release))
         out.append(c)
     return out
 
@@ -729,6 +834,20 @@ def _edges(package: dict, extras: frozenset[str]) -> list[dict]:
     return out
 
 
+def _all_edges(package: dict) -> list[dict]:
+    """A uv.lock package's every dependency edge: its dependencies, the group of each extra it declares, and each dev
+    group (which `uv sync` installs unless it's told not to). For a project, what it asks for even when the extra or
+    group that asks for it can't be shown to be on (#1039)."""
+    optional = package.get("optional-dependencies", {})
+    groups = {name for name in optional if isinstance(name, str)} if isinstance(optional, dict) else set()
+    out = _edges(package, frozenset(canonicalize_name(name) for name in groups))
+    dev = package.get("dev-dependencies", {})
+    for group in dev.values() if isinstance(dev, dict) else []:
+        if isinstance(group, list):
+            out += [d for d in group if isinstance(d, dict)]
+    return out
+
+
 def _fork_holds(package: dict, target: Target) -> bool:
     """Whether uv locked this [[package]] entry for the target, by its resolution-markers (a fork per Python or
     platform): only when one of them holds there, or it has none. Undecided counts as not, so no claim is made."""
@@ -818,6 +937,77 @@ class UvParents:
             self._installed[id(source), target] = frozenset(reachable(source, target))
         return self._installed[id(source), target]
 
+    def excluded_by_marker(self, source: Source, target: Target, keys: Collection[str]) -> dict[str, tuple[str, str]]:
+        """Locked packages that no parent would install on `target` (#1039), as {child key: (parent name, marker)}.
+
+        uv writes a lock only for its requires-python, so it simplifies away a dependency marker that can't change
+        inside that range (`python_version < "3.15"` in a lock below 3.15). Checking that lock on 3.15 then follows
+        the edge and reports a gap for a package uv wouldn't install. Only for a target outside the lock's range:
+        read the parents' own Requires-Dist the way held_by does, and drop a child only when every installed parent
+        that reaches it has a requirement whose marker is certainly false there. An unreadable parent, a requirement
+        that doesn't name the child, or a marker wheelgap can't decide all leave the child in place. So does the
+        project itself (an editable or virtual package, for which uv records no requirements) when its own edges, in
+        any extra or dev group, ask for the child: the project can need it with no condition whatever its parents say.
+        An extra that may be on counts as on here, since uv installs what it asks for. A child the lock's `[manifest]`
+        overrides name is kept too, whatever its parents say: uv replaces every requirement on it with the override's
+        marker, and only that marker's extra part survives.
+        """
+        packages = source.uv_packages or []
+        if len(packages) != len(source.packages):
+            return {}
+        manifest = source.uv_manifest if isinstance(source.uv_manifest, dict) else {}
+        overrides = manifest.get("overrides", [])
+        overridden = (
+            {key for o in overrides if isinstance(o, dict) and (key := _key(o)) is not None}
+            if isinstance(overrides, list)
+            else set()
+        )
+        installed = self.installed(source, target)
+        out: dict[str, tuple[str, str]] = {}
+        for j in sorted(installed):
+            child = source.packages[j]
+            if child.key not in keys or not packages[j].get("name"):
+                continue
+            if child.key in overridden:
+                continue  # uv replaces every requirement on it with the override's marker, keeping only its extra
+            blockers: list[tuple[str, str]] = []
+            for i in sorted(installed):
+                if i == j:
+                    continue
+                parent = packages[i]
+                name, src = parent.get("name"), parent.get("source")
+                if not isinstance(name, str) or not isinstance(src, dict):
+                    break  # nothing here says what it needs: don't claim uv skips the child
+                extras = self._asked_extras(source, i, target, installed)
+                if "editable" in src or "virtual" in src:
+                    # The project itself, or a virtual package: uv records no Requires-Dist to read, and one of its
+                    # extras may be on with no way to tell, so an edge that isn't certainly false keeps the child.
+                    if any(
+                        _narrows_to(d, packages[j])
+                        and marker_value(d.get("marker"), target, extras=extras) is not False
+                        for d in _all_edges(parent)
+                    ):
+                        break
+                    continue
+                if not _fork_holds(parent, target):
+                    continue
+                if not any(
+                    _narrows_to(d, packages[j]) and marker_value(d.get("marker"), target, extras=extras) is not False
+                    for d in _edges(parent, extras)
+                ):
+                    continue  # this package asks for no such child on the target, certainly
+                requires = self._requires_of(source, i, target)
+                if requires is None:
+                    break  # unread: don't claim uv wouldn't install the child here
+                matches = [m for k, _s, m in requires if k == child.key]
+                if not matches or any(marker_value(m, target, extras=extras) is not False for m in matches):
+                    break
+                blockers.append((name, matches[0] or ""))
+            else:
+                if blockers:
+                    out[child.key] = blockers[0]
+        return out
+
     def _extras(self, source: Source, i: int, target: Target, installed: frozenset[int]) -> frozenset[str]:
         """The extras a locked package is certainly installed with on `target`: those asked for by a plain dependency
         edge (not an optional one) of an installed package whose marker holds there. Fewer extras only leave
@@ -831,6 +1021,22 @@ class UvParents:
                     continue
                 asked = d.get("extra", d.get("extras", []))
                 if isinstance(asked, list) and marker_value(d.get("marker"), target) is True:
+                    found |= {canonicalize_name(e) for e in asked if isinstance(e, str)}
+        return frozenset(found)
+
+    def _asked_extras(self, source: Source, i: int, target: Target, installed: frozenset[int]) -> frozenset[str]:
+        """The extras of package `i` that some installed package asks for on `target`, through any of its edges: its
+        dependencies, the groups of its own extras, and its dev groups, wherever the asking edge's marker isn't
+        certainly false. More than _extras, and deliberately so: a requirement behind an extra that may be on is one uv
+        installs, so excluded_by_marker keeps the child rather than claiming it drops it (#1039)."""
+        packages = source.uv_packages or []
+        found: set[str] = set()
+        for j in installed:
+            for d in _all_edges(packages[j]):
+                if not _narrows_to(d, packages[i]):
+                    continue
+                asked = d.get("extra", d.get("extras", []))
+                if isinstance(asked, list) and marker_value(d.get("marker"), target) is not False:
                     found |= {canonicalize_name(e) for e in asked if isinstance(e, str)}
         return frozenset(found)
 
@@ -925,6 +1131,18 @@ class UvParents:
         wheels = [e.get("url") for e in live if e["filename"].endswith(".whl")]
         return self._requires_in(name if isinstance(name, str) else key, text, wheels, target, note=False)
 
+    def release_python(self, source: Source, key: str, version: str, target: Target) -> tuple[str | None, ...] | None:
+        """Requires-Python for the landing release's live files, from the same cached list pick used."""
+        releases = self._release_lists.get(key)
+        locked = next((i for i, p in enumerate(source.uv_packages or []) if _key(p) == key), None)
+        if releases is None or locked is None or version not in releases or len(source.packages) <= locked:
+            return None
+        try:
+            cutoff = upload_cutoff(source, source.packages[locked], self._time())
+        except ValueError:
+            return None
+        return _requires_pythons(releases, {target: version}, cutoff).get(target)
+
     def has_wheel(self, source: Source, key: str, version: str, target: Target) -> bool:
         """Whether a release of the locked package `key`, looked up by pick(), has a live wheel for `target` that was
         uploaded before uv's exclude-newer for it. False when that can't be told."""
@@ -950,7 +1168,7 @@ class UvParents:
         the fetch fails, a specifier asks for a pre-release, an upload time can't be read."""
         packages = source.uv_packages or []
         locked = [i for i, p in enumerate(packages) if _key(p) == key]
-        floor = _lowest_python(source.requires_python)
+        floor = _lowest_lock_patch(source.requires_python)  # #1042: the patch uv's floor names, not a late one
         if (
             not locked
             or floor is None
@@ -1000,7 +1218,7 @@ class UvParents:
         if picked is None:
             return None
         text, live = picked
-        python = f"{target.major}.{target.minor}"
+        python = target.resolution_python
         if not all(pypi._supports_python(e, python) for e in live):
             return None
         # Keep every wheel: on each target where a locked release has a wheel, the new one must have one too.
@@ -1304,11 +1522,27 @@ def counts(cells: list[Cell]) -> dict[str, int]:
     }
 
 
+def _once(cells: list[Cell]) -> list[Cell]:
+    """One cell per package, version, target and way out: a package that two inputs pin at the same version is
+    listed once (_by_package), so it's counted once too (#868)."""
+    seen: dict[tuple[object, ...], Cell] = {}
+    for c in cells:
+        # An upgrade is listed once per note too (_lines), and a requirements file's notes name the file.
+        notes = _notes(c, _plain) if c.kind == UPGRADE else ()
+        # The gap wheel list keeps each spelling of a name apart (each gets its own hash hint), so count them apart.
+        name = c.row.package.name if c.kind == GAP_WHEEL else c.row.package.key
+        key = (name, c.row.package.version, c.target, c.kind, c.reason, c.version, notes)
+        seen.setdefault(key, c)
+    return list(seen.values())
+
+
 def summary_line(cells: list[Cell]) -> str:
     """Only upgrades count as fixed: a gap wheel is unofficial, so it's counted on its own, and so are the gaps that
-    weren't checked for an upgrade, which aren't known to have no fix."""
+    weren't checked for an upgrade, which aren't known to have no fix. A package two inputs pin is counted once, as
+    it's listed (--json's fix_summary counts each input's entry in `packages`)."""
+    cells = _once(cells)
     n = counts(cells)
-    packages = len({id(c.row) for c in cells})
+    packages = len({(c.row.package.key, c.row.package.version) for c in cells})
     gaps = f"{n['gaps']} gap{'s' * (n['gaps'] != 1)} ({packages} package{'s' * (packages != 1)} × "
     gaps += f"{'its' if packages == 1 else 'their'} targets)"
     line = (
@@ -1332,11 +1566,15 @@ def _code(text: str) -> str:
 
 
 def _by_package(cells: list[Cell]) -> dict[tuple[str, str, str | None], list[Cell]]:
-    """Cells grouped by (name as the input writes it, pinned version, upgrade version), in order."""
-    grouped: dict[tuple[str, str, str | None], list[Cell]] = {}
+    """Cells grouped by (name as the first input writes it, pinned version, upgrade version), in order: one group for
+    a package that two inputs pin, however each spells its name (#868)."""
+    grouped: dict[tuple[str, str | None, str | None], list[Cell]] = {}
     for c in cells:
-        grouped.setdefault((c.row.package.name, c.row.package.version or "?", c.version), []).append(c)
-    return grouped
+        grouped.setdefault((c.row.package.key, c.row.package.version, c.version), []).append(c)
+    return {
+        (cs[0].row.package.name, cs[0].row.package.version or "?", version): cs
+        for (_, _, version), cs in grouped.items()
+    }
 
 
 def _labels(cells: list[Cell], multi_py: bool) -> str:
@@ -1474,6 +1712,64 @@ def relaxed(requirement: str, version: str) -> str | None:
     least that release, then the clauses that still allow it and bound it from above (<3, !=2.1.1), in the order
     written; an exclusion below the release is moot. The name's spelling, the extras and the marker stay as written.
     The lock's release no longer satisfies it, so a plain `uv lock` has to move it. None when it can't be read."""
+
+    def clauses(specs: list[Specifier], v: Version) -> list[str]:
+        kept = []
+        for s in specs:
+            if s.operator not in ("<", "<=", "!=") or not s.contains(v, prereleases=True):
+                continue
+            try:
+                if s.operator == "!=" and Version(s.version) < v:
+                    continue
+            except InvalidVersion:  # a wildcard (!=0.29.*): kept
+                pass
+            kept.append(str(s))
+        return [f">={version}", *kept]
+
+    return _respecified(requirement, version, clauses)
+
+
+def lifted(requirement: str, version: str) -> str | None:
+    """#1038: for a release whose Requires-Python leaves out an older Python the lock covers, which relaxed's lower
+    bound would leave no release at all: a requirement that leaves `version` out, as its file writes it, with only its
+    version specifier changed to let it in while every older release it allows stays allowed (`pandas>=2.1.1,<3` ->
+    `pandas>=2.1.1,<4`), so uv can lock the old release there and this one on the newer Pythons. The clauses that
+    allow the release stay, in the order written; an upper bound (<, <=) that leaves it out gives way to the next major
+    release's (<4 for 3.0.6), unless a clause that stays bounds it from above, an exclusion of it (!=) goes, and a pin
+    (==, ==X.*, ~=) becomes its lower bound, capped the same way. The name's spelling, the extras and the marker stay
+    as written. The lock's release still satisfies it, so `uv lock` needs --upgrade-package to move it. None when it
+    can't be read, a lower bound or === leaves the release out, or the release is a pre-release (no specifier would
+    name one, and uv picks a pre-release only where one does)."""
+
+    def clauses(specs: list[Specifier], v: Version) -> list[str] | None:
+        if v.is_prerelease:
+            return None
+        out: list[str] = []
+        cap = None  # where the first bound from above that leaves the release out was
+        capped = False  # whether a clause that stays bounds it from above
+        for s in specs:
+            if s.contains(v, prereleases=True):
+                out.append(str(s))
+                capped = capped or s.operator not in (">", ">=", "!=")
+            elif s.operator in ("<", "<=", "==", "~="):
+                if s.operator in ("==", "~="):
+                    out.append(f">={s.version.removesuffix('.*')}")
+                cap = len(out) if cap is None else cap
+            elif s.operator != "!=":  # >, >= or ===
+                return None
+        if cap is not None and not capped:
+            out.insert(cap, f"<{v.major + 1}")
+        return out
+
+    return _respecified(requirement, version, clauses)
+
+
+def _respecified(
+    requirement: str, version: str, clauses: Callable[[list[Specifier], Version], list[str] | None]
+) -> str | None:
+    """`requirement`, as its file writes it, with only its version specifier changed to what `clauses` makes of its
+    clauses and the release: the name's spelling, the extras and the marker stay as written. None when it can't be
+    read, `clauses` gives None, or the new specifier leaves the release out."""
     try:
         req, v = Requirement(requirement), Version(version)
     except (InvalidRequirement, InvalidVersion):
@@ -1485,21 +1781,15 @@ def relaxed(requirement: str, version: str) -> str | None:
     spec = body.strip()
     if spec.startswith("(") and spec.endswith(")"):  # PEP 508's NAME (SPEC) form
         spec = spec[1:-1]
-    kept = []
+    specs = []
     for clause in (c.strip() for c in spec.split(",") if c.strip()):
         try:
-            s = next(iter(SpecifierSet(clause)))
+            specs.append(next(iter(SpecifierSet(clause))))
         except (InvalidSpecifier, StopIteration):
             return None
-        if s.operator not in ("<", "<=", "!=") or not s.contains(v, prereleases=True):
-            continue
-        try:
-            if s.operator == "!=" and Version(s.version) < v:
-                continue
-        except InvalidVersion:  # a wildcard (!=0.29.*): kept
-            pass
-        kept.append(str(s))
-    out = requirement[: head.end()].rstrip() + ",".join([f">={version}", *kept])
+    if (written := clauses(specs, v)) is None:
+        return None
+    out = requirement[: head.end()].rstrip() + ",".join(written)
     if semicolon:
         out += body[len(body.rstrip()) :] + semicolon + marker  # the marker and the spacing before it, as written
     try:
@@ -1618,12 +1908,62 @@ def _holders(cell: Cell) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def _lowest_lock_patch(requires: str | None) -> str | None:
+    """The first stable CPython patch admitted by the lock, not the target's usual late-patch approximation.
+
+    As uv orders lock floors: an exclusive bound sorts below the next patch (`>3.11.0` is Excluded(3.11), under
+    Included(3.11.1)), so `>` reads as `>=` and a `!=` hole doesn't raise the floor:
+    https://github.com/astral-sh/uv/blob/0.13.9/crates/uv-distribution-types/src/requires_python.rs"""
+    if not requires:
+        return None
+    try:
+        spec = SpecifierSet(
+            ",".join(
+                (">=" + clause.version) if clause.operator == ">" else str(clause)
+                for clause in SpecifierSet(requires)
+                if clause.operator != "!="
+            )
+        )
+        candidates = {(2, 7, 0), *((3, minor, 0) for minor in range(50))}
+        # A specifier can start a range, or exclude a patch or whole minor. The first
+        # admitted stable release must be at a boundary or immediately after it.
+        for clause in spec:
+            v = Version(clause.version.removesuffix(".*"))
+            major, minor, patch = (*v.release, 0, 0)[:3]
+            candidates.update(
+                {(major, minor, patch), (major, minor, patch + 1), (major, minor + 1, 0), (major + 1, 0, 0)}
+            )
+        for major, minor, patch in sorted(candidates):
+            text = f"{major}.{minor}.{patch}"
+            if spec.contains(text):
+                return text
+    except (InvalidSpecifier, InvalidVersion):
+        return None
+    return None
+
+
+def _leaves_out_floor(cell: Cell) -> bool:
+    """#1038: whether a live file of an upgrade cell's release leaves out the lowest Python a uv.lock covers, by its
+    Requires-Python's lower bound (the only bound uv reads). False when that can't be told."""
+    floor = _lowest_lock_patch(cell.source.requires_python)
+    return (
+        floor is not None
+        and cell.requires_python is not None
+        and not all(pypi._uv_takes_python({"requires_python": r}, floor) for r in cell.requires_python)
+    )
+
+
 def edits(cell: Cell) -> tuple[Edit, ...] | None:
     """For an upgrade cell of a uv.lock: the edits that let the release in, each requirement quoted from the file that
     writes it (a workspace member's own pyproject.toml, a script's `# /// script` block). () when nothing the project
     writes holds it back; None when something does but wheelgap can't tell exactly what or where (the file can't be
     read, or the files don't say what the lock recorded): then no edit is directed. A requirement whose marker
-    can't be decided on the target counts as holding it back."""
+    can't be decided on the target counts as holding it back.
+
+    A release whose Requires-Python leaves out the lowest Python the lock covers (#1038) can't be every Python's: a
+    lower bound raised to it would leave that Python no release, so the requirement's cap is lifted instead (lifted),
+    and uv's default fork strategy locks the old release there and this one on the newer Pythons. Under other
+    resolution settings uv may keep the old release (or the lowest) everywhere, so no edit is directed then."""
     source, pkg = cell.source, cell.row.package
     recorded = lock_requirements(cell)
     if not recorded or cell.version is None:
@@ -1664,9 +2004,12 @@ def edits(cell: Cell) -> tuple[Edit, ...] | None:
     # (a uv.toml's constraint-dependencies) holds it back, and an edit named here could leave the lock as it is.
     if not found or _specs([w for _, w in found]) != _specs(recorded):
         return None
+    lift = _leaves_out_floor(cell)
+    if lift and not _default_resolution(source):
+        return None
     out = []
     for file, old in found:
-        if (new := relaxed(old, cell.version)) is None:
+        if (new := (lifted if lift else relaxed)(old, cell.version)) is None:
             return None
         out.append(Edit(file, old, new, script=source.uv_script is not None))
     return tuple(dict.fromkeys(out))
@@ -1726,7 +2069,6 @@ def _uv_blocked(source: Source, cells: list[Cell]) -> str | None:
 
 def _how(source: Source, cells: list[Cell], code: Callable[[str], str] = _plain) -> _Advice:
     pins = _pins(cells)
-    options = " ".join(f"--upgrade-package {p}" for p in pins)
     label = code(source.shown)
     kind = source.kind
     names = list(dict.fromkeys(c.row.package.name for c in cells))
@@ -1776,11 +2118,15 @@ def _how(source: Source, cells: list[Cell], code: Callable[[str], str] = _plain)
         found: dict[Edit, None] = {}
         relax: dict[str, None] = {}
         held: list[Cell] = []  # the cells whose requirement can't be edited for them
-        upgrade: list[str] = []  # the names uv lock needs --upgrade-package for: the edits make uv re-resolve the rest
+        # The names uv lock needs --upgrade-package for: an edit that raises the lower bound makes uv re-resolve the
+        # rest, but a lifted cap (#1038) still allows the locked release, which a plain uv lock keeps.
+        upgrade: list[str] = []
         for c in cells:
             wanted = edits(c)
             if wanted:
                 found.update(dict.fromkeys(wanted))
+                if _leaves_out_floor(c):
+                    upgrade.append(c.row.package.name)
                 continue
             upgrade.append(c.row.package.name)
             if wanted is None:
@@ -1797,10 +2143,20 @@ def _how(source: Source, cells: list[Cell], code: Callable[[str], str] = _plain)
                 steps.append(f"In {place}, change " + ", ".join(f"{code(e.old)} to {code(e.new)}" for e in es))
             if relax:
                 whose = "the script" if source.uv_script is not None else "the project"
-                steps.append(
+                relaxing = (
                     f"Relax {', '.join(map(code, relax))} where {whose} requires it, so it allows "
                     f"{', '.join(map(code, _pins(held)))}"
                 )
+                # #1038: a release that leaves out the lock's lowest Python can't be every Python's; outside uv's
+                # default resolution, only a requirement per Python range gets it in for the newer ones alone.
+                if split := _pins([c for c in held if _leaves_out_floor(c)]):
+                    one, floor = len(split) == 1, _lowest_python(source.requires_python)
+                    relaxing += (
+                        f" ({', '.join(map(code, split))} {'leaves' if one else 'leave'} out Python {floor}, which "
+                        f"the lock covers: split {'its requirement' if one else 'their requirements'} with a "
+                        f"{code('python_version')} marker, so Python {floor} keeps an older release)"
+                    )
+                steps.append(relaxing)
             steps = steps[:1] + [step[0].lower() + step[1:] for step in steps[1:]]  # one sentence
             args = [arg for n in dict.fromkeys(upgrade) for arg in ("--upgrade-package", n)]
             # A project whose dependencies uv builds (dynamic, from a requirements file) keeps its cached metadata:
@@ -1887,23 +2243,12 @@ def _how(source: Source, cells: list[Cell], code: Callable[[str], str] = _plain)
                     reason="The original PDM export options and working directory are not known.",
                 )
         return _Advice(
-            [
-                f"{label} pins hashes, so instead of editing the pins to {', '.join(map(code, pins))}, regenerate it: "
-                f"{code(f'pip-compile {options}')}, or {code(f'uv pip compile {options}')} with the options you "
-                "made it with."
-            ],
+            [_requirements_line(key, [file], code) for key, file in _requirements_parts(source, cells)],
             reason="The original compiler, input and options are not known.",
         )
     if kind == "requirements":
-        # The file whose line pins it: a -r include's, not the top file's.
-        by_file: dict[str, list[Cell]] = {}
-        for c in cells:
-            by_file.setdefault(_origin_file(c.row.package.origin, source), []).append(c)
         return _Advice(
-            [
-                f"In {code(f)}, change the {_what(cs)} to {', '.join(map(code, _pins(cs)))}."
-                for f, cs in by_file.items()
-            ],
+            [_requirements_line(key, [file], code) for key, file in _requirements_parts(source, cells)],
             reason="The requirements need manual edits, not an installer command.",
         )
     if kind == "conda-env":
@@ -1932,6 +2277,50 @@ def _how(source: Source, cells: list[Cell], code: Callable[[str], str] = _plain)
         [f"Upgrade to {', '.join(map(code, pins))} with the tool that made {label}, then lock again."],
         reason="The command depends on the tool that made this input.",
     )
+
+
+def _requirements_parts(source: Source, cells: list[Cell]) -> list[tuple[tuple[str, ...], str]]:
+    """A requirements file's how lines, as (what the line says, the file it's for): its pins-hashes line, else a
+    change line per file, a -r include's rather than the top file's. Not for a file a lock export made."""
+    if _hashed(cells):
+        return [(("hashes", *_pins(cells)), source.shown)]
+    by_file: dict[str, list[Cell]] = {}
+    for c in cells:
+        by_file.setdefault(_origin_file(c.row.package.origin, source), []).append(c)
+    return [(("change", _what(cs), *_pins(cs)), f) for f, cs in by_file.items()]
+
+
+def _files(files: list[str], code: Callable[[str], str]) -> str:
+    named = list(map(code, files))
+    return named[0] if len(named) == 1 else f"{', '.join(named[:-1])} and {named[-1]}"
+
+
+def _requirements_line(key: tuple[str, ...], files: list[str], code: Callable[[str], str]) -> str:
+    """The line for _requirements_parts' `key`, naming every file it's for."""
+    kind, *rest = key
+    if kind == "change":
+        what, *pins = rest
+        return f"In {_files(files, code)}, change the {what} to {', '.join(map(code, pins))}."
+    options = " ".join(f"--upgrade-package {p}" for p in rest)
+    one = len(files) == 1
+    return (
+        f"{_files(files, code)} pin{'s' * one} hashes, so instead of editing the pins to "
+        f"{', '.join(map(code, rest))}, regenerate {'it' if one else 'each'}: {code(f'pip-compile {options}')}, or "
+        f"{code(f'uv pip compile {options}')} with the options you made it with."
+    )
+
+
+def _shared_parts(source: Source, cells: list[Cell]) -> list[tuple[tuple[str, ...], str]] | None:
+    """_requirements_parts for a requirements file whose how() lines are just those, so the same line for two inputs
+    can name both (#868); None for any other input, whose lines stay its own."""
+    if (
+        source.kind != "requirements"
+        or (_hashed(cells) and _export_header(source) is not None)
+        or _cutoff_lines(cells, _plain)
+        or any(_no_edit(c) or _blocking(c, "constraint") for c in cells)
+    ):
+        return None
+    return _requirements_parts(source, cells)
 
 
 def _what(cells: list[Cell]) -> str:
@@ -1995,6 +2384,7 @@ def _why_not_looked_up(cells: list[Cell], not_looked_up: dict[int, str]) -> list
 
 REASON_TEXT = {
     NO_NEWER: "no newer release has a wheel",
+    SDIST_ONLY: "publishes no wheel for any Python or platform, only its sdist (every install builds it)",
     LOSES: "every newer release with a wheel drops one it has elsewhere",
     UV_MAY_FORK: "every newer release with a wheel drops one it has on another Python",
     NO_BINARY: "--no-binary, so pip uses no wheel for it",
@@ -2002,7 +2392,19 @@ REASON_TEXT = {
 }
 
 
+def _python_order(version: str) -> tuple[tuple[int, ...], bool]:
+    """`3.9` before `3.13` before `3.13t`."""
+    return tuple(int(part) for part in version.removesuffix("t").split(".")), version.endswith("t")
+
+
 def _reason(reason: str, cs: list[Cell], multi_py: bool) -> str:
+    if reason == SDIST_ONLY:  # the same for every target, so none is named
+        return REASON_TEXT[reason]
+    if reason == PYTHON_EXCLUDED:  # named by its Python, not its targets (#1077)
+        specs = sorted({c.python_excluded for c in cs if c.python_excluded})
+        pythons = sorted({c.target.python for c in cs}, key=_python_order)
+        verb = "leave" if len(specs) > 1 or len(pythons) > 1 else "leaves"
+        return f"the release's Requires-Python ({' and '.join(specs)}) {verb} out Python {' and '.join(pythons)}"
     text = f"{REASON_TEXT[reason]} for {_labels(cs, multi_py)}"
     drops = list(dict.fromkeys(c.drops for c in cs if c.drops))
     if reason == HELD_BACK:  # the newer release with the wheel, what rules it out, and what brings that in
@@ -2048,7 +2450,12 @@ def _none_line(name: str, pinned: str, cs: list[Cell], multi_py: bool, ask: str 
         where = "" if folder is None else " in the project folder" if folder == "." else f" in {code(folder)}"
         line += f"; uv may fork {code(name)} per Python: try {code(command)}{where} and run wheelgap again"
     # Asking upstream helps only where no release has the wheel, not for a wheel dropped elsewhere or --no-binary.
-    return line + (f"; ask for a wheel: {ask}" if ask and any(c.reason == NO_NEWER for c in cs) else "")
+    if ask and any(c.reason in NO_WHEEL_YET for c in cs):
+        line += f"; ask for a wheel: {ask}"
+    elif ask and any(c.reason == PYTHON_EXCLUDED for c in cs):
+        # A wheel wouldn't help: the release's own Requires-Python leaves the Python out (#1077).
+        line += f"; ask the maintainers to support it: {ask}"
+    return line
 
 
 # What build_packages leaves out, in the text, Markdown and MCP output alike: [build-system] requires name the build
@@ -2056,6 +2463,26 @@ def _none_line(name: str, pinned: str, cs: list[Cell], multi_py: bool, ask: str 
 BUILD_TOOLS_ONLY = (
     "these are build tools only: libraries the package links against (e.g. libxml2 and libxslt for lxml) aren't named"
 )
+# The same, for a line that names a BLAS/LAPACK library too (build.LINKS: scipy).
+BUILD_TOOLS_AND_BLAS = (
+    "these are build tools and a BLAS/LAPACK library: other libraries the package links against (e.g. libxml2 and "
+    "libxslt for lxml) aren't named"
+)
+
+# The same, where the package needs a BLAS/LAPACK library (scipy) but the distro has no command for it that works in a
+# fresh image (RHEL and Amazon Linux: openblas-devel is in CodeReady Linux Builder, PowerTools on RHEL 8).
+BUILD_TOOLS_BLAS_UNNAMED = (
+    "these are build tools only: it also needs a BLAS/LAPACK library, which isn't named here because openblas-devel "
+    "is in CodeReady Linux Builder (PowerTools on RHEL 8), which a fresh image doesn't enable; other libraries the "
+    "package links against (e.g. libxml2 and libxslt for lxml) aren't named either"
+)
+
+
+def build_clause(packages: SystemPackages) -> str:
+    """What a build_packages answer leaves out."""
+    if BLAS in packages.unnamed:
+        return BUILD_TOOLS_BLAS_UNNAMED
+    return BUILD_TOOLS_AND_BLAS if BLAS in packages.needs else BUILD_TOOLS_ONLY
 
 
 def build_text(packages: SystemPackages, labels: str, code: Callable[[str], str] = _plain) -> str:
@@ -2070,7 +2497,20 @@ def build_text(packages: SystemPackages, labels: str, code: Callable[[str], str]
         extra.append(f"and {' '.join(map(code, packages.distro_python))} with the distro's own Python")
     if RUST in packages.needs:
         extra.append("or rustup from https://rustup.rs where the distro's Rust is older than the package needs")
-    return text + (f" ({'; '.join(extra)})" if extra else "") + f"; {BUILD_TOOLS_ONLY}"
+    text += (f" ({'; '.join(extra)})" if extra else "") + f"; {build_clause(packages)}"
+    if packages.prebuilt is not None:  # the distro's own build of the package, another way out of the source build
+        version, install = packages.prebuilt[1:]
+        text += (
+            f". {_release_label(packages.prebuilt_release)} also packages {version}, which the requirement accepts, "
+            f"for its own python3 ({PREBUILT_PYTHON}; a venv or uv environment won't see it): {code(install)}"
+        )
+    return text
+
+
+def _release_label(release: str | None) -> str:
+    """'debian-12' -> 'Debian 12', for the line that names the release whose package is on offer."""
+    name, _, version = (release or "").partition("-")
+    return f"{name.capitalize()} {version}".strip()
 
 
 def _build_lines(cs: list[Cell], multi_py: bool, code: Callable[[str], str]) -> list[str]:
@@ -2167,10 +2607,28 @@ def _lines(
             up.append(line + (f" ({'; '.join(notes)})" if notes else ""))
     split = _split(upgrades)
     ways: list[str] = []
+    # The same line for two requirements files (the same pins) is one line naming both (#868): where it goes in
+    # `ways`, and the files.
+    slots: list[tuple[int, tuple[str, ...]]] = []
+    shared: dict[tuple[str, ...], list[str]] = {}
     # A split package's pins aren't in the how line (one file can't pin two releases of it), except for a uv.lock's
     # bare --upgrade-package NAME.
     for cs in _by_source([c for c in upgrades if c.row.package.name not in split or c.source.kind == "uv"]).values():
-        ways += how(cs[0].source, cs, code)
+        parts = _shared_parts(cs[0].source, cs)
+        if parts is None:
+            ways += how(cs[0].source, cs, code)
+            continue
+        for key, file in parts:
+            if key not in shared:
+                ways.append("")
+                shared[key] = []
+                slots.append((len(ways) - 1, key))
+            if file not in shared[key]:
+                shared[key].append(file)
+    for i, key in slots:
+        ways[i] = _requirements_line(key, shared[key], code)
+    # A file a shared line names (a -r include) may also be in another input's own lines: say it once.
+    ways = list(dict.fromkeys(ways))
     for name in split:
         ways.append(_split_line(name, [c for c in upgrades if c.row.package.name == name], multi_py, code))
     if upgrades:
@@ -2182,6 +2640,7 @@ def _lines(
             for (name, pinned, _), cs in _by_package([c for c in cells if c.kind == NONE and c.reason in which]).items()
             for line in [
                 item + _none_line(name, pinned, cs, multi_py, issues_urls.get(id(cs[0].row.package)), code),
+                *(f"{' ' * len(item)}  {u}" for u in _upstream_lines(name, cs, multi_py)),
                 *(f"{' ' * len(item)}  {b}" for b in _build_lines(cs, multi_py, code)),
             ]
         ]
@@ -2343,6 +2802,13 @@ def to_json(cell: Cell) -> dict[str, object]:
         "abi3_only": cell.abi3_only,
         "build_packages": None if cell.build is None else build_json(cell.build),
     }
+    if cell.upstream is not None:  # only when the tracker's feed says where the wheel stands (#1030)
+        out["upstream"] = upstream.to_json(cell.row.package.name, cell.upstream)
+    if cell.reason == HELD_BACK:  # what the text's no-fix line names: the newer release, and what rules it out
+        out["newer"] = cell.version
+        out["held_by"] = [{"package": p, "requires": req} for p, req in dict.fromkeys(cell.held)]
+    if cell.reason == PYTHON_EXCLUDED:  # the Requires-Python the line names (#1077)
+        out["requires_python"] = cell.python_excluded
     if cell.reason in (LOSES, UV_MAY_FORK):  # what the text's no-fix line says too (#827)
         # Labelled as the row's results are: with the Python when the run checks more than one.
         multi_py = len({t.python for t in cell.row.results}) > 1
@@ -2368,4 +2834,17 @@ def build_json(packages: SystemPackages) -> dict[str, object]:
         "packages": list(packages.packages),
         "needs": list(packages.needs),
         "distro_python": list(packages.distro_python),
+        **(
+            {
+                "prebuilt": {
+                    "package": packages.prebuilt[0],
+                    "version": packages.prebuilt[1],
+                    "command": packages.prebuilt[2],
+                    "release": packages.prebuilt_release,
+                    "python": PREBUILT_PYTHON,
+                }
+            }
+            if packages.prebuilt is not None
+            else {}
+        ),
     }

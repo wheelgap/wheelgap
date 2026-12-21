@@ -1,4 +1,5 @@
-"""--from-log: the packages a failed pip, uv, Poetry or PDM install log says didn't build, with their logged versions.
+"""--from-log: the packages a failed pip, uv, Poetry or PDM install log says didn't build, with their logged versions,
+and, in a log with no failure, the packages a pip or uv install built from source on the way (a slow install).
 
 The log is untrusted text. Only a few exact message shapes count, and a failure that can't be read is an error, never
 a guess.
@@ -7,10 +8,13 @@ a guess.
 from __future__ import annotations
 
 import codecs
+import math
 import re
 import shlex
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO
 
@@ -30,12 +34,14 @@ from .sources import _NAME_RE, Source, SourceError, requirement_to_package
 MAX_LOG_BYTES = 8 * 1024 * 1024
 # More failures than this is a broken build environment, not a few packages without wheels.
 MAX_FAILURES = 50
+# More packages built than this isn't a few missing wheels either: an install that refuses wheels (--no-binary :all:).
+MAX_BUILT = 100
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")  # GitHub Actions' prefix on each log line
 # Docker BuildKit's plain progress output: `#12 28.56 ` (step and seconds) on each line of a RUN's output, and `28.56 `
 # alone in the failed step's excerpt that `docker build` prints at the end.
-_BUILDKIT = re.compile(r"(?:#(?P<step>\d+) )?\d+\.\d+(?: |$)")
+_BUILDKIT = re.compile(r"(?:#(?P<step>\d+) )?(?P<seconds>\d+\.\d+)(?: |$)")
 _NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
 # pip's own lines, not a build's output (which pip indents further): `Collecting cryptography==43.0.0 (from ...)`,
 # `Collecting cryptography>=42`, `Collecting x @ https://...`; `  Downloading cryptography-43.0.0.tar.gz (686 kB)`,
@@ -97,6 +103,25 @@ _PIP_SUMMARY = re.compile(r"(?:ERROR: )?Failed to build ([^`'\"]+)$")
 # never in a build's output.
 _UV = re.compile(r"\s*(?:×|├─▶|╰─▶|error:|Caused by:)\s*Failed to (?:download and )?build:? `([^`]*)`")
 _UV_NAME_VERSION = re.compile(rf"({_NAME})(?:==(\S+))?")
+# uv, for each package it builds from source: `   Building oss2==2.18.4`, then `      Built oss2==2.18.4` once it's
+# built. A local project or a URL is `Built myproj @ file:///...`, which isn't NAME==VERSION, so it doesn't count.
+_UV_BUILT = re.compile(rf" {{0,8}}Built ({_NAME})==(\S+)\s*$")
+# pip, for each wheel it builds: `  Created wheel for lxml: filename=lxml-5.2.1-cp313-cp313-linux_x86_64.whl
+# size=... sha256=...`. It's the only line that names the version built.
+_PIP_CREATED = re.compile(rf" {{0,2}}Created wheel for ({_NAME}): filename=(\S+)")
+# The end of an install that worked: uv's `Installed 286 packages in 7.52s`, pip's `Successfully installed ...`. Under
+# `pip -v` the pip that installs a build's dependencies prints its own, indented further (and its `Created wheel for`
+# lines too, which is why _PIP_CREATED allows only pip's own two spaces).
+_FINISHED = re.compile(r"(?:Installed \d+ packages? in |Successfully installed )")
+# pip's `Successfully built lz4 pyyaml`: the end of `pip wheel`, which builds without installing (a Docker builder
+# stage's `pip wheel -w /wheels -r requirements.txt`). It finishes the pip builds it names.
+_PIP_BUILT = re.compile(r"Successfully built (.+)$")
+# A run's own error line (at column 0, or uv's `  ×`), after which what it built may not be installed. pip's notice
+# about dependency conflicts (`ERROR: pip's dependency resolver does not currently take into account ...`) comes
+# after a finished install and isn't one.
+_RUN_ERROR = re.compile(r" {0,2}(?:error:|ERROR:|×)(?! pip's dependency resolver)")
+# Old pip's `Collecting foo from git+https://...#egg=foo`, a VCS or URL install written without `@`.
+_COLLECT_FROM_URL = re.compile(r"\s+from (?:[a-z]+\+)?(?:https?|file|ssh|git)://")
 # uv's own lines, matched at column 0 (a build's output is indented): `Using CPython 3.13.1 interpreter at:
 # /usr/local/bin/python3`, a uv-managed Python's `Using CPython 3.12.15` or `Using CPython 3.14.0+freethreaded`, and
 # uv pip's `Using Python 3.12.3 environment at: .venv`.
@@ -573,6 +598,150 @@ def build_stopped_on(text: str, name: str) -> list[tuple[str, str]]:
                     results.append((line.strip(), meaning))
 
     return results
+_UV_BUILDING = re.compile(rf" {{0,8}}Building ({_NAME})==(\S+)\s*$")
+_PIP_BUILD_STARTED = re.compile(rf" {{0,2}}Building wheel for ({_NAME}) \(.*?\)(?::| \.\.\.) started\s*$")
+
+
+def build_durations(text: str) -> dict[tuple[str, Version], float]:
+    """Elapsed seconds for unambiguous, timestamped build pairs in the same installer and BuildKit step."""
+    starts: dict[tuple[str | None, str, bool, str, Version | None], float] = {}
+    measured: dict[tuple[str, Version], float] = {}
+    ambiguous: set[tuple[str, Version]] = set()
+    for line in _ANSI.sub("", text).splitlines():
+        timestamp = _TIMESTAMP.match(line)
+        if timestamp:
+            line = line[timestamp.end() :]
+        prefix = _BUILDKIT.match(line)
+        step = prefix.group("step") if prefix else None
+        if prefix:
+            line = line[prefix.end() :]
+        if _FINISHED.match(line) or _PIP_BUILT.match(line) or _RUN_ERROR.match(line):
+            for key in [key for key in starts if key[0] == step]:
+                del starts[key]
+            continue
+        if prefix:
+            clock = "buildkit"
+            now = float(prefix.group("seconds"))
+            if not math.isfinite(now):
+                continue
+        elif timestamp:
+            clock = "actions"
+            try:
+                now = datetime.fromisoformat(timestamp.group().strip()).timestamp()
+            except ValueError:
+                continue
+        else:
+            continue
+        uv_started = _UV_BUILDING.fullmatch(line)
+        uv_built = _UV_BUILT.fullmatch(line)
+        pip_started = _PIP_BUILD_STARTED.fullmatch(line)
+        pip_built = _PIP_CREATED.match(line)
+        by_uv = bool(uv_started or uv_built)
+        match = uv_started or uv_built or pip_started or pip_built
+        if not match:
+            continue
+        name = canonicalize_name(match.group(1))
+        version: Version | None = None
+        try:
+            if by_uv:
+                version = Version(match.group(2))
+            elif pip_built:
+                wheel_name, version, _, _ = parse_wheel_filename(match.group(2))
+                if wheel_name != name:
+                    continue
+        except (InvalidWheelFilename, InvalidVersion):
+            continue
+        key = (step, clock, by_uv, name, version if by_uv else None)
+        if uv_started or pip_started:
+            starts[key] = now
+        elif (started := starts.pop(key, None)) is not None and now >= started and version is not None:
+            result = (name, version)
+            if result in measured:
+                ambiguous.add(result)
+            measured[result] = round(now - started, 3)
+    return {key: seconds for key, seconds in measured.items() if key not in ambiguous}
+
+
+def built_packages(text: str) -> list[tuple[str, str, bool]]:
+    """(name, version, built by uv) of each package the log says was built from source and installed, in the order
+    the log names them: uv's `Built NAME==VERSION`, and pip's `Created wheel for NAME: filename=...` for a package
+    the log collects from an index in the same pip run (a column-0 `Collecting NAME` line not followed by `@` or a
+    URL). A local project, an editable install and a URL are the project itself, not a missing wheel, so they don't
+    count. For a log failed_builds finds no failure in: a slow install, which works but builds on the way. Only builds
+    an install finished after count (uv's `Installed N packages`, pip's `Successfully installed`, or `pip wheel`'s
+    `Successfully built NAME` for the builds it names), and none if a column-0 error follows the last one, unless
+    BuildKit puts it in a different step. A failure wheelgap can't read must stay an error.
+    """
+    built: dict[str, tuple[str, str, bool]] = {}
+    pending: list[tuple[str, str, bool]] = []  # built since the last finished install
+    indexed: set[str] = set()  # pip: names collected from an index in this run
+    build_steps: set[str | None] = set()  # BuildKit steps that built packages, or None for unnumbered lines
+    failed_steps: set[str | None] = set()  # a column-0 error since the step's last finished install
+    for step, line in _plain_lines(text):
+        if _FINISHED.match(line):
+            for done in pending:
+                _add_built(built, done)
+            pending.clear()
+            indexed.clear()  # the next pip run starts afresh
+            # Only a retry in the same step can clear its error. Without a step, keep the last finish as before.
+            if step is None:
+                failed_steps.clear()
+            else:
+                failed_steps.difference_update((step, None))
+            continue
+        if m := _PIP_BUILT.match(line):
+            names = {canonicalize_name(n) for n in m.group(1).split()}
+            for done in [f for f in pending if not f[2] and canonicalize_name(f[0]) in names]:
+                _add_built(built, done)
+                pending.remove(done)
+            continue
+        if _RUN_ERROR.match(line):
+            if step is None or step in build_steps:
+                failed_steps.add(step)
+            elif None in build_steps:
+                failed_steps.add(None)
+        if m := _COLLECT.match(line):
+            key = canonicalize_name(m.group(1))
+            if m.group(2).lstrip().startswith("@") or _COLLECT_FROM_URL.match(m.group(2)):
+                indexed.discard(key)
+            else:
+                indexed.add(key)
+            continue
+        found: tuple[str, str, bool] | None = None
+        if (m := _UV_BUILT.fullmatch(line)) and _NAME_RE.fullmatch(m.group(1)) and _is_version(m.group(2)):
+            found = (m.group(1), m.group(2), True)
+        elif (m := _PIP_CREATED.match(line)) and canonicalize_name(m.group(1)) in indexed:
+            try:
+                wheel_name, wheel_version, _, _ = parse_wheel_filename(m.group(2))
+            except (InvalidWheelFilename, InvalidVersion):
+                continue
+            if canonicalize_name(wheel_name) == canonicalize_name(m.group(1)):
+                found = (m.group(1), str(wheel_version), False)
+        if found is not None:
+            pending.append(found)
+            build_steps.add(step)
+    if failed_steps:
+        return []
+    return list(built.values())
+
+
+def _add_built(built: dict[str, tuple[str, str, bool]], found: tuple[str, str, bool]) -> None:
+    key = canonicalize_name(found[0])
+    if key in built:
+        name, version, by_uv = built[key]
+        if Version(version) != Version(found[1]):
+            raise SourceError(
+                f"--from-log: the log says it built {name} at more than one version; refusing to guess "
+                f"(check {name}==VERSION directly)"
+            )
+        built[key] = (name, version, by_uv or found[2])
+        return
+    built[key] = found
+    if len(built) > MAX_BUILT:
+        raise SourceError(
+            f"--from-log: the log built more than {MAX_BUILT} packages from source, which looks like an install "
+            "that refused wheels (such as --no-binary :all:) rather than missing wheels"
+        )
 
 
 def _command_pins(args: str) -> tuple[list[tuple[str, Version | None]], bool]:
@@ -654,16 +823,15 @@ def log_source(failures: list[tuple[str, str | None]]) -> Source:
     return source
 
 
-def _plain_lines(text: str) -> list[str]:
-    """Log lines with colour codes, GitHub Actions timestamps and BuildKit prefixes skipped."""
-    lines: list[str] = []
+def _plain_lines(text: str) -> Iterator[tuple[str | None, str]]:
+    """BuildKit step (if known) and log line without colour codes, GitHub Actions timestamps or BuildKit prefixes."""
     for line in _ANSI.sub("", text).splitlines():
         if m := _TIMESTAMP.match(line):
             line = line[m.end() :]
         if m := _BUILDKIT.match(line):
-            line = line[m.end() :]
-        lines.append(line)
-    return lines
+            yield m.group("step"), line[m.end() :]
+        else:
+            yield None, line
 
 
 def _pip_build_platform(name: str) -> str | None:
@@ -704,7 +872,7 @@ def log_install_target(text: str, *, need_python: bool = True, need_platform: bo
     platforms: dict[str, str] = {}
     named: set[str] = set()  # each platform the pip paths name, `linux-*` ones as named, the others as mapped
     unmapped: list[str] = []
-    for line in _plain_lines(text):
+    for _, line in _plain_lines(text):
         if m := _UV_INTERPRETER.match(line):
             pythons[f"{m.group(1)}.{int(m.group(2))}" + ("t" if m.group(3) else "")] = "uv interpreter line"
         elif m := _UV_ENVIRONMENT.match(line):

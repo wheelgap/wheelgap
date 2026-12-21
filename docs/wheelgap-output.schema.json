@@ -13,6 +13,10 @@
             "description": "Labels of the inputs that were checked (lockfiles, requirements files, or package names): a file's name, or for the one input found in a directory's subfolder its path in that directory, and for inputs that would share a label (two requirements.txt in different folders) each one's path from the current folder, with / separators.",
             "items": {"type": "string"}
         },
+        "dockerfile_stage": {
+            "type": ["string", "null"],
+            "description": "With --dockerfile, the --dockerfile-target stage read (lowercased), or null for the last stage."
+        },
         "dockerfile_inputs": {
             "type": "array",
             "description": "With --dockerfile-inputs, the Dockerfile RUN line that installs each input file.",
@@ -59,7 +63,7 @@
                     },
                     "kind": {
                         "type": "string",
-                        "description": "What was left out or assumed: image-not-read, image-libc, passed-over:CLASS, arg-unset, arg-value, system-python-packages or kept-version."
+                        "description": "What was left out or assumed: image-not-read, image-libc, passed-over:CLASS, arg-unset, arg-value, system-python-packages, local-project or kept-version."
                     },
                     "message": {"type": "string", "description": "The note as printed on stderr."},
                     "lines": {
@@ -153,6 +157,31 @@
                 }
             }
         },
+        "from_log": {
+            "type": "object",
+            "description": "Present only with --from-log: which kind of install log was read. Absent without --from-log. --markdown says the same in one line under the heading (\"The install log has failed builds\" or \"The install log built these from source\").",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": {
+                "kind": {"enum": ["failed", "built"], "description": "failed when the log is a failed install (the packages checked failed to build), built when it is a slow one (no failed build; the packages checked were built from source on the way)."}
+            }
+        },
+        "from_log_notes": {
+            "type": "array",
+            "description": "Present only with --from-log, [] in the usual case: what --from-log assumed, and versions the log doesn't name. --markdown adds each message as a note line.",
+            "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "message"],
+                "properties": {
+                    "name": {"type": "string", "description": "Package name as written in the input. Present except for kind assumed-target."},
+                    "version": {"type": "string", "description": "The release checked. Present except for kind assumed-target."},
+                    "kind": {"enum": ["latest", "sdist-only", "assumed-target", "build-duration"], "description": "latest: the package was checked at its latest release because the log doesn't name its version. sdist-only: a built release that publishes no wheel for any Python or platform, only its sdist. assumed-target: which Python and platform were checked, and where each came from, when -p or -t wasn't given. build-duration: how long a source build took, when the log has timestamps."},
+                    "build_seconds": {"type": "number", "description": "kind build-duration only: seconds between the build's start and end lines (BuildKit step time or GitHub Actions timestamps). Builds can overlap, so these aren't shares of the install time."},
+                    "message": {"type": "string", "description": "The note as printed on stderr."}
+                }
+            }
+        },
         "targets": {
             "type": "array",
             "description": "The platforms and Pythons that were checked. Each package's results, rejected and via keys are these labels.",
@@ -168,6 +197,10 @@
                     "python": {
                         "type": "string",
                         "description": "Python version, with a trailing t for free-threaded builds."
+                    },
+                    "python_patch": {
+                        "type": "string",
+                        "description": "Exact final Python patch version, such as 3.9.1, when pinned; omitted otherwise."
                     },
                     "platform": {
                         "type": "string",
@@ -382,7 +415,7 @@
                 "gaps": {"type": "integer", "minimum": 0, "description": "Gap cells: the sum of the other five."},
                 "upgrade": {"type": "integer", "minimum": 0, "description": "Gap cells a newer official release fixes."},
                 "gap_wheel": {"type": "integer", "minimum": 0, "description": "Gap cells no newer release fixes (or whose releases weren't looked up) but an unofficial gap wheel fills."},
-                "none": {"type": "integer", "minimum": 0, "description": "Gap cells with no fix known: kind none with reason no_newer_release, loses_wheel or no_binary."},
+                "none": {"type": "integer", "minimum": 0, "description": "Gap cells with no fix known: kind none with reason no_newer_release, sdist_only, python_excluded, loses_wheel, no_binary or held_back."},
                 "not_looked_up": {"type": "integer", "minimum": 0, "description": "Gap cells of kind none with reason not_looked_up: not checked for an upgrade, so not known to have no fix."},
                 "uv_may_fork": {"type": "integer", "minimum": 0, "description": "Gap cells of kind none with reason uv_may_fork."}
             }
@@ -394,16 +427,17 @@
             "required": ["complete", "installer", "file", "table", "shared", "settings", "targets", "allowed", "split", "unknown", "missing", "direct", "uncovered", "narrowed"],
             "properties": {
                 "complete": {"type": "boolean"},
-                "installer": {"enum": ["uv", "pip"]},
-                "file": {"type": "string", "description": "Where the settings go: for a uv.lock, the file uv reads the project's settings from (a uv.toml beside it wins over pyproject.toml; a parent folder's file when the project has none; else pyproject.toml), named relative to the lock's folder when it's there; for a requirements file, the file itself."},
-                "table": {"type": ["string", "null"], "description": "uv: the table the keys go in ([tool.uv] in a pyproject.toml); null in a uv.toml and for pip."},
+                "installer": {"enum": ["uv", "pip", "poetry", "pdm"], "description": "uv for a uv.lock; pip for a requirements file and a pylock.toml (pip's options); poetry (from 0.20.0 on) for a poetry.lock; pdm (from 0.20.0 on) for a pdm.lock."},
+                "file": {"type": "string", "description": "Where the settings go: for a uv.lock, the file uv reads the project's settings from (a uv.toml beside it wins over pyproject.toml; a parent folder's file when the project has none; else pyproject.toml), named relative to the lock's folder when it's there; for a requirements file, the file itself; for a poetry.lock, poetry.toml beside it; for a pdm.lock, pyproject.toml beside it; for a pylock.toml, the lock itself, though its options go on the install command (see command)."},
+                "table": {"type": ["string", "null"], "description": "uv: the table the keys go in ([tool.uv] in a pyproject.toml); [installer] for poetry; [tool.pdm.resolution] for pdm; null in a uv.toml and for pip."},
                 "shared": {"type": "boolean", "description": "uv: file is a parent folder's, so the settings apply to every project under it."},
-                "settings": {"type": "string", "description": "The lines to add, newline-terminated: no-build = true and no-binary-package (in table, if it isn't null), or --only-binary :all: then one --no-binary line per allowed package, in that order (pip drops a --no-binary that comes before --only-binary :all:). With format, uv's environment variables instead: UV_NO_BUILD=1 and a space-separated UV_NO_BINARY_PACKAGE, ENV-prefixed (and the list quoted) for a Dockerfile."},
+                "settings": {"type": "string", "description": "The lines to add, newline-terminated: no-build = true and no-binary-package (in table, if it isn't null), or --only-binary :all: then one --no-binary line per allowed package, in that order (pip drops a --no-binary that comes before --only-binary :all:), or, for poetry and pdm, only-binary = [\":all:\"] and no-binary (in table). With format, uv's environment variables instead: UV_NO_BUILD=1 and a space-separated UV_NO_BINARY_PACKAGE, ENV-prefixed (and the list quoted) for a Dockerfile."},
+                "command": {"type": "string", "description": "Present only for a pylock.toml (from 0.20.0 on): the install command with settings on it, in order, as one line: pip install -r pylock.toml --only-binary :all: --no-binary NAME. pip 26.3 or later; uv pip install -r takes the same options."},
                 "format": {"enum": ["env", "dockerfile"], "description": "Present only with --lockdown-format: the form settings take, instead of settings-file lines. file, table and shared then still describe the settings file, which these lines don't go in."},
                 "targets": {"type": "array", "items": {"type": "string"}, "description": "The targets the settings hold for: those checked that can build from source."},
                 "allowed": {
                     "type": "array",
-                    "description": "Packages the settings let build: index packages that build on every target they install on, and uv.lock packages from a git, path, directory or sdist URL source (uv builds those from source).",
+                    "description": "Packages the settings let build: index packages that build on every target they install on, and uv.lock packages from a git, path, directory or sdist URL source (uv builds those from source), and pylock.toml directory, vcs and non-wheel archive entries (uv pip builds those only when listed).",
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
@@ -412,7 +446,7 @@
                             "name": {"type": "string"},
                             "version": {"type": ["string", "null"], "description": "null when rows of different versions share the name."},
                             "builds_on": {"type": "array", "items": {"type": "string"}, "description": "Index packages: the targets where it builds."},
-                            "source": {"type": "string", "description": "Non-index packages: the lock's source kind (git, path, directory, url, editable)."}
+                            "source": {"type": "string", "description": "Non-index packages: the lock's source kind (git, path, directory, url, editable; vcs, directory, archive for a pylock.toml)."}
                         }
                     }
                 },
@@ -450,7 +484,7 @@
                 },
                 "direct": {
                     "type": "array",
-                    "description": "Requirements files: requirements given by path, URL or -e (not a wheel), which pip builds whatever --only-binary says.",
+                    "description": "Requirements files: requirements given by path, URL or -e (not a wheel), which pip builds whatever --only-binary says; poetry.lock and pdm.lock: git, path, file or URL dependencies, which Poetry and PDM build whatever only-binary says.",
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
@@ -459,7 +493,37 @@
                     }
                 },
                 "uncovered": {"type": ["string", "null"], "description": "Why some of what installs wasn't checked (a requirements file's dependencies, without --deps or a compiled file), making complete false; otherwise null."},
-                "narrowed": {"type": "boolean", "description": "uv: --extra, --group, --no-dev or --only-group checked only some of the lock's extras and groups, so the settings cover only those."}
+                "narrowed": {"type": "boolean", "description": "uv, poetry and pdm: --extra, --group, --no-dev or --only-group checked only some of the lock's extras and groups, so the settings cover only those."}
+            }
+        },
+
+        "targets_from": {
+            "type": "object",
+            "description": "Present from 0.20.0 on: where the Pythons and the targets came from, one entry per axis that isn't the default, in the shape the MCP check_project tool returns. Flags win over pyproject.toml [tool.wheelgap], which wins over the project's own .python-version and [tool.uv] required-environments, which win over a gh: repository's CI workflows; the default Python and platforms leave the entry out.",
+            "additionalProperties": false,
+            "properties": {
+                "python": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["source", "values"],
+                    "description": "The Pythons checked, and what named them.",
+                    "properties": {
+                        "source": {"type": "string", "description": "-p, pyproject.toml [tool.wheelgap], .python-version or CI; for gh:OWNER/NAME, CI is the repository's workflows at the commit read"},
+                        "values": {"type": "array", "items": {"type": "string"}, "description": "The Pythons as written."},
+                        "findings": {"type": "array", "items": {"type": "object"}, "description": "With CI: one entry per line of a workflow that names a Python (python, file, line, from), as --suggest-targets --json has them. Never empty when source is CI: left out otherwise."}
+                    }
+                },
+                "targets": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["source", "values"],
+                    "description": "The platforms checked, and what named them.",
+                    "properties": {
+                        "source": {"type": "string", "description": "-t, pyproject.toml [tool.wheelgap], pyproject.toml [tool.uv] required-environments or CI; for gh:OWNER/NAME, CI is the repository's workflows at the commit read"},
+                        "values": {"type": "array", "items": {"type": "string"}, "description": "The platforms as written."},
+                        "findings": {"type": "array", "items": {"type": "object"}, "description": "With CI: one entry per line of a workflow that names a platform (target, file, line, from), as --suggest-targets --json has them. Never empty when source is CI: left out otherwise."}
+                    }
+                }
             }
         },
         "summary": {
@@ -544,10 +608,23 @@
                     "type": ["string", "null"],
                     "description": "Present from 0.12.0 on (older versions don't write it), with --explain: the package's issue tracker URL from its PyPI metadata (or GitHub /issues fallback), or null if none was found or the package's index isn't known to be PyPI."
                 },
+                "tracker_url": {
+                    "type": "string",
+                    "description": "Present from 0.20.0 on (older versions don't write it), for a package with a gap: its page on the wheelgap coverage tracker (https://wheelgap.github.io/tracker/p/NAME/, NAME the normalized name). Left out unless the package is known to come from PyPI and the tracker has a page for it (its top 5,000), and always with --offline, --index-url or a WHEELGAP_INDEX_URL mirror, or when the tracker's package list couldn't be read."
+                },
                 "build_requires": {
                     "type": ["array", "null"],
                     "items": {"type": "string"},
                     "description": "Present from 0.10.0 on (older versions don't write it), with --explain --build-info: the [build-system] requires of the release's sdist, normalized (name, extras, version range) and limited to those whose marker holds on a target in rejected that is source; null when there is no source build or no answer (the sdist isn't positively from PyPI, couldn't be read, or pip could read another pyproject.toml from it)."
+                },
+                "build_needs": {
+                    "type": ["object", "null"],
+                    "description": "With --explain --build-info: for each target in rejected that is source, keyed by target label, what the build needs line names for it, in its order: a Rust toolchain, CMake and a C/C++ compiler, a C/C++ compiler, a Fortran compiler. Only what the sdist proves, from the [build-system] requires whose marker holds on that target and its root meson.build or CMakeLists.txt, so an empty list means none is proven, not that nothing is needed. null when there is no source build or no answer; an sdist with no [build-system] table can still have it while build_requires is null.",
+                    "additionalProperties": {"type": "array", "items": {"enum": ["a Rust toolchain", "CMake and a C/C++ compiler", "a C/C++ compiler", "a Fortran compiler"]}}
+                },
+                "no_compiled_files": {
+                    "type": ["boolean", "null"],
+                    "description": "With --explain --build-info: true when the release's .tar.gz sdist, read for the targets in rejected that are source, has no compiled-language files and builds with a plain backend and plain build tools only (the text and Markdown tables mark those cells source*, and --explain says no compiled-language files in the sdist); false when it was read and that can't be said (compiled-language files, an extension-building setup.py, a backend or build requirement that may compile, or, with --explain --notes, a build lab result that failed or built an extension); null when there is no source build or no answer (not looked up, the sdist isn't positively from PyPI, couldn't be downloaded or read, was refused or over a size limit, a .zip sdist, a pass that was unsure, or an sdist with no [build-system] table that doesn't plainly have no compiled-language files). True doesn't mean the build needs no compiler: a build requirement can still compile."
                 },
                 "notes": {
                     "type": "array",
@@ -687,13 +764,17 @@
                             "url": {"type": "string", "description": "kind gap_wheel: where to download the wheel."},
                             "sha256": {"type": "string", "description": "kind gap_wheel: the wheel's SHA-256, as 64 lowercase hex digits."},
                             "unofficial": {"enum": [true], "description": "kind gap_wheel: always true: built by wheelgap from PyPI's sdist (https://wheelgap.github.io/wheels/), not by the package's maintainers."},
-                            "build_packages": {"type": ["object", "null"], "additionalProperties": false, "required": ["distro", "command", "packages", "needs", "distro_python"], "description": "Present from 0.15.0 on (older versions don't write it), kind none: with --build-info, for a reason other than not_looked_up or uv_may_fork on a Linux target that builds the release from source, the distro packages that provide what the sdist's [build-system] requires prove the build needs; null otherwise (no build info, no proven need, or another platform). Only what those requirements prove: these are build tools only, and a library the package links against (libxml2 and libxslt for lxml, BLAS, OpenSSL) isn't named.", "properties": {"distro": {"enum": ["Alpine", "Debian or Ubuntu", "RHEL or Amazon Linux"], "description": "Alpine for musl-* targets; RHEL or Amazon Linux (from 0.16.0 on) for x86_64, aarch64, ppc64le and s390x linux-* targets at glibc 2.28 or 2.34 (RHEL 8, RHEL 9 and their rebuilds, Amazon Linux 2023), a guess from the glibc floor alone; Debian or Ubuntu for other linux-* targets."}, "command": {"type": "string", "description": "What to run, as it stands in a fresh image: apk add --no-cache build-base, apt-get update && apt-get install -y build-essential, or dnf install -y gcc gcc-c++ make."}, "packages": {"type": "array", "items": {"type": "string"}, "description": "The packages command installs."}, "needs": {"type": "array", "items": {"type": "string"}, "description": "What they provide, as --explain's build needs line names it: a Rust toolchain, CMake and a C/C++ compiler, a C/C++ compiler."}, "distro_python": {"type": "array", "items": {"type": "string"}, "description": "Also needed when the build runs on the distro's own Python rather than a python:* image: python3-dev on Alpine, Debian and Ubuntu; on RHEL or Amazon Linux, python3-devel for the distro's default python3 (3.6 on RHEL 8, 3.9 on RHEL 9 and Amazon Linux 2023) and the target Python's own package otherwise, such as python3.12-devel (the Python headers): a C/C++ build needs them, and so may a Rust one that also compiles C through cffi (cryptography); extra but harmless for a PyO3-only build."}}},
+                            "upstream": {"type": "object", "additionalProperties": false, "required": ["state", "text", "url", "date", "where_to_ask", "last_release", "median_release_days"], "properties": {"text": {"type": ["string", "null"]}, "state": {"enum": ["none", "requested", "pr-open", "merged-unreleased", "released"]}, "url": {"type": ["string", "null"]}, "date": {"type": ["string", "null"]}, "where_to_ask": {"type": ["string", "null"]}, "last_release": {"type": ["string", "null"]}, "median_release_days": {"type": ["integer", "null"]}}},
+                            "build_packages": {"type": ["object", "null"], "additionalProperties": false, "required": ["distro", "command", "packages", "needs", "distro_python"], "description": "Present from 0.15.0 on (older versions don't write it), kind none: with --build-info, for a reason other than not_looked_up or uv_may_fork on a Linux target that builds the release from source, the distro packages that provide what the sdist's [build-system] requires and root meson.build / CMakeLists.txt prove the build needs; null otherwise (no build info, no proven need, or another platform). Only what those files prove: these are build tools only, and a library the package links against (libxml2 and libxslt for lxml, OpenSSL) isn't named, except a BLAS/LAPACK library for scipy (from 0.20.0 on), which its build docs name, on Alpine, Debian and Ubuntu.", "properties": {"distro": {"enum": ["Alpine", "Debian or Ubuntu", "RHEL or Amazon Linux"], "description": "Alpine for musl-* targets; RHEL or Amazon Linux (from 0.16.0 on) for x86_64, aarch64, ppc64le and s390x linux-* targets at glibc 2.28 or 2.34 (RHEL 8, RHEL 9 and their rebuilds, Amazon Linux 2023), a guess from the glibc floor alone; Debian or Ubuntu for other linux-* targets."}, "command": {"type": "string", "description": "What to run, as it stands in a fresh image: apk add --no-cache build-base, apt-get update && apt-get install -y build-essential, or dnf install -y gcc gcc-c++ make."}, "packages": {"type": "array", "items": {"type": "string"}, "description": "The packages command installs."}, "needs": {"type": "array", "items": {"type": "string"}, "description": "What they provide, as --explain's build needs line names it: a Rust toolchain, CMake and a C/C++ compiler, a C/C++ compiler, a Fortran compiler; and a BLAS/LAPACK library (scipy only, from 0.20.0 on), which --explain doesn't name."}, "distro_python": {"type": "array", "items": {"type": "string"}, "description": "Also needed when the build runs on the distro's own Python rather than a python:* image: python3-dev on Alpine, Debian and Ubuntu; on RHEL or Amazon Linux, python3-devel for the distro's default python3 (3.6 on RHEL 8, 3.9 on RHEL 9 and Amazon Linux 2023) and the target Python's own package otherwise, such as python3.12-devel (the Python headers): a C/C++ build needs them, and so may a Rust one that also compiles C through cffi (cryptography); extra but harmless for a PyO3-only build."}, "prebuilt": {"type": "object", "additionalProperties": false, "required": ["package", "version", "command", "release", "python"], "description": "Present from 0.20.0 on, and only when there is one: the distro's own build of the package itself, which is another way out of the source build. Named only when the caller explicitly named a Debian or Ubuntu release (--distro as a flag or in [tool.wheelgap], the --glibc flag, or a debian:/ubuntu: Dockerfile base checked at its own glibc), the target is linux-x86_64 or linux-aarch64, that release's own python3 is the Python checked, and the version it ships is one the project's requirement accepts (Debian 12's numpy 1.24.2 for a lock on 1.24.2 or for numpy>=1.20, not for a lock on 2.3.4). A python:* or uv image, the default glibc, a glibc in [tool.wheelgap], and Alpine, RHEL and Amazon Linux are never named: musl 1.2 is no single Alpine release, and glibc 2.34 is both RHEL 9 and Amazon Linux 2023, which ship different versions. `python` says which interpreter the command installs for: a venv or uv environment won't see it.", "properties": {"package": {"type": "string", "description": "The distro's package, such as python3-numpy."}, "version": {"type": "string", "description": "The version that release ships, such as 1.24.2: the upstream one, not the distro revision (1:1.24.2-1+deb12u1)."}, "command": {"type": "string", "description": "The command that installs it, as it stands in a fresh image: apt-get update && apt-get install -y python3-numpy."}, "release": {"type": "string", "description": "The release named by the caller, e.g. debian-12, ubuntu-22.04."}, "python": {"type": "string", "enum": ["/usr/bin/python3"], "description": "The interpreter the distro package is installed for; a venv or uv environment won't see it."}}}}},
                             "drops": {"type": ["object", "null"], "additionalProperties": false, "required": ["version", "targets"], "description": "From 0.15.0 on, kind none with reason loses_wheel or uv_may_fork: the nearest newer release with a wheel for this target (version) and the targets it has no wheel for that the checked release has one for (targets, labelled as in targets); null when wheelgap has no such release to name.", "properties": {"version": {"type": "string"}, "targets": {"type": "array", "items": {"type": "string"}}}},
                             "blocked": {"type": ["object", "null"], "additionalProperties": false, "required": ["file", "requirements", "allows", "via"], "description": "From 0.15.0 on, kind none with reason loses_wheel or uv_may_fork: when the project's own requirement (as constraint reads one) leaves out the release in drops, which would otherwise make the reason uv_may_fork, that requirement (allows is false); null otherwise.", "properties": {"file": {"type": "string"}, "requirements": {"type": "array", "items": {"type": "string"}}, "allows": {"type": "boolean"}, "via": {"enum": ["requirement", "constraint"]}}},
                             "try": {"type": "string", "description": "From 0.15.0 on, kind none with reason uv_may_fork: the command that may fix it, uv lock --upgrade-package NAME (with --script PATH for a script's lock); run it in try_in, then run wheelgap again."},
                             "try_in": {"type": ["string", "null"], "description": "From 0.15.0 on, kind none with reason uv_may_fork: the project folder to run try in (. for the current folder); null for a script's lock, whose try names the script."},
+                            "newer": {"type": ["string", "null"], "description": "From 0.19.0 on, kind none with reason held_back: the newer release with the wheel that held_by rules out."},
+                            "held_by": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["package", "requires"], "properties": {"package": {"type": "string"}, "requires": {"type": "string"}}}, "description": "From 0.19.0 on, kind none with reason held_back: each package whose requirement (requires) rules out newer; upgrade or relax it first."},
                             "abi3_only": {"type": "boolean", "description": "kind none: true when the target is free-threaded and the checked release has abi3 wheels for its platform, which free-threaded Python can't use (as --explain's reason says); the package needs a cpXYt (or abi3t) wheel."},
-                            "reason": {"enum": ["no_newer_release", "loses_wheel", "uv_may_fork", "not_looked_up", "no_binary", "held_back"], "description": "kind none: no_newer_release (no newer release has a wheel for this target), loses_wheel (every newer release with one drops a wheel this package has elsewhere), uv_may_fork (a uv.lock where what they drop is only another Python's wheel: uv may lock a release per Python, so try uv lock --upgrade-package NAME and check again), not_looked_up (the releases weren't looked up: the package isn't known to be from PyPI, the run uses another index, or the lookup failed; a line in the text output says which), no_binary (a requirements file's --no-binary: pip uses no wheel for it), held_back (from 0.15.0 on, with --deps: another package in the resolved tree requires a range that rules out the newer release with the wheel, so that package must be upgraded or relaxed first)."}
+                            "reason": {"enum": ["no_newer_release", "sdist_only", "python_excluded", "loses_wheel", "uv_may_fork", "not_looked_up", "no_binary", "held_back"], "description": "kind none: no_newer_release (no newer release has a wheel for this target), sdist_only (from 0.20.0 on: as no_newer_release, but the release publishes no wheel for any Python or platform, only its sdist, so no other Python or platform helps either), python_excluded (every file of the release, wheels and sdist, is ruled out only by its Requires-Python, which requires_python names: the maintainers don\u0027t need to build a wheel, they need to widen it), loses_wheel (every newer release with one drops a wheel this package has elsewhere), uv_may_fork (a uv.lock where what they drop is only another Python's wheel: uv may lock a release per Python, so try uv lock --upgrade-package NAME and check again), not_looked_up (the releases weren't looked up: the package isn't known to be from PyPI, the run uses another index, or the lookup failed; a line in the text output says which), no_binary (a requirements file's --no-binary: pip uses no wheel for it), held_back (from 0.15.0 on, with --deps: another package in the resolved tree requires a range that rules out the newer release with the wheel, so that package must be upgraded or relaxed first)."},
+                        "requires_python": {"type": ["string", "null"], "description": "Only with reason python_excluded: the Requires-Python every file of the checked release declares, as written (say, \"<3.15\")."}
                         }
                     }
                 },

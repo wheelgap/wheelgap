@@ -239,6 +239,19 @@ def test_nothing_fetched_for_a_pdm_entry_wheelgap_looked_up(capsys, tmp_path, tr
     assert tracker.calls == []
 
 
+def test_looked_up_for_a_pdm_entry_whose_files_are_on_pypi(capsys, tmp_path, tracker, fake_pypi):
+    """pdm lock --static-urls records each file's URL: on PyPI's file host, the name is PyPI's (#702)."""
+    (tmp_path / "pdm.lock").write_text(
+        '[metadata]\ngroups = ["default"]\nstrategy = ["cross_platform", "static_urls"]\n\n'
+        '[[package]]\nname = "nowheels"\nversion = "0.9"\n'
+        'files = [{url = "https://files.pythonhosted.org/packages/aa/bb/nowheels-0.9.tar.gz", hash = "sha256:00"}]\n',
+        encoding="utf-8",
+    )
+    tracker.add("nowheels", note())
+    data = explain_json(capsys, str(tmp_path / "pdm.lock"), "-p", "3.13", "-t", "linux-x86_64")
+    assert data["nowheels"]["notes"] and tracker.calls
+
+
 @pytest.mark.parametrize(
     "flags",
     [

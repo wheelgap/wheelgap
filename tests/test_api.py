@@ -1155,3 +1155,11 @@ def test_check_lockfile_names_a_pyproject_beside_the_lock_that_isnt_utf8_when_se
     (tmp_path / "pyproject.toml").write_bytes("[tool.uv]\n# caf\xe9\n".encode("latin-1"))
     with pytest.raises(SourceError, match=r"pyproject\.toml: isn't UTF-8, so its \[tool\.uv\] default-groups"):
         wheelgap.check_lockfile(tmp_path, wheelgap.make_targets("3.13", "linux-x86_64"), offline=True, groups=["docs"])
+
+
+def test_check_packages_keeps_the_version_and_tracker_when_pythons_resolve_apart(fake_pypi):
+    # cappedlinks 2.0 is capped below 3.15, so 3.15 takes 1.0: the result still names a version and the tracker (#1080).
+    (result,) = wheelgap.check_packages(["cappedlinks"], wheelgap.make_targets("3.14,3.15", "linux-x86_64"))
+    assert result.version == "2.0"
+    assert result.issues_url == "https://github.com/example/cappedlinks/issues"
+    assert set(result.statuses.values()) == {wheelgap.Status.WHEEL}

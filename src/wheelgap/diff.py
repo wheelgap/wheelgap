@@ -41,6 +41,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -53,7 +54,7 @@ from pathlib import Path
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import InvalidName, canonicalize_name
 
-from . import __version__, fix, gapwheels, github, origin, suggest
+from . import __version__, fix, gapwheels, github, lockdown, origin, suggest
 from .api import Result, _check_lockfile, check_packages, explain_issues_urls, make_targets, running_python
 from .check import (
     CELL,
@@ -83,8 +84,10 @@ from .dockerfile import DockerfileError, ImageTarget, read_dockerfile
 from .logsafe import guarded_output
 from .pypi import check_index_url
 from .sources import (
+    _COMMENT_RE,
     Source,
     SourceError,
+    _line_include,
     file_kind,
     find_lockfile,
     parse_pdm_lock,
@@ -531,7 +534,7 @@ def not_covered(
     for t, sides in left_out.items():
         specs = {sources[i].requires_python for i in sides}
         was = own[0].get(t, t)
-        moved = was.python != t.python
+        moved = was.python_spec != t.python_spec
         if sides == [1] and moved:  # the change moved to a Python the new lock leaves out
             reason = (
                 f"the new side runs Python {t.python} (the old one {was.python}), which the new lockfile's "
@@ -592,7 +595,9 @@ def pdm_not_covered(
         ]
         if not sides:
             continue
-        if sides == [1] and was.python != t.python:  # the change moved to a Python the new lock's targets leave out
+        if (
+            sides == [1] and was.python_spec != t.python_spec
+        ):  # the change moved to a Python the new lock's targets leave out
             reason = (
                 f"the new side runs Python {t.python} (the old one {was.python}), which the new lockfile's "
                 f"`pdm lock` targets ({_pdm_pythons(locked[1])}) leave out"
@@ -850,11 +855,12 @@ def json_report(report: Report, targets: list[Target], fixes: Fixes | None = Non
     """--json: one object. Its keys are a public interface, like the main command's --json. Versions are
     lists: empty when the input gives no version (an unpinned or unknown package, or a requirements line
     installing from git, a path or a URL); several for a uv.lock fork. With --fix, `fix_summary` counts the
-    listed gap cells as the main command's does (the `fix` entries are in `worse` and `new`)."""
+    listed gap cells as the main command's does (the `fix` entries are in `worse` and `new`), and `fix_commands` lists
+    their upgrades' exact commands, or why there's none, as the main command's does."""
     multi_py = len({t.python for t in targets}) > 1
     out: dict[str, object] = {
         "version": __version__,
-        "targets": [{"label": t.label(multi_py), "python": t.python, "platform": t.platform} for t in targets],
+        "targets": [t.json_target(multi_py) for t in targets],
         # Only when the sides run on different Pythons or images (#870): `targets` are the new side's.
         **({"interpreter": report.interpreter} if report.interpreter else {}),
         # Only when neither side named a Python, so both were checked on the one wheelgap runs on.
@@ -869,6 +875,7 @@ def json_report(report: Report, targets: list[Target], fixes: Fixes | None = Non
     }
     if fixes is not None:
         out["fix_summary"] = fix.counts(fixes.cells)
+        out["fix_commands"] = fixes.commands
     return json.dumps(out, indent=2)
 
 
@@ -946,6 +953,7 @@ class Fixes:
     fills: list[gapwheels.Fill]
     not_looked_up: dict[int, str]
     issues_urls: dict[int, str | None]
+    commands: list[dict[str, object]] = field(default_factory=list)  # --json's fix_commands (fix.commands_json)
 
 
 def add_fixes(report: Report, rows: list[Row], sources: list[Source], targets: list[Target]) -> Fixes:
@@ -965,8 +973,11 @@ def add_fixes(report: Report, rows: list[Row], sources: list[Source], targets: l
     fills = gap_wheel_fills(listed, targets, new_side, None, "--index-url", False)
     upgrades, not_looked_up = release_lookups(listed, targets, new_side, None, False, flag="--fix")
     source_of = {id(p): s for s in sources for original in s.packages for p in original.variants}
+    # A uv.lock's packages' requirements on a gap package (#840), as `wheelgap NEW --fix` reads them: without this, a
+    # parent's exact pin (pydantic on pydantic-core) went unseen and the upgrade line named a lock that moves nothing.
+    parents = fix.UvParents(private=origin.private_names(new_side))
     cells = []
-    for cell in fix.plan(listed, targets, source_of, upgrades, fills, not_looked_up):
+    for cell in fix.plan(listed, targets, source_of, upgrades, fills, not_looked_up, parents):
         side = entries[canonicalize_name(cell.row.package.name)]["targets"].get(cell.target.label(multi_py))
         # Only the cells the report lists, from the entry whose status it shows (a uv.lock fork has several).
         if side is None or "fix" in side:
@@ -977,7 +988,13 @@ def add_fixes(report: Report, rows: list[Row], sources: list[Source], targets: l
         cells.append(cell)
     shown = {(id(c.row), c.target) for c in cells}
     fills = [f for f in fills if (id(f.row), f.target) in shown]
-    return Fixes(cells, fills, not_looked_up, explain_issues_urls([c.row for c in cells], new_side))
+    return Fixes(
+        cells,
+        fills,
+        not_looked_up,
+        explain_issues_urls([c.row for c in cells], new_side),
+        fix.commands_json(cells, multi_py),
+    )
 
 
 def fix_text(fixes: Fixes, targets: list[Target]) -> list[str]:
@@ -1049,13 +1066,57 @@ def _git_blob(ref: str, path: str) -> subprocess.CompletedProcess[bytes]:
         raise GitInputError(f"{ref}:{path} looks like a git ref, but git isn't on PATH") from None
 
 
+def _git_includes(ref: str, rel: str, side: Path, seen: set[str]) -> None:
+    """Copy a requirements file's -r/-c includes from `ref` into `side`, following nested includes (#1025).
+
+    Paths are git paths in the repository, never URLs or paths outside it; the checker reads the copies from the
+    folder the including file was named in, so they're written under the same relative paths. A cycle stops here,
+    as it does when the checker reads them.
+    """
+    folder = posixpath.dirname(rel)
+    text = (side / rel).read_text(encoding="utf-8-sig")
+    for raw in text.splitlines():
+        line = _COMMENT_RE.split(raw, 1)[0].strip()
+        if not line.startswith("-"):
+            continue
+        try:
+            tokens = shlex.split(line)
+        except ValueError:  # the checker names the broken line; nothing to copy from it
+            continue
+        include = _line_include(tokens, posixpath.basename(rel))
+        if include is None:
+            continue
+        target = include[1]
+        if "://" in target or "${" in target:
+            raise GitInputError(f"{ref}:{rel} includes {target!r}, which wheelgap can't read from git")
+        posix = target.replace("\\", "/")
+        if posix.startswith("/") or re.match(r"^[A-Za-z]:", posix):
+            raise GitInputError(f"{ref}:{rel} includes {target!r}, outside the repository")
+        path = posixpath.normpath(posixpath.join(folder, posix))
+        if path == ".." or path.startswith("../"):
+            raise GitInputError(f"{ref}:{rel} includes {target!r}, outside the repository")
+        if path in seen:
+            continue
+        done = _git_blob(ref, path)
+        if done.returncode != 0:
+            message = done.stderr.decode(errors="replace").strip() or f"git exited {done.returncode}"
+            raise GitInputError(f"can't read {ref}:{path}, included by {rel}, from git: {message}")
+        out = side / path
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(done.stdout)
+        seen.add(path)
+        _git_includes(ref, path, side, seen)
+
+
 def read_git_ref(ref: str, path: str, into: Path) -> str:
     """Write the file at REF:PATH to a file named like PATH in `into` (so its format is detected) and return it.
 
     The pyproject.toml and uv.toml next to it at that ref come along when there are some: an older poetry.lock
     takes its direct dependencies from pyproject.toml, and a uv.lock its no-build and no-binary settings from either,
     so leaving them behind would change the answer for that side. So does its .python-version, which (without -p)
-    says which Python that side runs on (#870).
+    says which Python that side runs on (#870). A requirements file's -r/-c includes come along too, for the same
+    reason (#1025), and so does a poetry.lock's poetry.toml, for its installer.only-binary and installer.no-binary
+    (#1050).
     """
     done = _git_blob(ref, path)
     if done.returncode != 0:
@@ -1064,15 +1125,25 @@ def read_git_ref(ref: str, path: str, into: Path) -> str:
     side = into / str(len(list(into.iterdir())))
     side.mkdir()
     posix = path.replace("\\", "/")
-    out = side / posixpath.basename(posix)
+    if posix.startswith("/") or ".." in posix.split("/"):
+        raise GitInputError(f"{ref}:{path} isn't a path inside the repository")
+    out = side / posix
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(done.stdout)
     folder = posixpath.dirname(posix)
-    for config in ("pyproject.toml", "uv.toml", ".python-version"):
+    configs = ["pyproject.toml", "uv.toml", ".python-version"]
+    if out.name == "poetry.lock":  # the only input whose check reads it
+        configs.append("poetry.toml")
+    for config in configs:
         if out.name == config:
             continue
         found = _git_blob(ref, f"{folder}/{config}" if folder else config)
         if found.returncode == 0:  # none at that ref is normal: nothing to bring along
-            (side / config).write_bytes(found.stdout)
+            target = side / folder / config
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(found.stdout)
+    if file_kind(out) == "requirements":
+        _git_includes(ref, posix, side, {posix})
     return str(out)
 
 
@@ -1203,7 +1274,7 @@ def side_targets(
     images = [side.image or other.image for side, other in zip(sides, sides[::-1], strict=True)]
     out = []
     for side, other, image in zip(sides, sides[::-1], images, strict=True):
-        pythons = args.python or (([image.python] if image else None) or side.pythons or other.pythons) or None
+        pythons = args.python or (([image.python_spec] if image else None) or side.pythons or other.pythons) or None
         side_platforms = list(platforms)
         side_config = dict(config)
         if image is not None:
@@ -1270,7 +1341,14 @@ def interpreter_line(info: dict) -> str:
     if "image" in old and "image" in new and old["image"] != new["image"]:
         moved = f"{old['image']} → {new['image']}"
     else:
-        moved = f"Python {', '.join(old['pythons'])} → {', '.join(new['pythons'])}"
+
+        def shown(side: dict) -> str:
+            patches = side.get("python_patches", {})
+            return ", ".join(
+                patches[p] + ("t" if p.endswith("t") else "") if p in patches else p for p in side["pythons"]
+            )
+
+        moved = f"Python {shown(old)} → {shown(new)}"
     where = {side["from"] for side in (old, new) if side.get("from")}
     return f"{moved}" + (f" (from {' and '.join(sorted(where))})" if where else "") + ":"
 
@@ -1395,6 +1473,7 @@ def _main(argv: list[str] | None, prog: str) -> int:
                 )
             )
         return 2
+    build_settings: dict[str, dict[str, object] | None] | None = None
     try:
         # As in the main command, before any lookup: a /simple URL there would make every package `unknown`.
         _check_index_url()
@@ -1415,6 +1494,12 @@ def _main(argv: list[str] | None, prog: str) -> int:
                     read.append((read_git_ref(*ref, Path(tmp)) if ref is not None else path, ref))
                 for (path, _), label in zip(read, (args.old, args.new), strict=True):
                     _input_index_url(path, label)  # before any lookup, for either side
+                if os.environ.get(lockdown.ACTION_VARIABLE) == "1":
+                    # The Action's lockdown input: whether the change edits the build settings (each side's own).
+                    build_settings = {
+                        side: lockdown.settings_in_force(Path(path))
+                        for side, (path, _) in zip(("old", "new"), read, strict=True)
+                    }
             # The old side's own Python, read now so it can stand in for an unpinned new side's when markers are
             # matched below, as it does when the targets are made.
             old_set = project_python(read[0][0]) if read and not args.python else SideSetting()
@@ -1532,6 +1617,17 @@ def _main(argv: list[str] | None, prog: str) -> int:
                         interpreter = {
                             name: {
                                 "pythons": list(dict.fromkeys(t.python for t in side_targets_)),
+                                **(
+                                    {
+                                        "python_patches": {
+                                            t.python: t.python_patch
+                                            for t in side_targets_
+                                            if t.python_patch is not None
+                                        }
+                                    }
+                                    if any(t.python_patch is not None for t in side_targets_)
+                                    else {}
+                                ),
                                 **({"from": side.where} if side.where else {}),
                                 **({"image": side.image.image} if side.image is not None and side.image.image else {}),
                             }
@@ -1635,7 +1731,10 @@ def _main(argv: list[str] | None, prog: str) -> int:
                 add_comment_suggestions(report, rows, sources, targets)
             except Exception:
                 pass  # An optional lookup must not change the comparison's report or exit code.
-        print(json_report(report, targets, fixes))
+        text = json_report(report, targets, fixes)
+        if build_settings is not None:
+            text = json.dumps({**json.loads(text), "build_settings": build_settings}, indent=2)
+        print(text)
     else:
         if report.interpreter is not None:
             print(interpreter_line(report.interpreter))

@@ -1,0 +1,27 @@
+Looking in indexes: https://mirrors.tools.huawei.com/pypi/simple
+Obtaining file:///testbed/seaborn
+  Installing build dependencies: started
+  Installing build dependencies: finished with status 'done'
+  Checking if build backend supports build_editable: started
+  Checking if build backend supports build_editable: finished with status 'done'
+  Getting requirements to build editable: started
+  Getting requirements to build editable: finished with status 'done'
+  Preparing editable metadata (pyproject.toml): started
+  Preparing editable metadata (pyproject.toml): finished with status 'done'
+Collecting numpy!=1.24.0,>=1.20 (from seaborn==0.13.0.dev0)
+  Downloading https://mirrors.tools.huawei.com/pypi/packages/54/30/c2a907b9443cf42b90c17ad10c1e8fa801975f01cb9764f3f8eb8aea638b/numpy-1.26.4-cp39-cp39-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (18.2 MB)
+     ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 18.2/18.2 MB 14.1 MB/s eta 0:00:00
+Collecting pandas>=1.2 (from seaborn==0.13.0.dev0)
+  Downloading https://mirrors.tools.huawei.com/pypi/packages/bb/30/f6f1f1ac36250f50c421b1b6af08c35e5a8b5a84385ef928625336b93e6f/pandas-2.2.2-cp39-cp39-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (13.1 MB)
+  Downloading https://mirrors.tools.huawei.com/pypi/packages/5b/11/1e78951465b4a225519b8c3ad29769c49e0d8d157a070f681d5b6d64737f/certifi-2024.6.2-py3-none-any.whl (164 kB)
+     ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 164.4/164.4 kB 18.4 MB/s eta 0:00:00
+Checking if build backend supports build_editable: started
+Checking if build backend supports build_editable: finished with status 'done'
+Building wheels for collected packages: seaborn
+  Building editable for seaborn (pyproject.toml): started
+  Building editable for seaborn (pyproject.toml): finished with status 'done'
+  Created wheel for seaborn: filename=seaborn-0.13.0.dev0-py3-none-any.whl size=3955 sha256=5e7e2f9322a94eaf176a9fef33da66fc40664cef9e6991bd525f2a70b250e0e9
+  Stored in directory: /tmp/pip-ephem-wheel-cache-5cola7ua/wheels/84/78/ab/db0e6d52307bceaa61455ee8f8762be5beedb18859ccf8d874
+Successfully built seaborn
+Installing collected packages: pytz, distlib, zipp, urllib3, tzdata, typing-extensions, types-pytz, tomli-w, tomli, six, pyyaml, pyparsing, pyflakes, pycodestyle, pluggy, platformdirs, pillow, packaging, numpy, nodeenv, mypy-extensions, mccabe, kiwisolver, iniconfig, idna, identify, fonttools, flit_core, filelock, execnet, exceptiongroup, docutils, cycler, coverage, charset-normalizer, cfgv, certi
+Successfully installed certifi-2024.6.2 cfgv-3.4.0 charset-normalizer-3.3.2 contourpy-1.2.1 coverage-7.5.3 cycler-0.12.1 distlib-0.3.8 docutils-0.21.2 exceptiongroup-1.2.1 execnet-2.1.1 filelock-3.14.0 flake8-7.0.0 flit-3.9.0 flit_core-3.9.0 fonttools-4.53.0 identify-2.5.36 idna-3.7 importlib-resources-6.4.0 iniconfig-2.0.0 kiwisolver-1.4.5 matplotlib-3.9.0 mccabe-0.7.0 mypy-1.10.0 mypy-extensions

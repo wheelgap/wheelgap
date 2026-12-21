@@ -32,7 +32,7 @@ That's pydantic-ai's 438-package lock (4 Dec 2026), and on Python 3.13 and those
 
 ```console
 $ uvx wheelgap@latest requirements.txt -p 3.15 -t linux-x86_64,win-amd64 --fix
-wheelgap 0.18.0 · requirements.txt · 3 packages · Python 3.15
+wheelgap 0.19.0 · requirements.txt · 3 packages · Python 3.15
 
 package     version  linux-x86_64  win-amd64
 markupsafe  3.0.2    ● source      ● source
@@ -108,7 +108,7 @@ wheelgap uv.lock -p 3.12,3.13,3.14 -t linux-x86_64,linux-aarch64
 wheelgap example.py --deps -t win-arm64
 wheelgap example.py.lock -t win-arm64
 
-# Diagnose failed pip, uv, Poetry or PDM (-v) wheel builds
+# Diagnose failed pip, uv, Poetry or PDM (-v) wheel builds, or a slow pip or uv install's source builds
 wheelgap --from-log pip-install.log -p 3.13 -t win-arm64
 
 # Resolve a version range separately for each Python
@@ -119,6 +119,9 @@ wheelgap pixi.lock --environment test -p 3.13 -t linux-x86_64,macos-arm64
 
 # No lockfile? Check packages directly (latest version, or pin one)
 wheelgap psycopg2 uvloop numpy==2.3.4 -t windows,win-arm64
+
+# Someone else's project, straight from GitHub, at a branch, tag or commit (after 0.19.0)
+wheelgap gh:ray-project/ray -p 3.15
 
 # ...and everything they install too, with the path to each gap
 wheelgap mcp==2.3.0 --deps -t win-arm64 --explain
@@ -139,10 +142,15 @@ wheelgap --dockerfile Dockerfile
 wheelgap --dockerfile Dockerfile -p 3.13 -t linux-x86_64 --glibc 2.39
 
 # ...and check what it installs with RUN pip install -r requirements.txt
+# or the direct dependencies of RUN pip install . (or -e ., .[extras], ./sub) from a copied pyproject.toml
+# It also reads a UV_EXCLUDE_NEWER cutoff on uv pip install or from the stage's ENV.
 wheelgap --dockerfile Dockerfile --dockerfile-inputs
 
 # ...built with `docker build -f docker/Dockerfile .`? Name the build context too
 wheelgap --dockerfile docker/Dockerfile --dockerfile-inputs --dockerfile-context .
+
+# ...built with `docker build --target runtime`? Read that stage instead of the last one
+wheelgap --dockerfile Dockerfile --dockerfile-target runtime --dockerfile-inputs
 
 # Machine-readable, for scripts and CI
 wheelgap --json > wheelgap.json
@@ -196,17 +204,20 @@ The docs cover [inputs and dependency selection](https://wheelgap.github.io/whee
 
 Installing a package from source runs that package's own build code on your machine, the way an npm install script does. pnpm now refuses those scripts unless you allow them; uv and pip can refuse to build too (uv's `no-build`, pip's `--only-binary :all:`), but turning that on breaks any install that needs a build somewhere you ship. `wheelgap lockdown` works out which packages really have to build on your targets and prints the settings that refuse every other build (the example at the top).
 
-For a requirements file it prints `--only-binary :all:` and the `--no-binary` lines, in the order pip needs. A package with a wheel on some of your targets and a build on others can't be let through exactly, so it's named with `--fix`'s way out instead. `--lockdown-format env` (or `dockerfile`) prints a uv plan as environment variables for a CI job or a Dockerfile instead. Once the settings are in, `wheelgap --fail-on missing` in CI fails any change that adds an index package needing a build. A wheel-only install stops build code from running at install; it doesn't make a package safe. [Details](https://wheelgap.github.io/wheelgap/cli/#lockdown).
+For a requirements file it prints `--only-binary :all:` and the `--no-binary` lines, in the order pip needs; for a `poetry.lock`, the `installer.only-binary` and `installer.no-binary` keys for `poetry.toml` (Poetry 2.2.0 or later); for a `pdm.lock`, the same keys in `[tool.pdm.resolution]` of `pyproject.toml` (PDM 2.15.0 or later); for a `pylock.toml`, the same pip options on the install command (pip 26.3 or later). Add `--write` to apply a complete plan: to a uv project's local settings file, or to the requirements file (its `.in` source, if pip-compile generates it). A package with a wheel on some of your targets and a build on others can't be let through exactly, so it's named with `--fix`'s way out instead. `--lockdown-format env` (or `dockerfile`) prints a uv plan as environment variables for a CI job or a Dockerfile instead. Once the settings are in, `wheelgap --fail-on missing` in CI fails any change that adds an index package needing a build. The GitHub Action's `lockdown: true` puts the plan on the run's summary page until then, and runs that gate once they're in ([details](https://wheelgap.github.io/wheelgap/ci/#lockdown)). A wheel-only install stops build code from running at install; it doesn't make a package safe. [Details](https://wheelgap.github.io/wheelgap/cli/#lockdown).
 
 ## Targets
 
 `-t all` checks the eight common native platforms (`linux-x86_64`, `linux-aarch64`, `musl-x86_64`, `musl-aarch64`, `macos-arm64`, `macos-x86_64`, `win-amd64`, `win-arm64`), and `-t everything` adds the armv7l, ppc64le, s390x, riscv64 and i686 Linux targets (glibc and musl) and `win32`. Pyodide (`-t pyodide`), iOS and Android (`-t mobile`) are checked when you name them. Aliases (`alpine`, `windows`) and Docker names (`linux/arm64`) work too, and `wheelgap --list-targets` lists them all.
 
-Python versions take a trailing `t` for free-threaded builds (`3.14t`). `--glibc`, `--musl` and `--macos` set the oldest system you deploy to, or `--distro ubuntu-22.04` takes it from a distro. The [targets page](https://wheelgap.github.io/wheelgap/targets/) has the wheel tags each target accepts, the floors, and new-Python readiness.
+Python versions take a trailing `t` for free-threaded builds (`3.14t`). Use `-p 3.9.1` for an exact final patch release; minor-only versions keep the latest-patch approximation. `--glibc`, `--musl` and `--macos` set the oldest system you deploy to, or `--distro ubuntu-22.04` takes it from a distro. The [targets page](https://wheelgap.github.io/wheelgap/targets/) has the wheel tags each target accepts, the floors, and new-Python readiness.
 
 ## In CI (GitHub Action)
 
-Copy this workflow as it is; it works in public and private repositories:
+**After 0.19.0:** `uvx wheelgap@latest init` writes this workflow and a `[tool.wheelgap]` table for you, from the Pythons and platforms your CI and Dockerfiles already name; it shows both and asks first, and never changes a file that's already there ([`wheelgap init`](https://wheelgap.github.io/wheelgap/cli/#init)).
+Pass `--no-action` for [plain shell steps using hash-pinned wheels](https://wheelgap.github.io/wheelgap/ci/#without-the-action).
+
+Or copy this workflow as it is; it works in public and private repositories:
 
 ```yaml
 # .github/workflows/wheelgap.yml
@@ -223,7 +234,7 @@ jobs:
         with:
           fetch-depth: 0  # the base branch's lockfile is read from git
           persist-credentials: false
-      - uses: wheelgap/wheelgap@v0.18.0
+      - uses: wheelgap/wheelgap@v0.19.0
         with:
           args: uv.lock -t linux-x86_64,linux-aarch64  # Python from .python-version; no such file? add -p 3.13
           compare-to: base  # fail only on gaps this pull request adds or makes worse
@@ -234,14 +245,14 @@ The Python comes from your project: a `.python-version` beside the lockfile, or 
 
 A pull request fails only when it adds a package with a gap or makes one worse (a wheel that becomes a source build), for example a dependency bump that drops ARM wheels, or a move to a Python they have no wheel for. Gaps your main branch already has don't fail anything, so there's nothing to `--ignore`: only the new or worse ones are listed on the run's summary page, and `comment: true` posts them on the pull request once, then edits that comment ([details and permissions](https://wheelgap.github.io/wheelgap/ci/#compare-to)). A pull request that changes nothing it checks passes with no comment. For a summary-only gate, drop `comment: true` and `pull-requests: write`. That's a low-noise gate for Renovate and Dependabot bumps: it fails only on a new or worse gap, and its one comment, edited on each push, gives each gap's fix as `--fix` would (the upgrade that has the wheel and what to run, else an unofficial gap wheel), then says resolved once a push fixes it ([the gate](https://wheelgap.github.io/wheelgap/ci/#pr-gate)).
 
-To check the whole lockfile instead, leave out `compare-to` and `comment` (and add `push` to `on:` to check your main branch too): the job then fails on every gap on a target you ship, and the gap table goes to the summary page (set `summary: false` to turn that off). For a release workflow, `dist: dist` runs `--dist` on the files about to be uploaded and fails when the release drops a platform's wheels. [CI](https://wheelgap.github.io/wheelgap/ci/) covers the Action, `--markdown`, `--junit`, `--sarif` and `--gitlab-code-quality` for GitLab merge request findings.
+To check the whole lockfile instead, leave out `compare-to` and `comment` (and add `push` to `on:` to check your main branch too): the job then fails on every gap on a target you ship, and the gap table goes to the summary page (set `summary: false` to turn that off). For a public repository, the summary ends with a link that reruns the same check on the [repo checker](https://wheelgap.github.io/tracker/check/), to share (`share: false` leaves it out; [when it's added](https://wheelgap.github.io/wheelgap/ci/#share)). For a release workflow, `dist: dist` runs `--dist` on the files about to be uploaded and fails when the release drops a platform's wheels. On a schedule, `watch: true` opens one issue in your repository when a gap gets a fix (a release with the wheel, or a gap wheel), edits it as fixes come and go, and closes it when none is left ([details](https://wheelgap.github.io/wheelgap/ci/#watch)). [CI](https://wheelgap.github.io/wheelgap/ci/) covers the Action, `--markdown`, `--junit`, `--sarif` and `--gitlab-code-quality` for GitLab merge request findings.
 
 ## With pre-commit
 
 ```yaml
 repos:
   - repo: https://github.com/wheelgap/wheelgap
-    rev: v0.18.0
+    rev: v0.19.0
     hooks:
       - id: wheelgap
 ```
@@ -280,13 +291,13 @@ wheelgap ships a **`check-wheels` skill** that teaches coding agents to run it, 
 
 **In your project's `AGENTS.md`:** a [copy-paste block](docs/agents.md#for-your-projects-agentsmd) tells Codex, Copilot's coding agent, Cursor, Jules, Amp and other agents that read `AGENTS.md` to run wheelgap when they change dependencies, with nothing to install but uv.
 
-**As an MCP server:** `wheelgap-mcp` lets any agent that speaks the [Model Context Protocol](https://modelcontextprotocol.io/) call wheelgap as a tool, with read-only `check_package`, `check_lockfile`, `check_dockerfile`, `check_dist`, `diff_lockfiles`, `explain_install_failure`, `suggest_targets` and `list_targets` tools. For Claude Code:
+**As an MCP server:** `wheelgap-mcp` lets any agent that speaks the [Model Context Protocol](https://modelcontextprotocol.io/) call wheelgap as a tool, with read-only `check_project`, `check_package`, `check_lockfile`, `lockdown`, `check_dockerfile`, `check_dist`, `diff_lockfiles`, `explain_install_failure`, `suggest_targets` and `list_targets` tools. For Claude Code:
 
 ```bash
 claude mcp add wheelgap -- uvx --from wheelgap wheelgap-mcp
 ```
 
-The [MCP setup guide](https://github.com/wheelgap/wheelgap/blob/main/docs/mcp.md) has the tools and a copy-paste snippet for Claude Code, Cursor, VS Code, Codex and Claude Desktop.
+The [MCP setup guide](https://github.com/wheelgap/wheelgap/blob/main/docs/mcp.md) has the tools and a copy-paste snippet for Claude Code, Cursor, VS Code, Codex, Claude Desktop, Goose, Gemini CLI, Zed, Windsurf, Cline, JetBrains AI Assistant and Junie, and Amp.
 
 <!-- mcp-name: io.github.wheelgap/wheelgap -->
 
@@ -309,7 +320,7 @@ This checks both lockfiles and lists the packages that got worse on a target (a 
 - **Environment markers are respected.** A `pywin32 ; sys_platform == 'win32'` dependency won't show up as a Linux gap. For `uv.lock` the dependency graph is walked per target, so transitive platform-specific packages are handled too. A `uv.lock` limited by `[tool.uv] environments` is checked only where uv installs it: a target outside its environments is an error, not a list of false gaps.
 - **No guessing.** Where wheelgap can't be sure, it says `unknown`, which counts as a gap, rather than guess.
 
-[How it works](https://wheelgap.github.io/wheelgap/how-it-works/) covers version ranges, `--online` and `--offline`, the lookup cache and private indexes, and the [FAQ](https://wheelgap.github.io/wheelgap/faq/) answers "why does it say source when pip installs a wheel?".
+[How it works](https://wheelgap.github.io/wheelgap/how-it-works/) covers version ranges, `--online` and `--offline`, the lookup cache and private indexes; [Why not a short script?](https://wheelgap.github.io/wheelgap/why-not-a-script/) walks through the cases where a filename check disagrees with pip or uv; and the [FAQ](https://wheelgap.github.io/wheelgap/faq/) answers "why does it say source when pip installs a wheel?".
 
 ## Why this exists
 
