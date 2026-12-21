@@ -568,6 +568,36 @@ def failed_builds(text: str, other_index: bool = False) -> list[tuple[str, str |
     return list(failures.values())
 
 
+BUILD_MESSAGES = {
+    "Microsoft Visual C++ 14.0 or greater is required": "no C compiler on Windows (MSVC Build Tools)",
+    "can't find Rust compiler": "the package needs Rust",
+    "Cargo, the Rust package manager, is not installed": "the package needs Rust",
+    "pg_config executable not found": "PostgreSQL's client headers (libpq) are missing",
+    "fatal error: Python.h: No such file or directory": "the Python development headers are missing",
+    "CMake must be installed to build": "CMake is missing",
+    "Could not find CMake": "CMake is missing",
+    "gcc: command not found": "no C compiler",
+    "error: command 'gcc' failed: No such file or directory": "no C compiler",
+}
+
+
+def build_stopped_on(text: str, name: str) -> list[tuple[str, str]]:
+    """(the line as the log has it, what it means) for each known message in NAME's own build output."""
+
+    results = []
+
+    current = None
+
+    for line in text.splitlines():
+        if m := (_COLLECT.match(line) or _BUILDING.search(line)):
+            current = canonicalize_name(m.group(1))
+            continue
+        if current == name:
+            for message, meaning in BUILD_MESSAGES.items():
+                if message in line:
+                    results.append((line.strip(), meaning))
+
+    return results
 _UV_BUILDING = re.compile(rf" {{0,8}}Building ({_NAME})==(\S+)\s*$")
 _PIP_BUILD_STARTED = re.compile(rf" {{0,2}}Building wheel for ({_NAME}) \(.*?\)(?::| \.\.\.) started\s*$")
 

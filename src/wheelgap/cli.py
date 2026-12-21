@@ -94,6 +94,7 @@ from .dockerfile import (
 from .github import github_annotations, relative_path, workflow_command
 from .install_log import (
     LATEST_NOTE,
+    build_stopped_on,
     NO_FAILURE,
     LogError,
     build_durations,
@@ -3409,32 +3410,18 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace, project: P
                 f"{name} {version}" if version else f"{name} (the log doesn't name the version)"
                 for name, version in failures
             )
-            if built:
-                durations = build_durations(log_text)
-                timed_builds = sorted(
-                    [
-                        (name, version, durations[timing_key])
-                        for name, version, _ in built
-                        if (timing_key := (canonicalize_name(name), Version(version))) in durations
-                    ],
-                    key=lambda build: -build[2],
-                )
-                if timed_builds:
-                    timed_names = {canonicalize_name(name) for name, _, _ in timed_builds}
-                    listed = ", ".join(
-                        [f"{name} {version} ({_build_elapsed(seconds)})" for name, version, seconds in timed_builds]
-                        + [
-                            f"{name} {version}"
-                            for name, version, _ in built
-                            if canonicalize_name(name) not in timed_names
-                        ]
-                    )
-                print(
-                    f"wheelgap: note: the install log has no failed build, but it built these from source: {listed}",
-                    file=sys.stderr,
-                )
-            else:
-                print(f"wheelgap: note: the install log says these failed to build: {listed}", file=sys.stderr)
+            print(f"wheelgap: note: the install log says these failed to build: {listed}", file=sys.stderr)
+            for name, version in failures:
+                version_text = version if version else "(the log doesn't name the version)"
+                print(f"wheelgap: note: {name} {version_text} failed to build:", file=sys.stderr)
+                for line, meaning in build_stopped_on(log_text, name):
+                    print(f"the build stopped on: {line} ({meaning})", file=sys.stderr)
+            if args.json:
+                output = [
+                    {name: [{"line": line, "meaning": meaning} for line, meaning in build_stopped_on(log_text, name)]}
+                    for (name, _) in failures
+                ]
+                print(json.dumps({"build_stopped_on": output}, indent=2), file=sys.stderr)
             sources = [log_source(failures)]
         else:
             if args.dist:

@@ -16,6 +16,7 @@ from wheelgap.install_log import (
     NO_FAILURE,
     OTHER_INDEX,
     LogError,
+    build_stopped_on,
     build_durations,
     built_packages,
     failed_builds,
