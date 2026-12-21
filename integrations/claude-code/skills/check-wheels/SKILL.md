@@ -8,6 +8,14 @@ license: MIT
 
 wheelgap reads a lockfile and reports, per package and target platform, whether pip/uv would install a prebuilt **wheel**, build from **source** (slow, needs a compiler), or find nothing (**missing**). Lockfiles that record their files (`uv.lock`, `pylock.toml`, `poetry.lock`, `pdm.lock`) are checked offline in about a second; `requirements*.txt`, `Pipfile.lock`, `pixi.lock` and package names are looked up on PyPI.
 
+## What this skill needs
+
+Only a shell that can run `uvx wheelgap@latest` ([uv](https://docs.astral.sh/uv/) provides `uvx`), in any coding agent. Check with `uvx --version`. If `uvx` is missing, don't guess a result:
+
+- Tell the user the check needs uv and show the [install options](https://docs.astral.sh/uv/getting-started/installation/); install it only if they agree, since it puts a program on their machine.
+- If they would rather not install uv, `pipx run wheelgap …` or `pip install wheelgap` (in a virtual environment) then `wheelgap …` take the same arguments as the `uvx wheelgap@latest …` commands below.
+- With no way to run commands at all, use the data API below for a public package and say it covers only the latest release of the top 5,000 PyPI packages.
+
 ## No shell? Read the data API
 
 Fetch `https://wheelgap.github.io/tracker/data/packages/NAME.json` for a public PyPI package. Lowercase `NAME` and replace each run of `-`, `_` or `.` with a single `-`. For example, open [the NumPy record](https://wheelgap.github.io/tracker/data/packages/numpy.json).

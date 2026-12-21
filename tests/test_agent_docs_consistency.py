@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import re
 from pathlib import Path
 
@@ -217,3 +218,52 @@ def test_consistency_helpers_detect_stale_tokens(monkeypatch: pytest.MonkeyPatch
     ) == ["docs/mcp.md#no-such-heading"]
     assert find_missing_doc_paths("See [the CLI](docs/no-such-page.md#usage)") == ["docs/no-such-page.md"]
     assert find_missing_doc_paths("See https://github.com/wheelgap/wheelgap/blob/main/docs/mcp.md") == []
+
+
+def marketplace_skill_dirs(root: Path = ROOT) -> list[Path]:
+    """Return the skill folders the `skills` CLI finds through `.claude-plugin/marketplace.json`.
+
+    The CLI searches `<plugin source>/skills/` for each plugin whose `source` is a `./` path inside the repository, and
+    takes every folder there that has a `SKILL.md`.
+    """
+    manifest = json.loads((root / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    found = []
+    for plugin in manifest["plugins"]:
+        source = plugin["source"]
+        assert isinstance(source, str) and source.startswith("./"), f"{plugin['name']}: source must be a ./ path"
+        base = (root / source).resolve()
+        assert base.is_relative_to(root.resolve()), f"{plugin['name']}: source leaves the repository"
+        found += sorted(path.parent for path in (base / "skills").glob("*/SKILL.md"))
+    return found
+
+
+def skill_frontmatter(path: Path) -> dict[str, str]:
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("---\n"), f"{path} has no frontmatter"
+    block = text[4 : text.index("\n---\n", 4)]
+    return {key: value.strip() for key, _, value in (line.partition(":") for line in block.splitlines())}
+
+
+def test_skills_cli_finds_the_check_wheels_skill_through_the_marketplace() -> None:
+    # `npx skills add wheelgap/wheelgap` must list the skill without a second copy of it in the repository.
+    dirs = marketplace_skill_dirs()
+    assert dirs == [ROOT / "integrations" / "claude-code" / "skills" / "check-wheels"]
+    meta = skill_frontmatter(dirs[0] / "SKILL.md")
+    assert meta["name"] == dirs[0].name
+    assert meta["description"]
+    copies = [p for p in ROOT.rglob("SKILL.md") if not {".git", "node_modules", ".venv"} & set(p.parts)]
+    assert copies == [dirs[0] / "SKILL.md"]
+
+
+def test_skill_says_what_to_do_without_uvx() -> None:
+    text = (ROOT / "integrations" / "claude-code" / "skills" / "check-wheels" / "SKILL.md").read_text(encoding="utf-8")
+    needs = text[text.index("## What this skill needs") : text.index("## No shell?")]
+    assert "uvx wheelgap@latest" in needs
+    assert "If `uvx` is missing" in needs
+    assert "install it only if they agree" in needs
+
+
+def test_agents_doc_has_the_skills_install_command() -> None:
+    text = (ROOT / "docs" / "agents.md").read_text(encoding="utf-8")
+    section = text[text.index("### Other coding agents") :].split("\n## ")[0]
+    assert "npx skills add wheelgap/wheelgap" in section

@@ -519,7 +519,8 @@ constraints of requirements.txt relaxed`). A package whose targets need differen
 each target's release. In Markdown, the what-to-run line and the note that wheelgap doesn't resolve are paragraphs of
 their own. A gap with neither goes under `No fix yet:`, one line per package with the reason per target (for a release
 that drops a wheel elsewhere, what the nearest newer one has none for) and, where no newer release has a wheel,
-`ask for a wheel: URL` when wheelgap knows the package's issue tracker, and under it an `upstream:` line when the
+`ask for a wheel: URL` when wheelgap knows the package's issue tracker (for a release whose Requires-Python alone
+leaves the target's Python out, `ask the maintainers to support it: URL` instead), and under it an `upstream:` line when the
 [coverage tracker](https://wheelgap.github.io/tracker/)'s feed says where the wheel stands (see
 [Where a missing wheel stands upstream](#upstream-status)); a uv.lock's gap that uv may fix by locking a
 release per Python goes under `Maybe, with uv:` instead, with `uv lock --upgrade-package NAME` to try (`uv lock
@@ -649,7 +650,10 @@ values have `kind` and that kind's keys:
   [Where a missing wheel stands upstream](#upstream-status)); and `reason` (`no_newer_release`, `sdist_only` (from 0.20.0 on: no newer release has the wheel and the release publishes no
   wheel for any Python or platform, only its sdist; the text's line says so instead of naming the targets. Not when
   another target of the package has a fix, nor under [`--from-log`](cli.md#from-log), whose own note says it: there
-  the reason stays `no_newer_release`), `loses_wheel`, `uv_may_fork`, `not_looked_up`, `no_binary` or, with
+  the reason stays `no_newer_release`), `python_excluded` (every file of the release, wheels and sdist, is ruled
+  out only by its Requires-Python, which `requires_python` names as written: the maintainers don't need to build a
+  wheel, they need to widen it, and the text's line asks them to instead of asking for a wheel; the table's
+  `missing` cell names it too), `loses_wheel`, `uv_may_fork`, `not_looked_up`, `no_binary` or, with
   `--deps` or for a `uv.lock`, `held_back`: another package in the resolved tree or the lock requires a range that rules out the newer release
   with the wheel; for a `uv.lock`, only when that package can't be upgraded with it, or the release of the gap
   package uv would land on with it has no wheel there, as [`--fix`](cli.md#fix) describes; otherwise the fix is an

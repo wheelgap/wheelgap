@@ -3257,6 +3257,8 @@ def _assert_matches_output_schema(data):
                 "loses_wheel": {"drops", "blocked"},
                 "uv_may_fork": {"drops", "blocked", "try", "try_in"},
                 "held_back": {"newer", "held_by"},
+                # A cell left out by the release's Requires-Python names the spec (#1077).
+                "python_excluded": {"requires_python"},
             }
             # A no-fix cell also says where the wheel stands upstream, when the tracker's feed does (#1030).
             optional = {"none": {"upstream"}}
