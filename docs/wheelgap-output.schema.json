@@ -176,7 +176,8 @@
                 "properties": {
                     "name": {"type": "string", "description": "Package name as written in the input. Present except for kind assumed-target."},
                     "version": {"type": "string", "description": "The release checked. Present except for kind assumed-target."},
-                    "kind": {"enum": ["latest", "sdist-only", "assumed-target"], "description": "latest: the package was checked at its latest release because the log doesn't name its version. sdist-only: a built release that publishes no wheel for any Python or platform, only its sdist. assumed-target: which Python and platform were checked, and where each came from, when -p or -t wasn't given."},
+                    "kind": {"enum": ["latest", "sdist-only", "assumed-target", "build-duration"], "description": "latest: the package was checked at its latest release because the log doesn't name its version. sdist-only: a built release that publishes no wheel for any Python or platform, only its sdist. assumed-target: which Python and platform were checked, and where each came from, when -p or -t wasn't given. build-duration: how long a source build took, when the log has timestamps."},
+                    "build_seconds": {"type": "number", "description": "kind build-duration only: seconds between the build's start and end lines (BuildKit step time or GitHub Actions timestamps). Builds can overlap, so these aren't shares of the install time."},
                     "message": {"type": "string", "description": "The note as printed on stderr."}
                 }
             }
