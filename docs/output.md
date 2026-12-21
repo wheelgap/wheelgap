@@ -519,7 +519,8 @@ constraints of requirements.txt relaxed`). A package whose targets need differen
 each target's release. In Markdown, the what-to-run line and the note that wheelgap doesn't resolve are paragraphs of
 their own. A gap with neither goes under `No fix yet:`, one line per package with the reason per target (for a release
 that drops a wheel elsewhere, what the nearest newer one has none for) and, where no newer release has a wheel,
-`ask for a wheel: URL` when wheelgap knows the package's issue tracker, and under it an `upstream:` line when the
+`ask for a wheel: URL` when wheelgap knows the package's issue tracker (for a release whose Requires-Python alone
+leaves the target's Python out, `ask the maintainers to support it: URL` instead), and under it an `upstream:` line when the
 [coverage tracker](https://wheelgap.github.io/tracker/)'s feed says where the wheel stands (see
 [Where a missing wheel stands upstream](#upstream-status)); a uv.lock's gap that uv may fix by locking a
 release per Python goes under `Maybe, with uv:` instead, with `uv lock --upgrade-package NAME` to try (`uv lock

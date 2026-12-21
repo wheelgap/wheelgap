@@ -58,6 +58,10 @@ FAKE_INDEX = {
     "cappedsdist": {
         "1.0": [{"filename": "cappedsdist-1.0.tar.gz", "requires_python": "<3.15"}],
     },
+    # A capped cp39-only wheel: lifting the cap alone wouldn't install it on 3.15 either, so a wheel is still the ask.
+    "cappedcp39": {
+        "1.0": [{"filename": "cappedcp39-1.0-cp39-cp39-manylinux_2_17_x86_64.whl", "requires_python": "<3.10"}],
+    },
     "yanked": {"1.0": [{"filename": "yanked-1.0-py3-none-any.whl", "yanked": True}]},
     "halfyanked": {"2.0": [{"filename": "halfyanked-2.0-py3-none-any.whl", "yanked": True}, "halfyanked-2.0.tar.gz"]},
     # Distinct sha256 digests, as PyPI's JSON API gives them, for requirements that pin --hash (#633).

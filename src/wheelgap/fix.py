@@ -46,6 +46,7 @@ from .check import (
     marker_value,
     reachable,
     rejection,
+    status_for,
 )
 from .cutoff import before_cutoff, current_time, describe, is_duration, parse_cutoff
 from .deps import METADATA_MAX_BYTES, _os_family
@@ -146,17 +147,20 @@ def sdist_only(pkg: Package) -> bool:
     return not any(name.endswith(".whl") for name in names)
 
 
-def python_excluded(pkg: Package) -> str | None:
+def python_excluded(pkg: Package, target: Target) -> str | None:
     """The release's Requires-Python, as written, when it has files and every one of them (wheels and sdist) is ruled
     out only by Requires-Python (#1077): no other Python or platform helps either, and the fix isn't a wheel, it's
     widening it. Same limits as sdist_only: only where `files` is the whole release, not a lock that records some of
     them (partial_files) or a cutoff (exclude_newer) that may leave files out. None when a file is ruled out by
-    anything else (its tags, a --hash, yanked): then the cell keeps its usual reason."""
+    anything else (a --hash, yanked), or when lifting the cap alone still wouldn't install it on `target` (a capped
+    cp39-only wheel on 3.12 needs a wheel too): then the cell keeps its usual reason."""
     if pkg.partial_files or pkg.exclude_newer is not None or pkg.files is None or not pkg.requires_python_rejected:
         return None
     names = [*pkg.files, *pkg.hash_rejected, *pkg.requires_python_rejected]
     if any(name not in pkg.requires_python_rejected for name in names):
         return None
+    if status_for(list(pkg.requires_python_rejected), target) not in (Status.WHEEL, Status.SOURCE):
+        return None  # the capped files don't fit the target's tags either: a wheel is still needed
     specs = sorted(set(pkg.requires_python_rejected.values()))
     return " and ".join(spec.removeprefix("requires Python ") for spec in specs)
 
@@ -248,7 +252,7 @@ def plan(
                 cells.append(Cell(r, t, source, NONE, reason=reason, drops=drops, blocked=blocked))
                 continue
             else:
-                if (spec := python_excluded(r.package)) is not None:
+                if (spec := python_excluded(r.package, t)) is not None:
                     cells.append(Cell(r, t, source, NONE, reason=PYTHON_EXCLUDED, python_excluded=spec))
                     continue
                 reason = SDIST_ONLY if sdist_only(r.package) else NO_NEWER

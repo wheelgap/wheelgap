@@ -4472,16 +4472,27 @@ def test_a_newer_release_that_admits_the_python_still_wins(capsys, fake_pypi):
     (pkg,) = data["packages"]
     (fix_cell,) = pkg["fix"].values()
     assert fix_cell["kind"] == "upgrade"
-    assert "No fix yet" not in out
+    _, text, _ = run(capsys, "cappednew==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix")
+    assert "No fix yet" not in text
 
 
 def test_a_release_where_only_some_files_are_capped_keeps_the_current_behaviour(capsys, fake_pypi):
+    _, text, _ = run(capsys, "cappedpartial==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix")
+    assert "Requires-Python" not in text
     code, out, _ = run(capsys, "cappedpartial==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix", "--json")
-    assert CAP_CELL not in out
     data = json.loads(out)
     (pkg,) = data["packages"]
     (fix_cell,) = pkg["fix"].values()
     assert fix_cell["reason"] == "no_newer_release"
+
+
+def test_a_cap_on_wheels_that_dont_fit_the_target_still_asks_for_a_wheel(capsys, fake_pypi):
+    code, out, _ = run(capsys, "cappedcp39==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix", "--json")
+    (pkg,) = json.loads(out)["packages"]
+    (fix_cell,) = pkg["fix"].values()
+    assert fix_cell["reason"] == "no_newer_release"
+    _, text, _ = run(capsys, "cappedcp39==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix")
+    assert "Requires-Python" not in text
 
 
 def test_a_capped_sdist_names_the_cap_not_the_sdist(capsys, fake_pypi):
