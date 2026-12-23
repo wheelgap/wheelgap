@@ -1355,6 +1355,10 @@ def test_from_log_on_an_unsupported_machine_is_an_input_error(capsys, fake_pypi,
         # A failed install's log builds nothing that worked.
         ("pip23-laggard.log", []),
         ("pip-succeeded.log", []),
+        ("poetry-built-normal.log", []),
+        ("poetry-built-verbose.log", []),
+        ("pdm-built-normal.log", []),
+        ("pdm-built-verbose.log", [("crcmod", "1.7", False)]),
     ],
 )
 def test_built_packages(name, expected):
@@ -1589,3 +1593,10 @@ def test_from_log_fix_says_an_sdist_only_release_once(capsys, fake_pypi):
     assert "nowheels 0.9 publishes no wheel for any Python or platform" in err
     assert "  nowheels 0.9: no newer release has a wheel for linux-x86_64\n" in out
     assert "only its sdist" not in out
+
+
+def test_pdm_built_requires_matching_success_and_pypi_origin():
+    text = log("pdm-built-verbose.log")
+    assert built_packages(text.replace("https://pypi.org/simple/", "https://example.com/simple/")) == []
+    assert built_packages(text.replace("Install crcmod 1.7 successful", "Install crcmod 1.8 successful")) == []
+    assert built_packages(text.replace("  🎉 All complete!\n", "")) == []
