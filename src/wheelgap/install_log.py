@@ -1,5 +1,5 @@
 """--from-log: the packages a failed pip, uv, Poetry or PDM install log says didn't build, with their logged versions,
-and, in a log with no failure, the packages a pip or uv install built from source on the way (a slow install).
+and, in a log with no failure, the packages a pip, uv or verbose PDM install built from source (a slow install).
 
 The log is untrusted text. Only a few exact message shapes count, and a failure that can't be read is an error, never
 a guess.
@@ -151,6 +151,8 @@ _POETRY_OPERATION = re.compile(
 )
 # A PDM install can fail for reasons other than building: require its named exception traceback as well.
 _PDM_INSTALL = re.compile(rf"  ✖ Install ({_NAME}) (\S+) failed\s*$")
+_PDM_SUCCESS = re.compile(rf"  ✔ Install ({_NAME}) (\S+) successful\s*$")
+_PDM_COMPLETE = re.compile(r"  (?:\d+:\d+:\d+ )?🎉 All complete!(?: \d+/\d+)?\s*$")
 _PDM_ERROR = re.compile(rf"(?:add ({_NAME}) failed:|pdm\.termui: Error occurs adding ({_NAME}):)\s*$")
 _PDM_SOURCE = re.compile(r"pdm\.termui: Running PEP 517 backend to build a wheel for <Link (\S+) \(from (\S+)\)>\s*$")
 
@@ -636,7 +638,8 @@ def built_packages(text: str) -> list[tuple[str, str, bool]]:
     """(name, version, built by uv) of each package the log says was built from source and installed, in the order
     the log names them: uv's `Built NAME==VERSION`, and pip's `Created wheel for NAME: filename=...` for a package
     the log collects from an index in the same pip run (a column-0 `Collecting NAME` line not followed by `@` or a
-    URL). A local project, an editable install and a URL are the project itself, not a missing wheel, so they don't
+    URL), and verbose PDM's PyPI build link followed by a matching successful install and completion. A local project,
+    an editable install and a URL are the project itself, not a missing wheel, so they don't
     count. For a log failed_builds finds no failure in: a slow install, which works but builds on the way. Only builds
     an install finished after count (uv's `Installed N packages`, pip's `Successfully installed`, or `pip wheel`'s
     `Successfully built NAME` for the builds it names), and none if a column-0 error follows the last one, unless
@@ -647,7 +650,29 @@ def built_packages(text: str) -> list[tuple[str, str, bool]]:
     indexed: set[str] = set()  # pip: names collected from an index in this run
     build_steps: set[str | None] = set()  # BuildKit steps that built packages, or None for unnumbered lines
     failed_steps: set[str | None] = set()  # a column-0 error since the step's last finished install
+    pdm_builds: dict[str | None, set[tuple[str, str]]] = {}
+    pdm_pending: dict[str | None, list[tuple[str, str, bool]]] = {}
     for step, line in _plain_lines(text):
+        if line.startswith("Synchronizing working set with resolved packages:"):
+            pdm_builds[step] = set()
+            pdm_pending[step] = []
+        if (m := _PDM_SOURCE.fullmatch(line)) and step in pdm_builds:
+            if (found_source := _file_version(m.group(1))) is not None and m.group(1).endswith((".tar.gz", ".zip")):
+                name, version = found_source
+                if m.group(2).rstrip("/") == f"{_PYPI_SIMPLE}/{canonicalize_name(name)}":
+                    pdm_builds[step].add((canonicalize_name(name), version))
+            continue
+        if (m := _PDM_SUCCESS.fullmatch(line)) and step in pdm_builds:
+            name, version = m.groups()
+            if (canonicalize_name(name), version) in pdm_builds[step]:
+                pdm_pending[step].append((name, version, False))
+            continue
+        if _PDM_COMPLETE.fullmatch(line) and step in pdm_pending:
+            for done in pdm_pending.pop(step):
+                _add_built(built, done)
+                build_steps.add(step)
+            pdm_builds.pop(step, None)
+            continue
         if _FINISHED.match(line):
             for done in pending:
                 _add_built(built, done)

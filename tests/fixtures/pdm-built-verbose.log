@@ -1,0 +1,4 @@
+Synchronizing working set with resolved packages: 1 to add, 0 to update, 0 to remove
+pdm.termui: Running PEP 517 backend to build a wheel for <Link https://files.pythonhosted.org/packages/6b/b0/e595ce2a2527e169c3bcd6c33d2473c1918e0b7f6826a043ca1245dd4e5b/crcmod-1.7.tar.gz (from https://pypi.org/simple/crcmod/)>
+  ✔ Install crcmod 1.7 successful
+  🎉 All complete!
