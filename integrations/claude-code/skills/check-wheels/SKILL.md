@@ -1,6 +1,6 @@
 ---
 name: check-wheels
-description: Check whether a Python project's dependencies have prebuilt wheels for the platforms it ships to (Linux ARM64/Graviton, Alpine/musl, Windows on ARM, macOS, free-threaded 3.14t, Pyodide, iOS/Android), using wheelgap. Use when a Docker or CI build is slow or fails compiling a Python package ("Failed building wheel for", "Microsoft Visual C++ 14.0 or greater is required", "command 'gcc' failed"), when moving to ARM, Alpine or a new Python version, or when asked "will our dependencies install on X?"
+description: Check whether a Python project's dependencies have prebuilt wheels for the platforms it ships to (Linux ARM64/Graviton, Alpine/musl, Windows on ARM, macOS, free-threaded 3.14t, Pyodide, iOS/Android), using wheelgap. Use when a Docker or CI build is slow or fails compiling a Python package ("Failed building wheel for", "Microsoft Visual C++ 14.0 or greater is required", "command 'gcc' failed") or finds "no matching distribution", when moving to ARM, Alpine or a new Python version, when adding or upgrading a dependency or comparing two lockfiles, when setting up wheel-only installs (no source builds), when choosing target platform names, before publishing a package's own wheels from dist/, or when asked "will our dependencies install on X?"
 license: MIT
 ---
 

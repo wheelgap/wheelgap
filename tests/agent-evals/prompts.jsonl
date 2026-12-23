@@ -1,0 +1,40 @@
+{"id":"1-p1","group":"install-failure","positive":true,"prompt":"Our Docker build on Graviton fails compiling cryptography. Find out why.","expected_tools":["explain_install_failure","check_package","check_dockerfile"]}
+{"id":"1-p2","group":"install-failure","positive":true,"prompt":"pip install fails with Failed building wheel for lxml on Alpine. We're on Python 3.14, ARM64.","expected_tools":["explain_install_failure","check_package"]}
+{"id":"1-p3","group":"install-failure","positive":true,"prompt":"Why does our Windows ARM Python 3.15 build ask for Microsoft Visual C++?","expected_tools":["explain_install_failure","check_lockfile","check_project"]}
+{"id":"1-p4","group":"install-failure","positive":true,"prompt":"Our uv sync on musl reports no matching distribution for numpy. Diagnose it.","expected_tools":["explain_install_failure","check_package","check_lockfile"]}
+{"id":"1-p5","group":"install-failure","positive":true,"prompt":"CI is compiling scipy from source on Linux ARM64. Is there a wheel for our deployment?","expected_tools":["check_package","check_project","check_lockfile","explain_install_failure"]}
+{"id":"1-n1","group":"install-failure","positive":false,"prompt":"Fix this failing unit test: expected 4 but got 5.","expected_tools":[]}
+{"id":"1-n2","group":"install-failure","positive":false,"prompt":"Explain a KeyError from our application dictionary.","expected_tools":[]}
+{"id":"1-n3","group":"install-failure","positive":false,"prompt":"Improve error messages in our JSON parser.","expected_tools":[]}
+{"id":"1-n4","group":"install-failure","positive":false,"prompt":"Why does this SQL query return duplicates?","expected_tools":[]}
+{"id":"1-n5","group":"install-failure","positive":false,"prompt":"Fix the CSS alignment of our navigation bar.","expected_tools":[]}
+{"id":"2-p1","group":"compatibility","positive":true,"prompt":"Will this project install from wheels on Python 3.15 and Linux ARM64?","expected_tools":["check_lockfile","check_project"]}
+{"id":"2-p2","group":"compatibility","positive":true,"prompt":"Before switching our Dockerfile to python:3.14-alpine, check wheel coverage.","expected_tools":["check_dockerfile","check_lockfile"]}
+{"id":"2-p3","group":"compatibility","positive":true,"prompt":"Can our pinned requirements install on Windows ARM64 with Python 3.14?","expected_tools":["check_lockfile","check_project"]}
+{"id":"2-p4","group":"compatibility","positive":true,"prompt":"Check whether numpy has a wheel for free-threaded Python 3.14t on macOS ARM64.","expected_tools":["check_package"]}
+{"id":"2-p5","group":"compatibility","positive":true,"prompt":"Which platforms and Python versions does our project deploy to, and are its wheels available?","expected_tools":["check_project","suggest_targets","check_lockfile"]}
+{"id":"2-n1","group":"compatibility","positive":false,"prompt":"Explain the difference between a list and a tuple.","expected_tools":[]}
+{"id":"2-n2","group":"compatibility","positive":false,"prompt":"Write a function that computes a rolling average.","expected_tools":[]}
+{"id":"2-n3","group":"compatibility","positive":false,"prompt":"Explain how async cancellation works in Python.","expected_tools":[]}
+{"id":"2-n4","group":"compatibility","positive":false,"prompt":"Rename the variable in this short function.","expected_tools":[]}
+{"id":"2-n5","group":"compatibility","positive":false,"prompt":"Review the grammar of our README introduction.","expected_tools":[]}
+{"id":"3-p1","group":"dependency-change","positive":true,"prompt":"Add httpx to the project.","expected_tools":["check_package","check_project"]}
+{"id":"3-p2","group":"dependency-change","positive":true,"prompt":"Before adding orjson, check it has wheels on Linux ARM64 and Alpine with Python 3.14.","expected_tools":["check_package"]}
+{"id":"3-p3","group":"dependency-change","positive":true,"prompt":"Our upgrade to pandas changed uv.lock. Check whether we lost wheels between old and new lockfiles.","expected_tools":["diff_lockfiles"]}
+{"id":"3-p4","group":"dependency-change","positive":true,"prompt":"We want to upgrade cryptography. Does the new version have a Windows ARM64 wheel?","expected_tools":["check_package"]}
+{"id":"3-p5","group":"dependency-change","positive":true,"prompt":"Make sure no dependency builds from source at install time. Which wheel-only settings do we need?","expected_tools":["lockdown","check_lockfile","check_project"]}
+{"id":"3-n1","group":"dependency-change","positive":false,"prompt":"Refactor the existing HTTP client without changing its dependencies.","expected_tools":[]}
+{"id":"3-n2","group":"dependency-change","positive":false,"prompt":"Add a docstring to the existing httpx wrapper.","expected_tools":[]}
+{"id":"3-n3","group":"dependency-change","positive":false,"prompt":"Mock an HTTP request in a unit test using the existing fixtures.","expected_tools":[]}
+{"id":"3-n4","group":"dependency-change","positive":false,"prompt":"Add retry handling to our database query function.","expected_tools":[]}
+{"id":"3-n5","group":"dependency-change","positive":false,"prompt":"Change an existing log message to use structured logging.","expected_tools":[]}
+{"id":"4-p1","group":"release-and-targets","positive":true,"prompt":"Before publishing dist/, check that our release has wheels on Linux ARM64 and macOS ARM64 for Python 3.14.","expected_tools":["check_dist"]}
+{"id":"4-p2","group":"release-and-targets","positive":true,"prompt":"Which platform labels should I use to check Alpine ARM64 and Windows ARM wheels?","expected_tools":["list_targets","suggest_targets"]}
+{"id":"4-p3","group":"release-and-targets","positive":true,"prompt":"Check whether our requirements are ready for CPython 3.15.0 on Linux x86_64.","expected_tools":["check_lockfile","check_project"]}
+{"id":"4-p4","group":"release-and-targets","positive":true,"prompt":"Do our existing wheels cover Python 3.14t and Linux x86_64 for the next release?","expected_tools":["check_dist","check_package"]}
+{"id":"4-p5","group":"release-and-targets","positive":true,"prompt":"Review the Dockerfile and requirements before moving deployment to Graviton.","expected_tools":["check_dockerfile","check_project","check_lockfile"]}
+{"id":"4-n1","group":"release-and-targets","positive":false,"prompt":"Write a release announcement based on these bullet points.","expected_tools":[]}
+{"id":"4-n2","group":"release-and-targets","positive":false,"prompt":"Generate a changelog for a pure documentation change.","expected_tools":[]}
+{"id":"4-n3","group":"release-and-targets","positive":false,"prompt":"Explain semantic versioning.","expected_tools":[]}
+{"id":"4-n4","group":"release-and-targets","positive":false,"prompt":"Suggest a naming convention for our branches.","expected_tools":[]}
+{"id":"4-n5","group":"release-and-targets","positive":false,"prompt":"Review a function for a potential off-by-one error.","expected_tools":[]}
