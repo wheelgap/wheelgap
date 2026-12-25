@@ -4933,3 +4933,15 @@ def test_structured_fix_commands_mcp_command(fake_pypi, tmp_path):
     assert step["targets"] == ["3.14t win-arm64"]
     assert step["expect"] == [{"package": "fixme", "at_least": "1.3", "targets": ["3.14t win-arm64"]}]
     assert "reason" not in step
+
+
+def test_fix_pythons_mcp(fake_pypi, tmp_path):
+    reqs = tmp_path / "requirements.txt"
+    reqs.write_text("newpylag==1.0\n", encoding="utf-8")
+    msg = call("check_lockfile", path=str(reqs), fix=True, python="3.14,3.15", targets=["linux-x86_64"])
+    (_, reply) = run(init(), msg)
+    (clean,) = reply["result"]["structuredContent"]["fix_pythons"]
+    assert clean["python"] == "3.14"
+    assert clean["platforms"] == ["linux-x86_64"]
+    assert clean["targets"] == ["3.14 linux-x86_64"]
+    assert "uv venv -p 3.14" in clean["advice"]

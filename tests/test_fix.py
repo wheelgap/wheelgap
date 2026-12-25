@@ -338,8 +338,10 @@ def test_json_key_only_with_fix(capsys, fake_pypi, gap_wheels):
     ]
     for p in data["packages"]:
         del p["fix"]
+    assert data["fix_pythons"] == []
     # Nothing else changes.
-    assert {k: v for k, v in data.items() if k not in ("gap_wheels", "fix_summary", "fix_commands")} == plain
+    fix_keys = ("gap_wheels", "fix_summary", "fix_commands", "fix_pythons")
+    assert {k: v for k, v in data.items() if k not in fix_keys} == plain
 
 
 def test_markdown_section(capsys, fixtures, gap_wheels):
@@ -4552,3 +4554,218 @@ def test_a_range_where_every_release_is_capped_names_the_cause(capsys, fake_pypi
     code, out, err = run(capsys, str(reqs), "-p", "3.15", "-t", "linux-x86_64", "--fix")
     assert "could not check capped: every release matching <3,>=1.0 requires Python <3.15" in err + out
     assert "no release matches" not in err + out
+
+
+# A checked Python where everything installs from wheels (#1082).
+
+
+def test_fix_names_the_checked_older_python_where_everything_installs_from_wheels(capsys, fake_pypi, gap_wheels):
+    # newpylag 1.0 has cp314 wheels on linux-x86_64 and win-amd64, and on 3.15 only win-amd64 (sdist on Linux).
+    args = ["newpylag==1.0", "purewheel==3.1", "-p", "3.14,3.15", "-t", "linux-x86_64"]
+    _, _, _ = run(capsys, *args)
+    base_calls = list(fake_pypi)
+    fake_pypi.clear()
+
+    code, out, _ = run(capsys, *args, "--fix")
+    assert code == 1
+    assert out.splitlines()[-1] == (
+        "Everything installs from wheels on Python 3.14 linux-x86_64: python3.14 -m pip install ... / uv venv -p 3.14"
+    )
+    # Only the gap package's release list was looked up on PyPI: no extra lookups for other Pythons or clean packages.
+    assert [u for u in fake_pypi if u not in base_calls] == ["https://pypi.org/pypi/newpylag/json"]
+
+    _, quiet_out, _ = run(capsys, *args, "--fix", "-q")
+    assert quiet_out.splitlines()[-1] == out.splitlines()[-1]
+
+    _, md_out, _ = run(capsys, *args, "--fix", "--markdown")
+    assert md_out.rstrip().splitlines()[-1] == (
+        "Everything installs from wheels on Python 3.14 linux-x86_64: "
+        "`python3.14 -m pip install ...` / `uv venv -p 3.14`"
+    )
+
+    _, data, _ = gap_wheels_json(capsys, *args, "--fix")
+    assert data["fix_pythons"] == [
+        {
+            "python": "3.14",
+            "platforms": ["linux-x86_64"],
+            "targets": ["3.14 linux-x86_64"],
+            "advice": "python3.14 -m pip install ... / uv venv -p 3.14",
+        }
+    ]
+
+
+def test_fix_clean_python_line_comes_last_after_gap_wheels_and_uses_windows_launcher(capsys, fake_pypi, gap_wheels):
+    # nowheels 0.9 gets a gap wheel on 3.15 win-arm64, while cp314only (or winonly) has no fix on 3.15; on 3.14
+    # newpylag installs from wheels on win-amd64, and let's add a package clean on 3.14 win-arm64 only.
+    gap_wheels.add("nowheels", "0.9", "nowheels-0.9-cp315-cp315-win_arm64.whl")
+    gap_wheels.add("nowheels", "0.9", "nowheels-0.9-cp314-cp314-win_arm64.whl")
+    # Put a package in FAKE_INDEX that has a 3.14 win-arm64 wheel and only an sdist on 3.15.
+    FAKE_INDEX["winarm314"] = {"1.0": ["winarm314-1.0-cp314-cp314-win_arm64.whl", "winarm314-1.0.tar.gz"]}
+    try:
+        # With only winarm314==1.0, 3.14 win-arm64 is clean and 3.15 win-arm64 has no fix; add a second package filled
+        # by a gap wheel on 3.15 while clean on 3.14 so the gap-wheels section is printed too.
+        FAKE_INDEX["both314"] = {"1.0": ["both314-1.0-cp314-cp314-win_arm64.whl", "both314-1.0.tar.gz"]}
+        gap_wheels.add("both314", "1.0", "both314-1.0-cp315-cp315-win_arm64.whl")
+        _, out, _ = run(capsys, "winarm314==1.0", "both314==1.0", "-p", "3.14,3.15", "-t", "win-arm64", "--fix")
+        lines = out.splitlines()
+        assert any("How these wheels are built and checked:" in ln for ln in lines)
+        assert lines[-1] == (
+            "Everything installs from wheels on Python 3.14 win-arm64: py -3.14 -m pip install ... / uv venv -p 3.14"
+        )
+    finally:
+        FAKE_INDEX.pop("winarm314", None)
+        FAKE_INDEX.pop("both314", None)
+
+
+_NEWPYLAG_WHEEL = "https://files.pythonhosted.org/packages/aa/newpylag-1.0-cp314-cp314-manylinux_2_17_x86_64.whl"
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "expected_advice"),
+    [
+        (
+            "requirements.txt",
+            "newpylag==1.0\n",
+            "python3.14 -m pip install -r requirements.txt / uv venv -p 3.14",
+        ),
+        (
+            "uv.lock",
+            'version = 1\nrequires-python = ">=3.12"\n\n'
+            '[[package]]\nname = "app"\nversion = "0"\nsource = { editable = "." }\n'
+            'dependencies = [{ name = "newpylag" }]\n\n'
+            '[[package]]\nname = "newpylag"\nversion = "1.0"\nsource = { registry = "https://pypi.org/simple" }\n'
+            'sdist = { url = "https://files.pythonhosted.org/packages/aa/newpylag-1.0.tar.gz" }\n'
+            f'wheels = [{{ url = "{_NEWPYLAG_WHEEL}" }}]\n',
+            "uv sync -p 3.14",
+        ),
+        (
+            "example.py",
+            '# /// script\n# dependencies = ["newpylag==1.0"]\n# ///\n',
+            "uv run -p 3.14 example.py",
+        ),
+    ],
+)
+def test_fix_clean_python_advice_matches_the_input_kind(
+    capsys, fake_pypi, tmp_path, monkeypatch, filename, content, expected_advice
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / filename).write_text(content, encoding="utf-8")
+    _, out, _ = run(capsys, filename, "-p", "3.14,3.15", "-t", "linux-x86_64", "--fix")
+    assert out.splitlines()[-1] == f"Everything installs from wheels on Python 3.14 linux-x86_64: {expected_advice}"
+    _, data, _ = gap_wheels_json(capsys, filename, "-p", "3.14,3.15", "-t", "linux-x86_64", "--fix")
+    assert data["fix_pythons"][0]["advice"] == expected_advice
+
+
+def test_fix_omits_clean_python_when_none_checked_or_when_every_gap_has_a_fix(capsys, fake_pypi, tmp_path):
+    # Only 3.15 was checked: 3.14 wasn't checked, so it doesn't count.
+    _, out, _ = run(capsys, "newpylag==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix")
+    assert "Everything installs from wheels" not in out
+    _, data, _ = gap_wheels_json(capsys, "newpylag==1.0", "-p", "3.15", "-t", "linux-x86_64", "--fix")
+    assert data["fix_pythons"] == []
+
+    # Both 3.14 and 3.15 build nowheels from source: neither Python is clean.
+    _, out, _ = run(capsys, "nowheels==0.9", "-p", "3.14,3.15", "-t", "linux-x86_64", "--fix")
+    assert "Everything installs from wheels" not in out
+    _, data, _ = gap_wheels_json(capsys, "nowheels==0.9", "-p", "3.14,3.15", "-t", "linux-x86_64", "--fix")
+    assert data["fix_pythons"] == []
+
+    # cappednew==1.0 is clean on 3.14 and has an official upgrade (2.0) on 3.15, so no gap is unfixed.
+    _, out, _ = run(capsys, "cappednew==1.0", "-p", "3.14,3.15", "-t", "linux-x86_64", "--fix")
+    assert "Everything installs from wheels" not in out
+    _, data, _ = gap_wheels_json(capsys, "cappednew==1.0", "-p", "3.14,3.15", "-t", "linux-x86_64", "--fix")
+    assert data["fix_pythons"] == []
+
+    # An ignored gap on 3.14 doesn't make 3.14 install from wheels, nor does a Python outside requires-python.
+    _, out, _ = run(
+        capsys,
+        "nowheels==0.9",
+        "newpylag==1.0",
+        "-p",
+        "3.14,3.15",
+        "-t",
+        "linux-x86_64",
+        "--ignore",
+        "nowheels:linux-x86_64",
+        "--fix",
+    )
+    assert "Everything installs from wheels" not in out
+
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(
+        '[project]\nname = "app"\nversion = "0"\nrequires-python = ">=3.15"\ndependencies = ["newpylag==1.0"]\n',
+        encoding="utf-8",
+    )
+    _, out, _ = run(capsys, str(pyproject), "-p", "3.14,3.15", "-t", "linux-x86_64", "--fix")
+    assert "Everything installs from wheels" not in out
+
+
+def test_fix_picks_the_newest_shared_clean_python_across_platforms(capsys, fake_pypi, monkeypatch):
+    # pkg has 3.13 wheels on Linux and Windows, a 3.14 wheel on Linux only, and only an sdist on 3.15.
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "multipy",
+        {
+            "1.0": [
+                "multipy-1.0-cp313-cp313-manylinux_2_17_x86_64.whl",
+                "multipy-1.0-cp313-cp313-win_amd64.whl",
+                "multipy-1.0-cp314-cp314-manylinux_2_17_x86_64.whl",
+                "multipy-1.0.tar.gz",
+            ]
+        },
+    )
+    # On Linux alone, 3.14 is newer than 3.13, so 3.14 wins.
+    _, data, _ = gap_wheels_json(capsys, "multipy==1.0", "-p", "3.13,3.14,3.15", "-t", "linux-x86_64", "--fix")
+    assert [e["python"] for e in data["fix_pythons"]] == ["3.14"]
+
+    # Across Linux and Windows together, 3.13 is the one Python where both unfixed platforms install from wheels.
+    _, out, _ = run(capsys, "multipy==1.0", "-p", "3.13,3.14,3.15", "-t", "linux-x86_64,win-amd64", "--fix")
+    assert out.splitlines()[-1] == (
+        "Everything installs from wheels on Python 3.13 linux-x86_64, win-amd64: "
+        "python3.13 -m pip install ... (py -3.13 on Windows) / uv venv -p 3.13"
+    )
+    _, data, _ = gap_wheels_json(
+        capsys, "multipy==1.0", "-p", "3.13,3.14,3.15", "-t", "linux-x86_64,win-amd64", "--fix"
+    )
+    assert data["fix_pythons"] == [
+        {
+            "python": "3.13",
+            "platforms": ["linux-x86_64", "win-amd64"],
+            "targets": ["3.13 linux-x86_64", "3.13 win-amd64"],
+            "advice": "python3.13 -m pip install ... (py -3.13 on Windows) / uv venv -p 3.13",
+        }
+    ]
+
+
+def test_fix_clean_python_standard_beats_freethreaded_and_uses_python_spec():
+    targets = build_targets(["3.14", "3.14t"], ["linux-x86_64"])
+    source = Source("requirements.txt", kind="requirements")
+    # A NO_FIX gap on 3.14 (offered by a third, non-clean check) triggers the hint; 3.14t itself is clean.
+    t314 = next(t for t in targets if t.python == "3.14")
+    t314t = next(t for t in targets if t.python == "3.14t")
+    r = Row(Package("p", "1.0"), {t314: Status.SOURCE, t314t: Status.WHEEL})
+    cells = [fix.Cell(r, t314, source, fix.NONE, reason=fix.NO_NEWER)]
+    (entry,) = fix.clean_pythons([r], targets, cells, [source])
+    assert entry.python == "3.14t"
+    assert "uv venv -p 3.14t" in (fix.clean_pythons_json([entry], False)[0]["advice"] or "")
+
+    # Both standard 3.14 and free-threaded 3.14t clean on an unfixed platform: standard CPython wins.
+    t313 = build_targets(["3.13"], ["linux-x86_64"])[0]
+    t_l314 = build_targets(["3.14"], ["linux-x86_64"])[0]
+    r_ft = Row(Package("q", "1.0"), {t313: Status.SOURCE, t_l314: Status.WHEEL, t314t: Status.WHEEL})
+    cells_ft = [fix.Cell(r_ft, t313, source, fix.NONE, reason=fix.NO_NEWER)]
+    (both,) = fix.clean_pythons([r_ft], [t313, t_l314, t314t], cells_ft, [source])
+    assert both.python == "3.14"
+
+
+def test_fix_clean_python_wheel_only_platform_has_null_advice():
+    targets = build_targets(["3.13", "3.14"], ["pyodide"])
+    source = Source("requirements.txt", kind="requirements")
+    t314 = next(t for t in targets if t.python == "3.14")
+    t313 = next(t for t in targets if t.python == "3.13")
+    r = Row(Package("p", "1.0"), {t314: Status.WHEEL, t313: Status.SOURCE})
+    cells = [fix.Cell(r, t313, source, fix.NONE, reason=fix.NO_NEWER)]
+    entries = fix.clean_pythons([r], targets, cells, [source])
+    (item,) = fix.clean_pythons_json(entries, True)
+    assert item["python"] == "3.14" and item["advice"] is None
+    # Without a pip/venv hint the text still ends in a clean single sentence, with no trailing pip command.
+    assert fix.clean_python_lines(entries) == ["", "Everything installs from wheels on Python 3.14 pyodide."]

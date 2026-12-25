@@ -420,6 +420,34 @@
                 "uv_may_fork": {"type": "integer", "minimum": 0, "description": "Gap cells of kind none with reason uv_may_fork."}
             }
         },
+        "fix_pythons": {
+            "type": "array",
+            "description": "Present only with --fix (from 0.20.0 on): checked Pythons where everything installs from wheels on platforms that have gaps with no fix (fix_summary.none > 0 there), as the last line of --fix names them. Only Pythons that were checked count (no extra lookups); Pythons excluded by an input's requires-python, ignored gaps and incomplete --dockerfile-inputs checks don't count. Empty when no checked Python is clean on an unfixed platform, or when every gap has a fix.",
+            "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["python", "platforms", "targets", "advice"],
+                "properties": {
+                    "python": {"type": "string", "description": "The clean Python version, as in targets[].python."},
+                    "platforms": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string"},
+                        "description": "Unfixed platforms where this Python installs everything from wheels, as in targets[].platform."
+                    },
+                    "targets": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string"},
+                        "description": "The clean target labels, as in targets[].label."
+                    },
+                    "advice": {
+                        "type": ["string", "null"],
+                        "description": "Plain-text command hint to install or create an environment on that Python, or null for wheel-only platforms (Pyodide, iOS, Android)."
+                    }
+                }
+            }
+        },
         "lockdown": {
             "type": "object",
             "description": "Present only with --lockdown: the installer settings that stop every package from building from source at install time, except those in allowed. complete is false when a package in split or unknown, or uncovered, leaves the settings unable to cover every build; the exit code is then 1 (0 with --exit-zero), and 0 when complete is true.",

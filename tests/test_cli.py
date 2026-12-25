@@ -3139,6 +3139,20 @@ def _assert_matches_output_schema(data):
             ]
             assert wheel["unofficial"] is True and cells
             assert wheel["fallback"] == any(c["kind"] == "upgrade" and c["gap_wheel"] is not None for c in cells)
+        assert "fix_pythons" in data
+        target_map = {t["label"]: t for t in data["targets"]}
+        for clean in data["fix_pythons"]:
+            assert fs["none"] > 0
+            assert set(clean["targets"]) <= set(target_map)
+            assert [target_map[lbl]["platform"] for lbl in clean["targets"]] == clean["platforms"]
+            assert all(target_map[lbl]["python"] == clean["python"] for lbl in clean["targets"])
+            assert all(
+                pkg["results"][lbl] in ("wheel", "n/a", "bundled")
+                for pkg in data["packages"]
+                for lbl in clean["targets"]
+            )
+    else:
+        assert "fix_pythons" not in data
     assert isinstance(data["version"], str) and data["version"]
     assert isinstance(data["sources"], list) and all(isinstance(s, str) for s in data["sources"])
     assert isinstance(data["ignored"], list) and all(isinstance(s, str) for s in data["ignored"])

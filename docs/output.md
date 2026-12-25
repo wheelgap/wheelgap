@@ -689,6 +689,13 @@ expected release on each affected target before subsequent steps, and rerun whee
 directory, prerequisites or installer options are uncertain, there is a `reason` instead of a command.
 The list never supplies a gap-wheel installation command and never executes anything.
 
+When some checked targets have gaps with no fix and another checked Python on the same platform installs everything
+from wheels (without relying on `--ignore` or an input whose `requires-python` leaves that Python out), `--fix` ends
+with one line naming it (for example, `Everything installs from wheels on Python 3.14 linux-x86_64: python3.14 -m pip
+install ... / uv venv -p 3.14`). Only Pythons that were checked count (no extra lookups), and the line is left out when
+no such Python exists. With `--json --fix` (from 0.20.0 on), the top-level `fix_pythons` list has one entry per named
+Python, with `python`, `platforms`, `targets` and `advice` (`[]` when none applies).
+
 With `--json --explain --fix`, each package also gets `gap_wheel`: an object keyed by target label (only the targets a
 gap wheel fills, so `{}` when none does) whose values have `wheel`, `url` and `sha256`, and `install` (the pip command)
 for inputs pip installs from as they are; a lockfile's entries have no `install`.

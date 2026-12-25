@@ -51,9 +51,9 @@ from .check import (
 from .cutoff import before_cutoff, current_time, describe, is_duration, parse_cutoff
 from .deps import METADATA_MAX_BYTES, _os_family
 from .origin import known_pypi
-from .sources import Package, Source, SourceError, _find_uv_settings, _script_metadata
+from .sources import Package, Source, SourceError, _find_uv_settings, _script_metadata, pythons_outside_lock
 from .suggest import DEADLINE, TIMEOUT, Suggestion, _has_wheel, _requires_pythons, _Seen
-from .targets import Target
+from .targets import PLATFORMS, WHEEL_ONLY_FAMILIES, Target
 
 UPGRADE, GAP_WHEEL, NONE = "upgrade", "gap_wheel", "none"
 # Why a cell has no fix (`reason` in --json).
@@ -2736,6 +2736,154 @@ def markdown_lines(
     if unlooked:
         out += [*unlooked, ""]
     return out
+
+
+_CLEAN = (Status.WHEEL, Status.NOT_NEEDED, Status.BUNDLED)
+
+
+@dataclass(frozen=True)
+class CleanPython:
+    """A checked Python where everything installs from wheels on platforms that have gaps with no fix (#1082)."""
+
+    python: str
+    python_spec: str
+    targets: tuple[Target, ...]
+    sources: tuple[Source, ...] = ()
+
+
+def _clean_advice(
+    python: str,
+    python_spec: str,
+    targets: tuple[Target, ...],
+    sources: tuple[Source, ...],
+    code: Callable[[str], str] = _plain,
+) -> str | None:
+    """The command hint for a clean Python on `targets`, or None when only wheel-only platforms are listed."""
+    families = {PLATFORMS[t.platform][0] for t in targets} - WHEEL_ONLY_FAMILIES
+    if not families:
+        return None
+    if len(sources) == 1:
+        source = sources[0]
+        if source.kind == "uv":
+            if source.uv_script is not None:
+                arg = source.uv_script if _PLAIN_PATH.fullmatch(source.uv_script) else "..."
+                return code(f"uv run -p {python_spec} {arg}")
+            return code(f"uv sync -p {python_spec}")
+        if source.kind == "script":
+            arg = source.shown if _PLAIN_PATH.fullmatch(source.shown) else "..."
+            return code(f"uv run -p {python_spec} {arg}")
+        if source.kind == "poetry":
+            return code(f"poetry env use {python} && poetry install")
+        if source.kind == "pdm":
+            return code(f"pdm use -f {python} && pdm install")
+    req = "..."
+    if len(sources) == 1 and sources[0].kind in ("requirements", "pylock") and _PLAIN_PATH.fullmatch(sources[0].shown):
+        req = f"-r {sources[0].shown}"
+    uv_cmd = code(f"uv venv -p {python_spec}")
+    if families == {"windows"}:
+        return f"{code(f'py -{python} -m pip install {req}')} / {uv_cmd}"
+    if "windows" not in families:
+        return f"{code(f'python{python} -m pip install {req}')} / {uv_cmd}"
+    return f"{code(f'python{python} -m pip install {req}')} ({code(f'py -{python}')} on Windows) / {uv_cmd}"
+
+
+def _platform_key(target: Target) -> tuple[object, ...]:
+    return (target.platform, target.glibc, target.musl, target.macos, target.ios, target.android_api)
+
+
+def _prefer_python(target: Target) -> tuple[int, int, bool]:
+    return (target.major, target.minor, not target.freethreaded)
+
+
+def clean_pythons(
+    rows: list[Row],
+    targets: list[Target],
+    cells: list[Cell],
+    sources: Collection[Source] = (),
+    *,
+    not_covered: bool = False,
+) -> list[CleanPython]:
+    """Checked Pythons where everything installs from wheels on platforms that have gaps with no fix (#1082).
+
+    Only already-checked targets count (no extra lookups). When one checked Python is clean across every unfixed
+    platform that has a clean Python, it's chosen for all of them; otherwise each platform gets its newest clean
+    Python (standard CPython ahead of free-threaded at the same minor). Ignored gaps don't count as clean, nor do
+    Pythons an input's requires-python leaves out, nor runs where --dockerfile-inputs left an install unseen.
+    """
+    if not rows or not_covered:
+        return []
+    unfixed = {_platform_key(c.target) for c in cells if c.kind == NONE and c.reason in NO_FIX}
+    if not unfixed:
+        return []
+    excluded: set[str] = set()
+    for s in sources:
+        if s.requires_python:
+            try:
+                SpecifierSet(s.requires_python)
+            except InvalidSpecifier:
+                continue
+            excluded.update(pythons_outside_lock(s, targets, bounds_only=s.pyproject_extras is None))
+    by_platform: dict[tuple[object, ...], list[Target]] = {}
+    for t in targets:
+        by_platform.setdefault(_platform_key(t), []).append(t)
+    clean_by_plat = {
+        pk: clean_ts
+        for pk, ts in by_platform.items()
+        if pk in unfixed
+        and (clean_ts := [t for t in ts if t.python not in excluded and all(r.results[t] in _CLEAN for r in rows)])
+    }
+    if not clean_by_plat:
+        return []
+    common = set.intersection(*({t.python for t in ts} for ts in clean_by_plat.values()))
+    if common:
+        best = max((t for ts in clean_by_plat.values() for t in ts if t.python in common), key=_prefer_python).python
+        chosen = [next(t for t in ts if t.python == best) for ts in clean_by_plat.values()]
+    else:
+        chosen = [max(ts, key=_prefer_python) for ts in clean_by_plat.values()]
+    grouped: dict[str, list[Target]] = {}
+    for t in chosen:
+        grouped.setdefault(t.python, []).append(t)
+    src_tuple = tuple(sources)
+    return [CleanPython(py, ts[0].python_spec, tuple(ts), src_tuple) for py, ts in grouped.items()]
+
+
+def _clean_python_line(entries: list[CleanPython], code: Callable[[str], str]) -> str:
+    pieces = []
+    any_advice = False
+    for entry in entries:
+        platforms = ", ".join(dict.fromkeys(t.platform for t in entry.targets))
+        where = f"Python {entry.python} {platforms}"
+        advice = _clean_advice(entry.python, entry.python_spec, entry.targets, entry.sources, code)
+        if advice is not None:
+            any_advice = True
+            pieces.append(f"{where}: {advice}")
+        else:
+            pieces.append(where)
+    suffix = "" if any_advice else "."
+    return f"Everything installs from wheels on {'; and on '.join(pieces)}{suffix}"
+
+
+def clean_python_lines(entries: list[CleanPython]) -> list[str]:
+    """The final line of --fix's text section when a checked Python installs everything from wheels."""
+    return ["", _clean_python_line(entries, _plain)] if entries else []
+
+
+def clean_python_markdown(entries: list[CleanPython]) -> list[str]:
+    """The final line of --fix's Markdown section when a checked Python installs everything from wheels."""
+    return [_clean_python_line(entries, _code), ""] if entries else []
+
+
+def clean_pythons_json(entries: list[CleanPython], multi_py: bool) -> list[dict[str, object]]:
+    """--json's fix_pythons: one entry per clean Python named at the end of --fix."""
+    return [
+        {
+            "python": entry.python,
+            "platforms": list(dict.fromkeys(t.platform for t in entry.targets)),
+            "targets": [t.label(multi_py) for t in entry.targets],
+            "advice": _clean_advice(entry.python, entry.python_spec, entry.targets, entry.sources, _plain),
+        }
+        for entry in entries
+    ]
 
 
 def _gap_wheel_json(fill: gapwheels.Fill) -> dict[str, object]:

@@ -1106,8 +1106,10 @@ once it is older; if that refresh fails, it answers from the cached list and not
 empty-fill note always names the UTC time the list was fetched. It never
 changes a status, the summary or the exit code: wheelgap still reports what PyPI has. `--offline` refuses the flag
 with an error; with `--index-url`, `index-url` in `[tool.wheelgap]` or a `WHEELGAP_INDEX_URL` mirror it's off and
-reads nothing. If the list can't be read, a note on stderr says so. With `--json` it adds
-[`gap_wheels`](output.md#fix), each package's `fix`, and the top-level `fix_summary` and `fix_commands`.
+reads nothing. If the list can't be read, a note on stderr says so. When some checked targets have gaps with no fix and
+another checked Python on the same platform installs everything from wheels, `--fix` ends with one line naming it (no
+extra lookups). With `--json` it adds
+[`gap_wheels`](output.md#fix), each package's `fix`, and the top-level `fix_summary`, `fix_commands` and `fix_pythons`.
 Use `fix_commands` for exact argument arrays and expected versions where available. Entries with a `reason`
 instead of a command need manual attention; see [the JSON output](output.md#fix). There's no config key for it.
 See [Installing from the gap wheel index](recipes.md#installing-from-the-gap-wheel-index).
